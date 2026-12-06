@@ -1,0 +1,159 @@
+import type * as OpenPGP from 'openpgp'
+
+const DEFAULT_KEY_EXPIRATION_SECONDS = 60 * 60 * 24 * 365 * 2
+
+async function loadOpenPgp(): Promise<typeof OpenPGP> {
+  return import('openpgp')
+}
+
+export interface GeneratedKeyPair {
+  publicKeyArmored: string
+  privateKeyArmored: string
+  fingerprint: string
+}
+
+export interface DecryptResult {
+  plaintext: string
+  encrypted: boolean
+  signed: boolean
+  verified: boolean
+  keyFingerprint?: string
+}
+
+export function isArmoredPgpMessage(text: string): boolean {
+  const trimmed = text.trim()
+  return (
+    trimmed.startsWith('-----BEGIN PGP MESSAGE-----') &&
+    trimmed.endsWith('-----END PGP MESSAGE-----')
+  )
+}
+
+export function formatFingerprint(fingerprint: string): string {
+  const clean = fingerprint.replace(/[^0-9a-f]/gi, '').toUpperCase()
+  const groups: string[] = []
+  for (let i = 0; i < clean.length; i += 4) {
+    groups.push(clean.slice(i, i + 4))
+  }
+  return groups.join(' ')
+}
+
+export async function generateLocalKeyPair(
+  name: string,
+  email: string,
+  passphrase: string,
+): Promise<GeneratedKeyPair> {
+  if (!passphrase || passphrase.length < 12) {
+    throw new Error('Passphrase must be at least 12 characters.')
+  }
+  const openpgp = await loadOpenPgp()
+  const { privateKey, publicKey } = await openpgp.generateKey({
+    type: 'ecc',
+    curve: 'curve25519Legacy',
+    userIDs: [{ name: name.trim() || 'Sesame Mail', email: email.trim() }],
+    passphrase,
+    keyExpirationTime: DEFAULT_KEY_EXPIRATION_SECONDS,
+    format: 'armored',
+  })
+  const parsed = await openpgp.readKey({ armoredKey: publicKey })
+  return {
+    publicKeyArmored: publicKey,
+    privateKeyArmored: privateKey,
+    fingerprint: parsed.getFingerprint().toUpperCase(),
+  }
+}
+
+export async function unlockPrivateKey(
+  armoredPrivateKey: string,
+  passphrase: string,
+): Promise<OpenPGP.PrivateKey> {
+  if (!passphrase) {
+    throw new Error('Passphrase is required to unlock the private key.')
+  }
+  const openpgp = await loadOpenPgp()
+  const encrypted = await openpgp.readPrivateKey({ armoredKey: armoredPrivateKey })
+  if (encrypted.isDecrypted()) {
+    throw new Error('Private key must be passphrase-protected.')
+  }
+  return openpgp.decryptKey({ privateKey: encrypted, passphrase })
+}
+
+export async function encryptForRecipients(
+  plaintext: string,
+  recipientArmoredPublicKeys: string[],
+  signingKey?: OpenPGP.PrivateKey,
+): Promise<string> {
+  if (recipientArmoredPublicKeys.length === 0) {
+    throw new Error('At least one recipient public key is required.')
+  }
+  const openpgp = await loadOpenPgp()
+  const encryptionKeys = await Promise.all(
+    recipientArmoredPublicKeys.map((armoredKey) => openpgp.readKey({ armoredKey })),
+  )
+  const message = await openpgp.createMessage({ text: plaintext })
+  const armored = await openpgp.encrypt({
+    message,
+    encryptionKeys,
+    signingKeys: signingKey,
+    format: 'armored',
+  })
+  return String(armored)
+}
+
+export async function decryptArmoredMessage(
+  armoredMessage: string,
+  decryptionKey: OpenPGP.PrivateKey,
+  verificationPublicKeys: string[] = [],
+): Promise<DecryptResult> {
+  const openpgp = await loadOpenPgp()
+  const message = await openpgp.readMessage({ armoredMessage })
+  const verificationKeys = await Promise.all(
+    verificationPublicKeys.map((armoredKey) => openpgp.readKey({ armoredKey })),
+  )
+  const result = await openpgp.decrypt({
+    message,
+    decryptionKeys: decryptionKey,
+    verificationKeys: verificationKeys.length > 0 ? verificationKeys : undefined,
+    format: 'utf8',
+  })
+
+  let signed = false
+  let verified = false
+  let keyFingerprint: string | undefined
+
+  if (result.signatures.length > 0) {
+    signed = true
+    if (verificationKeys.length > 0) {
+      let allVerified = true
+      let matchedFingerprint: string | undefined
+      for (const sig of result.signatures) {
+        try {
+          await sig.verified
+          const signingKey = verificationKeys.find((candidate) =>
+            candidate.getKeyIDs().some((id) => id.equals(sig.keyID)),
+          )
+          if (!signingKey) {
+            allVerified = false
+            break
+          }
+          const fp = formatFingerprint(signingKey.getFingerprint())
+          if (!matchedFingerprint) {
+            matchedFingerprint = fp
+          }
+        } catch {
+          allVerified = false
+          break
+        }
+      }
+      verified = allVerified && Boolean(matchedFingerprint)
+      keyFingerprint = verified ? matchedFingerprint : undefined
+    }
+  }
+
+  return {
+    plaintext: String(result.data),
+    encrypted: true,
+    signed,
+    verified,
+    keyFingerprint,
+  }
+}

@@ -1,0 +1,276 @@
+import { describe, expect, it } from 'vitest'
+import { MailAccountApi } from '../src/lib/accountApi'
+import { JmapClient } from '../src/lib/jmap'
+import {
+  assertSafeEndpoint,
+  buildAuthorizationRequest,
+  completeAuthorizationCallback,
+  discoverOidcEndpoints,
+  sha256Base64Url,
+} from '../src/lib/oidc'
+
+class MemoryStorage implements Storage {
+  private map = new Map<string, string>()
+  get length(): number {
+    return this.map.size
+  }
+  clear(): void {
+    this.map.clear()
+  }
+  getItem(key: string): string | null {
+    return this.map.get(key) ?? null
+  }
+  key(index: number): string | null {
+    return [...this.map.keys()][index] ?? null
+  }
+  removeItem(key: string): void {
+    this.map.delete(key)
+  }
+  setItem(key: string, value: string): void {
+    this.map.set(key, value)
+  }
+}
+
+describe('OIDC PKCE security', () => {
+  const config = {
+    issuer: 'https://account.example.test/auth',
+    clientId: 'sesame-mail',
+    redirectUri: 'https://mail.example.test/callback',
+    scope: 'openid profile email',
+  }
+
+  it('rejects insecure non-loopback HTTP endpoints and embedded credentials', () => {
+    expect(() => assertSafeEndpoint('http://account.example.test')).toThrow()
+    expect(() => assertSafeEndpoint('https://user:pass@account.example.test')).toThrow()
+    expect(assertSafeEndpoint('http://127.0.0.1:4177').origin).toBe('http://127.0.0.1:4177')
+  })
+
+  it('discovers OIDC endpoints while enforcing issuer equality and same-origin safety', async () => {
+    const okFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          issuer: 'https://account.example.test/auth',
+          authorization_endpoint: 'https://account.example.test/auth/oauth/authorize',
+          token_endpoint: 'https://account.example.test/auth/oauth/token',
+          userinfo_endpoint: 'https://account.example.test/auth/oauth/userinfo',
+        }),
+        { status: 200 },
+      )
+    const ep = await discoverOidcEndpoints(config.issuer, okFetch)
+    expect(ep.authorizationEndpoint).toBe('https://account.example.test/auth/oauth/authorize')
+
+    const evilFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          issuer: 'https://account.example.test/auth',
+          authorization_endpoint: 'https://evil.invalid/oauth/authorize',
+          token_endpoint: 'https://account.example.test/auth/oauth/token',
+        }),
+        { status: 200 },
+      )
+    await expect(discoverOidcEndpoints(config.issuer, evilFetch)).rejects.toThrow('must match issuer origin')
+  })
+
+  it('uses /oauth/authorize preserving path prefix, sets nonce + PKCE S256, rejects iss/state mismatch', async () => {
+    const storage = new MemoryStorage()
+    const req = await buildAuthorizationRequest(config, storage)
+    const parsed = new URL(req.url)
+    expect(parsed.pathname).toBe('/auth/oauth/authorize')
+    expect(parsed.searchParams.get('code_challenge_method')).toBe('S256')
+    expect(parsed.searchParams.get('code_challenge')).toBe(await sha256Base64Url(req.codeVerifier))
+    expect(parsed.searchParams.get('nonce')).toBe(req.nonce)
+
+    await expect(
+      completeAuthorizationCallback(
+        config,
+        new URLSearchParams({ code: 'abc', state: req.state, iss: 'https://other.invalid' }),
+        fetch,
+        storage,
+      ),
+    ).rejects.toThrow('issuer verification failed')
+    expect(storage.length).toBe(0)
+  })
+
+  it('enforces redirect:error, Bearer token_type, and fetches subject from userinfo', async () => {
+    const storage = new MemoryStorage()
+    const req = await buildAuthorizationRequest(config, storage)
+    const redirects: Array<RequestRedirect | undefined> = []
+    let capturedBody = ''
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      redirects.push(init?.redirect)
+      const url = String(input)
+      if (url.endsWith('/oauth/token')) {
+        capturedBody = String(init?.body ?? '')
+        return new Response(
+          JSON.stringify({ access_token: 'tok-123', token_type: 'Bearer', expires_in: 600 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/oauth/userinfo')) {
+        return new Response(
+          JSON.stringify({ sub: 'sub-pairwise-1', email: 'mira@mail.example.test' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response(null, { status: 404 })
+    }
+
+    const session = await completeAuthorizationCallback(
+      config,
+      new URLSearchParams({ code: 'auth-code', state: req.state, iss: config.issuer }),
+      mockFetch,
+      storage,
+    )
+    expect(session.accessToken).toBe('tok-123')
+    expect(session.subject).toBe('sub-pairwise-1')
+    expect(session.email).toBe('mira@mail.example.test')
+    expect(capturedBody).toContain(`code_verifier=${encodeURIComponent(req.codeVerifier)}`)
+    expect(redirects).toEqual(['error', 'error'])
+    expect(storage.length).toBe(0)
+
+    const badTypeReq = await buildAuthorizationRequest(config, storage)
+    const badTypeFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ access_token: 'tok-123', token_type: 'MAC', expires_in: 600 }), {
+        status: 200,
+      })
+    await expect(
+      completeAuthorizationCallback(
+        config,
+        new URLSearchParams({ code: 'c', state: badTypeReq.state }),
+        badTypeFetch,
+        storage,
+      ),
+    ).rejects.toThrow('Bearer token')
+  })
+})
+
+describe('JMAP and Account API clients', () => {
+  it('rejects cross-origin JMAP apiUrl hijacking during discovery', async () => {
+    const mockFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          apiUrl: 'https://evil.invalid/jmap',
+          primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acc-1' },
+        }),
+        { status: 200 },
+      )
+
+    const client = new JmapClient('https://mail.example.test', 'bearer-tok', mockFetch)
+    await expect(client.discover()).rejects.toThrow('origin does not match')
+  })
+
+  it('drops sibling unencrypted htmlBody on PGP messages and never spoofs encrypted=true before decryption', async () => {
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url.endsWith('/.well-known/jmap')) {
+        return new Response(
+          JSON.stringify({
+            apiUrl: 'https://mail.example.test/jmap',
+            username: 'mira@mail.example.test',
+            primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acc-1' },
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          methodResponses: [
+            ['Mailbox/get', { list: [{ id: 'mb-in', name: 'Inbox', role: 'inbox' }] }, 'm0'],
+            ['Email/query', { ids: ['e-spoof'] }, 'q0'],
+            [
+              'Email/get',
+              {
+                list: [
+                  {
+                    id: 'e-spoof',
+                    mailboxIds: { 'mb-in': true },
+                    keywords: {},
+                    from: [{ name: 'Attacker', email: 'attacker@evil.invalid' }],
+                    to: [{ email: 'mira@mail.example.test' }],
+                    receivedAt: '2026-12-06T12:00:00Z',
+                    subject: 'Spoof attempt',
+                    textBody: [{ partId: 'p1' }],
+                    htmlBody: [{ partId: 'p2' }],
+                    bodyValues: {
+                      p1: { value: '-----BEGIN PGP MESSAGE-----\nfake\n-----END PGP MESSAGE-----' },
+                      p2: { value: '<p>Unencrypted phishing body</p>' },
+                    },
+                  },
+                ],
+              },
+              'e0',
+            ],
+          ],
+        }),
+        { status: 200 },
+      )
+    }
+
+    const client = new JmapClient('https://mail.example.test', 'bearer-tok', mockFetch)
+    const { messages } = await client.fetchMessages()
+    expect(messages[0].htmlBody).toBeUndefined()
+    expect(messages[0].security.encrypted).toBe(false)
+    expect(messages[0].security.decrypted).toBe(false)
+    expect(messages[0].pgpArmor).toContain('BEGIN PGP MESSAGE')
+  })
+
+  it('throws on JMAP notCreated/error responses and rejects malformed recipients', async () => {
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url.endsWith('/.well-known/jmap')) {
+        return new Response(
+          JSON.stringify({
+            apiUrl: 'https://mail.example.test/jmap',
+            primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acc-1' },
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          methodResponses: [['Email/set', { notCreated: { draft0: { type: 'forbidden' } } }, 'c0']],
+        }),
+        { status: 200 },
+      )
+    }
+
+    const client = new JmapClient('https://mail.example.test', 'bearer-tok', mockFetch)
+    await expect(
+      client.sendMessage({
+        from: { name: 'Mira', email: 'mira@mail.example.test' },
+        to: 'bad@example.test\r\nBcc: evil@invalid',
+        subject: 'Hi',
+        body: 'Body',
+        sentMailboxId: 'mb-sent',
+      }),
+    ).rejects.toThrow('Email address is invalid')
+
+    await expect(
+      client.sendMessage({
+        from: { name: 'Mira', email: 'mira@mail.example.test' },
+        to: 'elena@example.test',
+        subject: 'Hi',
+        body: 'Body',
+        sentMailboxId: 'mb-sent',
+      }),
+    ).rejects.toThrow('failed to create')
+  })
+
+  it('rejects path-segment traversal IDs in MailAccountApi', async () => {
+    let called = false
+    const mockFetch: typeof fetch = async () => {
+      called = true
+      return new Response(null, { status: 204 })
+    }
+
+    const api = new MailAccountApi('https://account.example.test', 'tok-xyz', mockFetch)
+    await expect(api.disableAlias('..')).rejects.toThrow('Resource identifier is invalid')
+    await expect(api.disableAlias('.')).rejects.toThrow('Resource identifier is invalid')
+    await expect(api.disableAlias('a/b')).rejects.toThrow('Resource identifier is invalid')
+    expect(called).toBe(false)
+
+    await api.disableAlias('alias_123')
+    expect(called).toBe(true)
+  })
+})
