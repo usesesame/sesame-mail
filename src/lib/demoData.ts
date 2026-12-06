@@ -67,6 +67,8 @@ export function createDemoMessages(): MailMessage[] {
         '',
         'Thank you for your order from Birch Books. Your hardcover copies ship from our Helsinki warehouse within two business days.',
       ].join('\n'),
+      htmlBody:
+        '<p>Order confirmation for order #BB-20419.</p><p>Total paid: €38.40.</p><p>Thank you for your order from Birch Books. Your hardcover copies ship from our Helsinki warehouse within two business days.</p><p><img src="https://images.birch-books.test/receipt-logo.png" alt="Birch Books"></p>',
       deliveredToAliasId: 'alias-2',
       security: {
         encrypted: false,

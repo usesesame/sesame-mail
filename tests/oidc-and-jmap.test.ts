@@ -163,10 +163,13 @@ describe('JMAP and Account API clients', () => {
   it('drops sibling unencrypted htmlBody on PGP messages and never spoofs encrypted=true before decryption', async () => {
     const mockFetch: typeof fetch = async (input) => {
       const url = String(input)
+      if (url.endsWith('/jmap/session')) {
+        return new Response(null, { status: 404 })
+      }
       if (url.endsWith('/.well-known/jmap')) {
         return new Response(
           JSON.stringify({
-            apiUrl: 'https://mail.example.test/jmap',
+            apiUrl: '/jmap/',
             username: 'mira@mail.example.test',
             primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acc-1' },
           }),
@@ -216,13 +219,24 @@ describe('JMAP and Account API clients', () => {
   })
 
   it('throws on JMAP notCreated/error responses and rejects malformed recipients', async () => {
-    const mockFetch: typeof fetch = async (input) => {
+    const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input)
-      if (url.endsWith('/.well-known/jmap')) {
+      if (url.endsWith('/jmap/session')) {
         return new Response(
           JSON.stringify({
-            apiUrl: 'https://mail.example.test/jmap',
+            apiUrl: '/jmap/',
             primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acc-1' },
+          }),
+          { status: 200 },
+        )
+      }
+      const reqBody = typeof init?.body === 'string' ? init.body : ''
+      if (reqBody.includes('Identity/get')) {
+        return new Response(
+          JSON.stringify({
+            methodResponses: [
+              ['Identity/get', { list: [{ id: 'id-1', email: 'mira@mail.example.test' }] }, 'i0'],
+            ],
           }),
           { status: 200 },
         )
@@ -272,5 +286,59 @@ describe('JMAP and Account API clients', () => {
 
     await api.disableAlias('alias_123')
     expect(called).toBe(true)
+  })
+
+  it('ignores dot-segment blobId traversal and oversized PGP attachments', async () => {
+    const fetchedUrls: string[] = []
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input)
+      fetchedUrls.push(url)
+      if (url.endsWith('/jmap/session')) {
+        return new Response(
+          JSON.stringify({
+            apiUrl: '/jmap/',
+            downloadUrl: '/jmap/download/{accountId}/{blobId}/{name}?type={type}',
+            primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acc-1' },
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          methodResponses: [
+            ['Mailbox/get', { list: [{ id: 'mb-in', name: 'Inbox', role: 'inbox' }] }, 'm0'],
+            ['Email/query', { ids: ['e-traversal', 'e-oversized'] }, 'q0'],
+            [
+              'Email/get',
+              {
+                list: [
+                  {
+                    id: 'e-traversal',
+                    mailboxIds: { 'mb-in': true },
+                    subject: 'Traversal attempt',
+                    attachments: [{ blobId: '..', name: 'encrypted.asc', size: 512 }],
+                  },
+                  {
+                    id: 'e-oversized',
+                    mailboxIds: { 'mb-in': true },
+                    subject: 'Huge asc',
+                    attachments: [{ blobId: 'blob-big', name: 'big.asc', size: 10 * 1024 * 1024 }],
+                  },
+                ],
+              },
+              'e0',
+            ],
+          ],
+        }),
+        { status: 200 },
+      )
+    }
+
+    const client = new JmapClient('https://mail.example.test', 'bearer-tok', mockFetch)
+    const { messages } = await client.fetchMessages()
+    expect(messages).toHaveLength(2)
+    expect(messages[0].pgpArmor).toBeUndefined()
+    expect(messages[1].pgpArmor).toBeUndefined()
+    expect(fetchedUrls.some((u) => u.includes('/jmap/download/'))).toBe(false)
   })
 })

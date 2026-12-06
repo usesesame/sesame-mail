@@ -1,16 +1,54 @@
 import { assertSafeEndpoint } from './oidc'
 import type { MailAlias, MailAppPassword, MailCustomDomain } from './types'
 
-export interface MailboxProfileResponse {
-  mailbox: {
-    id: string
-    primaryAddress: string
-    mailShard: string
-    status: string
-    quotaBytes: number
+export class AccountApiError extends Error {
+  readonly status: number
+  readonly code: string
+
+  constructor(message: string, status: number, code: string) {
+    super(message)
+    this.name = 'AccountApiError'
+    this.status = status
+    this.code = code
   }
+}
+
+export interface MailboxProfileResponse {
+  id: string
+  primaryAddress: string
+  mailShard: string
+  planTier: string
+  emailVerified: boolean
+  pgpFingerprint?: string
+  quotaBytes: number
+  usedBytes: number
   aliases: MailAlias[]
-  domains: MailCustomDomain[]
+  customDomains: MailCustomDomain[]
+}
+
+export interface ServerMailPreferences {
+  remoteImages: 'ask' | 'never'
+  summaryCards: boolean
+  version: number
+}
+
+export function parseServerPreferences(raw: unknown): ServerMailPreferences {
+  const record = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null
+  if (
+    !record ||
+    (record.remoteImages !== 'ask' && record.remoteImages !== 'never') ||
+    typeof record.summaryCards !== 'boolean' ||
+    typeof record.version !== 'number' ||
+    !Number.isSafeInteger(record.version) ||
+    record.version < 0
+  ) {
+    throw new Error('Mail settings from the server could not be read.')
+  }
+  return { remoteImages: record.remoteImages, summaryCards: record.summaryCards, version: record.version }
+}
+
+export interface CreatedAppPasswordResponse extends MailAppPassword {
+  secret: string
 }
 
 const SAFE_SEGMENT_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/
@@ -27,10 +65,10 @@ export class MailAccountApi {
   private readonly accessToken: string
   private readonly fetchImpl: typeof fetch
 
-  constructor(baseUrl: string, accessToken: string, fetchImpl: typeof fetch = fetch) {
+  constructor(baseUrl: string, accessToken: string, fetchImpl?: typeof fetch) {
     this.baseUrl = assertSafeEndpoint(baseUrl)
     this.accessToken = accessToken
-    this.fetchImpl = fetchImpl
+    this.fetchImpl = fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
   }
 
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -38,7 +76,8 @@ export class MailAccountApi {
     if (url.origin !== this.baseUrl.origin || !url.pathname.startsWith('/v1/mail/')) {
       throw new Error('Account API path escapes /v1/mail/.')
     }
-    const response = await this.fetchImpl(url.toString(), {
+    const fetcher = this.fetchImpl
+    const response = await fetcher(url.toString(), {
       method,
       headers: {
         Authorization: `Bearer ${this.accessToken}`,
@@ -49,14 +88,37 @@ export class MailAccountApi {
       redirect: 'error',
     })
     if (!response.ok) {
-      throw new Error(`Account API request failed with status ${response.status}.`)
+      const payload = (await response.json().catch(() => null)) as {
+        error?: { code?: string; message?: string }
+      } | null
+      const code = typeof payload?.error?.code === 'string' ? payload.error.code : 'request_failed'
+      const message =
+        typeof payload?.error?.message === 'string' && payload.error.message.trim()
+          ? payload.error.message
+          : `Account API request failed with status ${response.status}.`
+      throw new AccountApiError(message, response.status, code)
     }
     if (response.status === 204) return undefined as T
     return (await response.json()) as T
   }
 
+  activateMailbox(localPart: string): Promise<MailboxProfileResponse> {
+    return this.request<MailboxProfileResponse>('POST', '/v1/mail/mailbox', {
+      localPart: localPart.trim().toLowerCase(),
+    })
+  }
+
   getMailbox(): Promise<MailboxProfileResponse> {
     return this.request<MailboxProfileResponse>('GET', '/v1/mail/mailbox')
+  }
+
+  async getPreferences(): Promise<ServerMailPreferences> {
+    return parseServerPreferences(await this.request<unknown>('GET', '/v1/mail/preferences'))
+  }
+
+  async updatePreferences(next: ServerMailPreferences): Promise<ServerMailPreferences> {
+    const body = parseServerPreferences(next)
+    return parseServerPreferences(await this.request<unknown>('PUT', '/v1/mail/preferences', body))
   }
 
   createAlias(localPart: string, domain?: string): Promise<MailAlias> {
@@ -70,8 +132,15 @@ export class MailAccountApi {
     return this.request<void>('DELETE', `/v1/mail/aliases/${assertSafePathSegment(aliasId)}`)
   }
 
-  registerPublicKey(publicKey: string): Promise<{ fingerprint: string }> {
-    return this.request<{ fingerprint: string }>('PUT', '/v1/mail/pgp-key', { publicKey })
+  async registerPublicKey(publicKey: string): Promise<MailboxProfileResponse> {
+    const trimmed = publicKey.trim()
+    if (
+      !trimmed.startsWith('-----BEGIN PGP PUBLIC KEY BLOCK-----') ||
+      trimmed.includes('PRIVATE KEY')
+    ) {
+      throw new Error('Only armored OpenPGP public keys may be uploaded.')
+    }
+    return this.request<MailboxProfileResponse>('PUT', '/v1/mail/pgp-key', { publicKey: trimmed })
   }
 
   claimDomain(domain: string): Promise<MailCustomDomain> {
@@ -82,12 +151,12 @@ export class MailAccountApi {
     return this.request<MailCustomDomain>('POST', `/v1/mail/domains/${assertSafePathSegment(domainId)}/verify`)
   }
 
-  listAppPasswords(): Promise<{ passwords: MailAppPassword[] }> {
-    return this.request<{ passwords: MailAppPassword[] }>('GET', '/v1/mail/app-passwords')
+  listAppPasswords(): Promise<{ appPasswords: MailAppPassword[] }> {
+    return this.request<{ appPasswords: MailAppPassword[] }>('GET', '/v1/mail/app-passwords')
   }
 
-  createAppPassword(label: string): Promise<{ password: MailAppPassword; secret: string }> {
-    return this.request<{ password: MailAppPassword; secret: string }>('POST', '/v1/mail/app-passwords', {
+  createAppPassword(label: string): Promise<CreatedAppPasswordResponse> {
+    return this.request<CreatedAppPasswordResponse>('POST', '/v1/mail/app-passwords', {
       label: label.trim(),
     })
   }

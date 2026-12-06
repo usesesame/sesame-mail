@@ -1,25 +1,31 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
+
   interface Props {
     fromOptions: string[]
     initialTo?: string
     initialSubject?: string
+    signature?: string
+    sending?: boolean
     onClose: () => void
     onSend: (draft: { from: string; to: string; subject: string; body: string }) => void
   }
 
-  const { fromOptions, initialTo = '', initialSubject = '', onClose, onSend }: Props = $props()
+  const {
+    fromOptions,
+    initialTo = '',
+    initialSubject = '',
+    signature = '',
+    sending = false,
+    onClose,
+    onSend,
+  }: Props = $props()
 
-  let from = $state('')
-  let to = $state('')
-  let subject = $state('')
-  let body = $state('')
+  let from = $state(untrack(() => fromOptions[0] ?? ''))
+  let to = $state(untrack(() => initialTo))
+  let subject = $state(untrack(() => initialSubject))
+  let body = $state(untrack(() => (signature.trim() ? `\n\n-- \n${signature}` : '')))
   let error = $state('')
-
-  $effect(() => {
-    from = fromOptions[0] ?? ''
-    to = initialTo
-    subject = initialSubject
-  })
 
   function handleSubmit(event: SubmitEvent): void {
     event.preventDefault()
@@ -76,7 +82,7 @@
 
       <div class="modal-actions">
         <button type="button" class="secondary-button" onclick={onClose}>Cancel</button>
-        <button type="submit" class="primary-button">Send</button>
+        <button type="submit" class="primary-button" disabled={sending}>{sending ? 'Sending...' : 'Send'}</button>
       </div>
     </form>
   </div>

@@ -149,11 +149,26 @@ export async function decryptArmoredMessage(
     }
   }
 
+  const rawPlaintext = String(result.data)
+  const plaintext = unwrapPgpMimePlaintext(rawPlaintext)
+
   return {
-    plaintext: String(result.data),
+    plaintext,
     encrypted: true,
     signed,
     verified,
     keyFingerprint,
   }
+}
+
+function unwrapPgpMimePlaintext(raw: string): string {
+  const normalized = raw.replace(/\r\n/g, '\n')
+  const headerEnd = normalized.indexOf('\n\n')
+  if (headerEnd <= 0) return raw
+  const headerBlock = normalized.slice(0, headerEnd)
+  if (!/^(Content-Type|MIME-Version|From|To|Subject):/im.test(headerBlock)) {
+    return raw
+  }
+  const body = normalized.slice(headerEnd + 2).trim()
+  return body || raw
 }

@@ -1,0 +1,250 @@
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import App from '../src/App.svelte'
+import { ACCOUNT_API, ADDRESS, FakeServer, ISSUER, endLiveSession, json, startLiveSession } from './support/liveServer'
+
+let server: FakeServer
+
+beforeEach(() => {
+  window.localStorage.clear()
+  server = new FakeServer()
+  startLiveSession(server)
+})
+
+afterEach(() => {
+  cleanup()
+  endLiveSession()
+})
+
+async function signIn(): Promise<void> {
+  render(App)
+  await waitFor(() => expect(screen.getAllByRole('button', { name: /Account menu/ }).length).toBeGreaterThan(0))
+}
+
+function emailSetCalls(): number {
+  return server.count((call) => {
+    const calls = (call.body as { methodCalls?: unknown[][] } | undefined)?.methodCalls
+    return Array.isArray(calls) && calls[0]?.[0] === 'Email/set'
+  })
+}
+
+describe('signed-in mail', () => {
+  it('signs in from the callback and shows the mailbox', async () => {
+    await signIn()
+    await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
+    expect(screen.getByText(ADDRESS)).toBeTruthy()
+    expect(screen.getByRole('menuitem', { name: 'Sign out' })).toBeTruthy()
+  })
+
+  it('reports a sent message as sent when the refresh after it fails', async () => {
+    server.failRefresh = true
+    await signIn()
+    await fireEvent.click(screen.getByRole('button', { name: 'Compose' }))
+    await fireEvent.input(screen.getByLabelText('To'), { target: { value: 'lena@example.test' } })
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Message sent. Refresh to see it in Sent.'))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(emailSetCalls()).toBe(1)
+  })
+
+  it('sends once when Send is pressed twice', async () => {
+    server.holdEmailSet = true
+    await signIn()
+    await fireEvent.click(screen.getByRole('button', { name: 'Compose' }))
+    await fireEvent.input(screen.getByLabelText('To'), { target: { value: 'lena@example.test' } })
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(server.heldEmailSet.length).toBe(1))
+    const button = screen.getByRole('button', { name: 'Sending...' }) as HTMLButtonElement
+    expect(button.disabled).toBe(true)
+    await fireEvent.submit(button.closest('form') as HTMLFormElement)
+    for (const release of server.heldEmailSet) release()
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Message sent.'))
+    expect(emailSetCalls()).toBe(1)
+  })
+})
+
+const navigation = vi.hoisted(() => ({ urls: [] as string[] }))
+vi.mock('../src/lib/navigate', () => ({
+  navigateTo: (url: string) => {
+    navigation.urls.push(url)
+  },
+}))
+
+describe('sign out', () => {
+  beforeEach(() => {
+    navigation.urls = []
+  })
+
+  async function signOutFromMenu(): Promise<void> {
+    await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Sign out' }))
+  }
+
+  it('ends the account session through the end session address after clearing Mail', async () => {
+    await signIn()
+    await signOutFromMenu()
+    expect(screen.getByRole('button', { name: 'Sign in with Sesame' })).toBeTruthy()
+    expect(navigation.urls).toHaveLength(1)
+    const target = new URL(navigation.urls[0])
+    expect(`${target.origin}${target.pathname}`).toBe(`${ISSUER}/oauth/end_session`)
+    expect(target.searchParams.get('id_token_hint')).toBe('fictional.id.token')
+    expect(target.searchParams.get('client_id')).toBe('sesame-mail')
+    expect(target.searchParams.get('post_logout_redirect_uri')).toBe(`${window.location.origin}/`)
+    expect(navigation.urls[0]).not.toContain('fictional-access')
+  })
+
+  it('signs out of Mail only when the server has no end session address', async () => {
+    server.route(`GET ${ISSUER}/.well-known/openid-configuration`, () =>
+      json({ issuer: ISSUER, authorization_endpoint: `${ISSUER}/oauth/authorize`, token_endpoint: `${ISSUER}/oauth/token` }),
+    )
+    await signIn()
+    await signOutFromMenu()
+    expect(screen.getByRole('button', { name: 'Sign in with Sesame' })).toBeTruthy()
+    expect(navigation.urls).toEqual([])
+  })
+
+  it('ignores an end session address on another origin', async () => {
+    server.route(`GET ${ISSUER}/.well-known/openid-configuration`, () =>
+      json({
+        issuer: ISSUER,
+        authorization_endpoint: `${ISSUER}/oauth/authorize`,
+        token_endpoint: `${ISSUER}/oauth/token`,
+        end_session_endpoint: 'https://elsewhere.example.test/logout',
+      }),
+    )
+    await signIn()
+    await signOutFromMenu()
+    expect(navigation.urls).toEqual([])
+  })
+
+  it('signs out of Mail only when no usable ID token came back', async () => {
+    server.route(`POST ${ISSUER}/oauth/token`, () =>
+      json({ access_token: 'fictional-access', token_type: 'Bearer', expires_in: 900, id_token: 'not a token' }),
+    )
+    await signIn()
+    await signOutFromMenu()
+    expect(navigation.urls).toEqual([])
+  })
+})
+
+describe('mail settings on the server', () => {
+  function putBodies(): Array<Record<string, unknown>> {
+    return server.calls
+      .filter((call) => call.method === 'PUT' && call.url === `${ACCOUNT_API}/v1/mail/preferences`)
+      .map((call) => call.body as Record<string, unknown>)
+  }
+
+  async function openGeneral(): Promise<void> {
+    await fireEvent.click(screen.getAllByRole('button', { name: 'Settings' })[0])
+    await fireEvent.click(screen.getByRole('button', { name: 'General' }))
+  }
+
+  it('loads remote images and summary cards from the server', async () => {
+    server.route(`GET ${ACCOUNT_API}/v1/mail/preferences`, () => json({ remoteImages: 'never', summaryCards: false, version: 4 }))
+    await signIn()
+    await openGeneral()
+    expect((screen.getByRole('radio', { name: 'Never load' }) as HTMLInputElement).checked).toBe(true)
+    expect(screen.getByRole('switch', { name: 'Summary cards' }).getAttribute('aria-checked')).toBe('false')
+  })
+
+  it('saves changes in order with the latest version', async () => {
+    let version = 3
+    server.route(`GET ${ACCOUNT_API}/v1/mail/preferences`, () => json({ remoteImages: 'ask', summaryCards: true, version }))
+    server.route(`PUT ${ACCOUNT_API}/v1/mail/preferences`, (_url, _init, body) => {
+      const next = body as { remoteImages: string; summaryCards: boolean; version: number }
+      if (next.version !== version) return json({ error: { code: 'mail_preferences_changed' } }, 409)
+      version += 1
+      return json({ remoteImages: next.remoteImages, summaryCards: next.summaryCards, version })
+    })
+    await signIn()
+    await openGeneral()
+    await fireEvent.click(screen.getByRole('radio', { name: 'Never load' }))
+    await fireEvent.click(screen.getByRole('switch', { name: 'Summary cards' }))
+    await waitFor(() => expect(putBodies()).toHaveLength(2))
+    expect(putBodies()).toEqual([
+      { remoteImages: 'never', summaryCards: true, version: 3 },
+      { remoteImages: 'never', summaryCards: false, version: 4 },
+    ])
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  it('reloads settings changed in another window', async () => {
+    let calls = 0
+    server.route(`GET ${ACCOUNT_API}/v1/mail/preferences`, () => {
+      calls += 1
+      return calls === 1
+        ? json({ remoteImages: 'ask', summaryCards: true, version: 1 })
+        : json({ remoteImages: 'ask', summaryCards: false, version: 2 })
+    })
+    server.route(`PUT ${ACCOUNT_API}/v1/mail/preferences`, () => json({ error: { code: 'mail_preferences_changed' } }, 409))
+    await signIn()
+    await openGeneral()
+    await fireEvent.click(screen.getByRole('radio', { name: 'Never load' }))
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('changed in another window'))
+    expect((screen.getByRole('radio', { name: 'Ask' }) as HTMLInputElement).checked).toBe(true)
+    expect(screen.getByRole('switch', { name: 'Summary cards' }).getAttribute('aria-checked')).toBe('false')
+  })
+
+  it('shows what the server holds after a failed save, on screen and in the browser copy', async () => {
+    let held: { remoteImages: string; summaryCards: boolean; version: number } = { remoteImages: 'ask', summaryCards: true, version: 1 }
+    let puts = 0
+    const release: Array<() => void> = []
+    server.route(`GET ${ACCOUNT_API}/v1/mail/preferences`, () => json(held))
+    server.route(`PUT ${ACCOUNT_API}/v1/mail/preferences`, async (_url, _init, body) => {
+      puts += 1
+      const next = body as typeof held
+      if (puts === 1) await new Promise<void>((resolve) => release.push(resolve))
+      if (puts === 3) return json({ error: { code: 'too_many_attempts' } }, 429)
+      if (next.version !== held.version) return json({ error: { code: 'mail_preferences_changed' } }, 409)
+      held = { remoteImages: next.remoteImages, summaryCards: next.summaryCards, version: held.version + 1 }
+      return json(held)
+    })
+    await signIn()
+    await openGeneral()
+    await fireEvent.click(screen.getByRole('radio', { name: 'Never load' }))
+    await waitFor(() => expect(release.length).toBe(1))
+    await fireEvent.click(screen.getByRole('switch', { name: 'Summary cards' }))
+    await fireEvent.click(screen.getByRole('radio', { name: 'Ask' }))
+    release[0]()
+    await waitFor(() => expect(puts).toBe(3))
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Mail settings could not be saved. Try again.'))
+    const screenCards = screen.getByRole('switch', { name: 'Summary cards' }).getAttribute('aria-checked') === 'true'
+    const screenImages = (screen.getByRole('radio', { name: 'Never load' }) as HTMLInputElement).checked ? 'never' : 'ask'
+    expect({ remoteImages: screenImages, summaryCards: screenCards }).toEqual({ remoteImages: held.remoteImages, summaryCards: held.summaryCards })
+    const stored = JSON.parse(window.localStorage.getItem('sesame-mail.preferences') ?? '{}')
+    expect({ remoteImages: stored.remoteImages, summaryCards: stored.smartCards }).toEqual({ remoteImages: held.remoteImages, summaryCards: held.summaryCards })
+  })
+
+  it('writes the server values to the browser copy after a failed save', async () => {
+    let gets = 0
+    server.route(`GET ${ACCOUNT_API}/v1/mail/preferences`, () => {
+      gets += 1
+      return json(gets === 1 ? { remoteImages: 'ask', summaryCards: true, version: 1 } : { remoteImages: 'ask', summaryCards: false, version: 2 })
+    })
+    server.route(`PUT ${ACCOUNT_API}/v1/mail/preferences`, () => json({ error: { code: 'mail_error' } }, 500))
+    await signIn()
+    await openGeneral()
+    await fireEvent.click(screen.getByRole('radio', { name: 'Never load' }))
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Mail settings could not be saved. Try again.'))
+    const stored = JSON.parse(window.localStorage.getItem('sesame-mail.preferences') ?? '{}')
+    expect({ remoteImages: stored.remoteImages, smartCards: stored.smartCards }).toEqual({ remoteImages: 'ask', smartCards: false })
+    expect(screen.getByRole('switch', { name: 'Summary cards' }).getAttribute('aria-checked')).toBe('false')
+  })
+
+  it('puts the old setting back when saving fails', async () => {
+    server.route(`PUT ${ACCOUNT_API}/v1/mail/preferences`, () => json({ error: { code: 'mail_error' } }, 500))
+    await signIn()
+    await openGeneral()
+    await fireEvent.click(screen.getByRole('radio', { name: 'Never load' }))
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Mail settings could not be saved. Try again.'))
+    expect((screen.getByRole('radio', { name: 'Ask' }) as HTMLInputElement).checked).toBe(true)
+  })
+
+  it('keeps the theme in this browser only', async () => {
+    await signIn()
+    await openGeneral()
+    await fireEvent.click(screen.getByRole('radio', { name: 'Dark' }))
+    expect(putBodies()).toEqual([])
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
+  })
+})

@@ -14,6 +14,7 @@ export interface OidcEndpoints {
   authorizationEndpoint: string
   tokenEndpoint: string
   userinfoEndpoint: string
+  endSessionEndpoint?: string
   issParameterSupported?: boolean
 }
 
@@ -22,6 +23,35 @@ export interface OidcSession {
   expiresAt: number
   subject: string
   email?: string
+  idToken?: string
+}
+
+const MAX_ID_TOKEN_LENGTH = 8192
+const ID_TOKEN_PATTERN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/
+
+export function cleanIdToken(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || raw.length > MAX_ID_TOKEN_LENGTH || !ID_TOKEN_PATTERN.test(raw)) {
+    return undefined
+  }
+  return raw
+}
+
+export function buildEndSessionUrl(
+  endpoints: OidcEndpoints,
+  input: { idToken?: string; clientId: string; postLogoutRedirectUri: string },
+): string | null {
+  const idToken = cleanIdToken(input.idToken)
+  if (!endpoints.endSessionEndpoint || !idToken) return null
+  const target = assertSafeEndpoint(endpoints.endSessionEndpoint)
+  const issuer = assertSafeEndpoint(endpoints.issuer)
+  if (target.origin !== issuer.origin) return null
+  const returnTo = assertSafeEndpoint(input.postLogoutRedirectUri)
+  target.search = ''
+  target.hash = ''
+  target.searchParams.set('id_token_hint', idToken)
+  target.searchParams.set('client_id', input.clientId)
+  target.searchParams.set('post_logout_redirect_uri', returnTo.toString())
+  return target.toString()
 }
 
 export function assertSafeEndpoint(rawUrl: string): URL {
@@ -105,6 +135,7 @@ export async function discoverOidcEndpoints(
     authorization_endpoint?: unknown
     token_endpoint?: unknown
     userinfo_endpoint?: unknown
+    end_session_endpoint?: unknown
     authorization_response_iss_parameter_supported?: unknown
   }
   if (typeof doc.issuer !== 'string' || doc.issuer.replace(/\/+$/, '') !== normalizedIssuer) {
@@ -126,11 +157,21 @@ export async function discoverOidcEndpoints(
     }
     userinfoEndpoint = uiUrl.toString()
   }
+  let endSessionEndpoint: string | undefined
+  if (typeof doc.end_session_endpoint === 'string' && doc.end_session_endpoint.length > 0) {
+    try {
+      const endUrl = assertSafeEndpoint(doc.end_session_endpoint)
+      if (endUrl.origin === issuerUrl.origin) endSessionEndpoint = endUrl.toString()
+    } catch {
+      endSessionEndpoint = undefined
+    }
+  }
   return {
     issuer: normalizedIssuer,
     authorizationEndpoint: authUrl.toString(),
     tokenEndpoint: tokenUrl.toString(),
     userinfoEndpoint,
+    endSessionEndpoint,
     issParameterSupported: doc.authorization_response_iss_parameter_supported === true,
   }
 }
@@ -227,6 +268,7 @@ export async function completeAuthorizationCallback(
     access_token?: unknown
     token_type?: unknown
     expires_in?: unknown
+    id_token?: unknown
   }
   if (typeof payload.access_token !== 'string' || payload.access_token.length === 0) {
     throw new Error('Token response is missing an access token.')
@@ -267,5 +309,6 @@ export async function completeAuthorizationCallback(
     expiresAt: Date.now() + expiresIn * 1000,
     subject,
     email,
+    idToken: cleanIdToken(payload.id_token),
   }
 }
