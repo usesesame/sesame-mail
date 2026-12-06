@@ -1,21 +1,37 @@
 <script lang="ts">
   import type * as OpenPGP from 'openpgp'
-  import { onMount, tick } from 'svelte'
+  import { onMount, tick, untrack } from 'svelte'
   import AccountMenu from './lib/components/AccountMenu.svelte'
-  import ComposeModal from './lib/components/ComposeModal.svelte'
+  import ComposeDock from './lib/components/ComposeDock.svelte'
+  import Composer from './lib/components/Composer.svelte'
   import SanitizedNodes from './lib/components/SanitizedNodes.svelte'
   import SesameMailMark from './lib/components/SesameMailMark.svelte'
+  import StorageView from './lib/components/StorageView.svelte'
+  import Toast from './lib/components/Toast.svelte'
+  import { collectContacts } from './lib/contacts'
+  import { DraftManager, formatSendTime } from './lib/drafts.svelte'
+  import { NoticeCenter } from './lib/notices.svelte'
+  import { slidingSelection } from './lib/slidingSelection'
   import { AccountApiError, MailAccountApi, type ServerMailPreferences } from './lib/accountApi'
-  import { buildAccountLinks, formatStorage } from './lib/accountLinks'
+  import { buildAccountLinks, formatBytes, formatStorage } from './lib/accountLinks'
   import {
     DEMO_ACCOUNT_ADDRESS,
     createDemoAliases,
     createDemoAppPasswords,
     createDemoDomains,
     createDemoMessages,
+    createDemoScheduled,
+    createDemoStorage,
   } from './lib/demoData'
   import { exportMessageToEml, exportMessagesToMbox, safeExportFilename } from './lib/export'
-  import { JmapClient, cleanIdentityInput, MAX_DISPLAY_NAME_LENGTH, MAX_SIGNATURE_LENGTH } from './lib/jmap'
+  import {
+    JmapClient,
+    cleanIdentityInput,
+    MAX_DISPLAY_NAME_LENGTH,
+    MAX_SIGNATURE_LENGTH,
+    SEND_LATER_LIMIT_SECONDS,
+    type ScheduledSend,
+  } from './lib/jmap'
   import {
     assertSafeEndpoint,
     buildAuthorizationRequest,
@@ -29,9 +45,14 @@
   import { parseMessageLocally } from './lib/parser'
   import {
     browserStorage,
+    clampListWidth,
     loadPreferences,
     resolveTheme,
     savePreferences,
+    LIST_WIDTH_MAX,
+    LIST_WIDTH_MIN,
+    UNDO_SEND_CHOICES,
+    type ComposeMode,
     type MailPreferences,
     type ThemePreference,
   } from './lib/preferences'
@@ -53,16 +74,19 @@
     MailboxRole,
   } from './lib/types'
 
-  type NavView = MailboxRole | 'settings'
-  type SettingsSection = 'general' | 'addresses' | 'encryption' | 'apps' | 'export' | 'account'
+  type SmartView = 'packages' | 'receipts' | 'alias'
+  type NavView = MailboxRole | SmartView | 'scheduled' | 'settings'
+  type SettingsSection = 'general' | 'compose' | 'addresses' | 'encryption' | 'apps' | 'storage' | 'export' | 'account'
 
-  const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSection; label: string }> = [
-    { id: 'general', label: 'General' },
-    { id: 'addresses', label: 'Addresses' },
-    { id: 'encryption', label: 'Encryption' },
-    { id: 'apps', label: 'Mail apps' },
-    { id: 'export', label: 'Export' },
-    { id: 'account', label: 'Account' },
+  const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSection; label: string; icon: string }> = [
+    { id: 'general', label: 'General', icon: 'M20 7h-9M14 17H5M17 20a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM7 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z' },
+    { id: 'compose', label: 'Compose', icon: 'M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z' },
+    { id: 'addresses', label: 'Addresses', icon: 'M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Zm0 0v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1' },
+    { id: 'encryption', label: 'Encryption', icon: 'M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4' },
+    { id: 'apps', label: 'Mail apps', icon: 'M4 5h16v11H4zM8 20h8M12 16v4' },
+    { id: 'storage', label: 'Storage', icon: 'M4 7c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3Zm0 0v10c0 1.7 3.6 3 8 3s8-1.3 8-3V7M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3' },
+    { id: 'export', label: 'Export', icon: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3' },
+    { id: 'account', label: 'Account', icon: 'M20 21a8 8 0 1 0-16 0M12 13a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z' },
   ]
 
   const FOLDERS: ReadonlyArray<{ id: MailboxRole; label: string }> = [
@@ -147,6 +171,9 @@
   let authError = $state('')
 
   let activeView = $state<NavView>('inbox')
+  let activeAliasId = $state('')
+  let aliasesOpen = $state(false)
+  let sendCaps = $state({ futureRelease: isDemoMode, sendLaterLimitSeconds: SEND_LATER_LIMIT_SECONDS, uploads: isDemoMode })
   let settingsSection = $state<SettingsSection>('general')
   let settingsSectionOpen = $state(false)
   let navOpen = $state(false)
@@ -181,10 +208,7 @@
   let viewHeadingEl = $state<HTMLHeadingElement | null>(null)
   let navToggleEl = $state<HTMLButtonElement | null>(null)
   let sidebarEl = $state<HTMLElement | null>(null)
-  let composeOpen = $state(false)
-  let sending = $state(false)
-  let composeReplyTo = $state('')
-  let composeSubject = $state('')
+  let listDragging = $state(false)
   let newAliasLocalPart = $state('')
   let newAliasNote = $state('')
   let newDomainName = $state('')
@@ -197,17 +221,47 @@
     isDemoMode ? '9D4A 2B11 C80E 7742 5F10 A2C9 6E33 1B88 4F8A 91C2' : '',
   )
   let keyPublished = $state(false)
-  let statusNotice = $state('')
   let searchInputEl = $state<HTMLInputElement | null>(null)
+  const demoStorage = isDemoMode ? createDemoStorage() : null
+  let scheduled = $state<ScheduledSend[]>(isDemoMode ? createDemoScheduled() : [])
+  let cancelingScheduled = $state<string[]>([])
+  let scheduledLoadSeq = 0
 
   let oidcEndpoints: OidcEndpoints | null = null
   let serverPrefsVersion: number | null = null
+  let serverHasComposePrefs = false
   let prefsSaveChain: Promise<void> = Promise.resolve()
-  let jmapClient: JmapClient | null = null
+  let jmapClient = $state.raw<JmapClient | null>(null)
   let accountApi: MailAccountApi | null = null
 
   const searchIndex = new LocalSearchIndex()
   const guard = new SessionGuard()
+  const notices = new NoticeCenter()
+  const drafts = new DraftManager({
+    client: () => jmapClient,
+    mailboxIds: () => mailboxIds,
+    displayName: () => displayName,
+    signature: () => signature,
+    defaultFrom: () => accountAddress || fromOptions[0] || '',
+    undoSeconds: () => preferences.undoSendSeconds,
+    canHold: () => sendCaps.futureRelease && preferences.undoSendSeconds <= sendCaps.sendLaterLimitSeconds,
+    composeExpanded: () => preferences.composeMode === 'expanded',
+    notices,
+    guard,
+    local: {
+      upsertDraft(message) {
+        const exists = messages.some((item) => item.id === message.id)
+        messages = exists ? messages.map((item) => (item.id === message.id ? message : item)) : [message, ...messages]
+      },
+      remove(id) {
+        messages = messages.filter((item) => item.id !== id)
+      },
+      addSent(message) {
+        messages = [message, ...messages.filter((item) => item.id !== message.id)]
+      },
+    },
+    afterSend: () => refreshLiveMessages(true),
+  })
 
   const resolvedTheme = $derived(resolveTheme(preferences.theme, prefersDark))
   const storageText = $derived(formatStorage(usedBytes, quotaBytes))
@@ -228,7 +282,7 @@
     preferences = { ...preferences, ...patch }
     if (preferences.remoteImages === 'never') showImagesForId = null
     savePreferences(preferenceStorage, preferences)
-    if (accountApi && ('remoteImages' in patch || 'smartCards' in patch)) {
+    if (accountApi && ('remoteImages' in patch || 'smartCards' in patch || 'composeMode' in patch || 'undoSendSeconds' in patch)) {
       const api = accountApi
       const gen = guard.snapshot()
       prefsSaveChain = prefsSaveChain.then(() => saveServerPreferences(api, gen, previous))
@@ -236,7 +290,14 @@
   }
 
   function applyServerPreferences(server: ServerMailPreferences): void {
-    preferences = { ...preferences, remoteImages: server.remoteImages, smartCards: server.summaryCards }
+    preferences = {
+      ...preferences,
+      remoteImages: server.remoteImages,
+      smartCards: server.summaryCards,
+      composeMode: server.composeMode ?? preferences.composeMode,
+      undoSendSeconds: server.undoSendSeconds ?? preferences.undoSendSeconds,
+    }
+    serverHasComposePrefs = server.composeMode !== undefined && server.undoSendSeconds !== undefined
     serverPrefsVersion = server.version
     if (preferences.remoteImages === 'never') showImagesForId = null
     savePreferences(preferenceStorage, preferences)
@@ -245,11 +306,17 @@
   async function saveServerPreferences(api: MailAccountApi, gen: number, previous: MailPreferences): Promise<void> {
     if (!guard.isCurrent(gen)) return
     try {
-      const version = serverPrefsVersion ?? (await api.getPreferences()).version
-      if (!guard.isCurrent(gen)) return
+      let version = serverPrefsVersion
+      if (version === null) {
+        const current = await api.getPreferences()
+        if (!guard.isCurrent(gen)) return
+        serverHasComposePrefs = current.composeMode !== undefined && current.undoSendSeconds !== undefined
+        version = current.version
+      }
       const saved = await api.updatePreferences({
         remoteImages: preferences.remoteImages,
         summaryCards: preferences.smartCards,
+        ...(serverHasComposePrefs ? { composeMode: preferences.composeMode, undoSendSeconds: preferences.undoSendSeconds } : {}),
         version,
       })
       if (!guard.isCurrent(gen)) return
@@ -261,17 +328,22 @@
         const fresh = await api.getPreferences()
         if (!guard.isCurrent(gen)) return
         applyServerPreferences(fresh)
-        statusNotice = changedElsewhere
-          ? 'Mail settings changed in another window, so they were reloaded.'
-          : 'Mail settings could not be saved. Try again.'
+        if (changedElsewhere) notices.show('Mail settings changed in another window, so they were reloaded.')
+        else notices.showError('Mail settings could not be saved. Try again.')
         return
       } catch {
         if (!guard.isCurrent(gen)) return
         serverPrefsVersion = null
       }
-      preferences = { ...preferences, remoteImages: previous.remoteImages, smartCards: previous.smartCards }
+      preferences = {
+        ...preferences,
+        remoteImages: previous.remoteImages,
+        smartCards: previous.smartCards,
+        composeMode: previous.composeMode,
+        undoSendSeconds: previous.undoSendSeconds,
+      }
       savePreferences(preferenceStorage, preferences)
-      statusNotice = 'Mail settings could not be saved. Try again.'
+      notices.showError('Mail settings could not be saved. Try again.')
     }
   }
 
@@ -336,10 +408,60 @@
     updatePreferences({ theme: next })
   }
 
-  function openFolder(folder: MailboxRole): void {
+  function openFolder(folder: MailboxRole | SmartView | 'scheduled', aliasId = ''): void {
     activeView = folder
+    activeAliasId = folder === 'alias' ? aliasId : ''
     messageOpen = false
     closeNav()
+  }
+
+  function openCompose(): void {
+    closeNav()
+    drafts.openNew()
+  }
+
+  function setListWidth(next: number, persist: boolean): void {
+    const width = clampListWidth(next)
+    preferences = { ...preferences, listWidth: width }
+    if (persist) savePreferences(preferenceStorage, preferences)
+  }
+
+  function splitterKeydown(event: KeyboardEvent): void {
+    const step = event.shiftKey ? 48 : 16
+    let next: number | null = null
+    if (event.key === 'ArrowLeft') next = preferences.listWidth - step
+    else if (event.key === 'ArrowRight') next = preferences.listWidth + step
+    else if (event.key === 'Home') next = LIST_WIDTH_MIN
+    else if (event.key === 'End') next = LIST_WIDTH_MAX
+    if (next === null) return
+    event.preventDefault()
+    setListWidth(next, true)
+  }
+
+  function splitterPointerdown(event: PointerEvent): void {
+    if (event.button !== 0) return
+    const target = event.currentTarget as HTMLElement
+    const layout = target.closest('.mail-layout')
+    if (!layout) return
+    const left = layout.getBoundingClientRect().left
+    target.setPointerCapture?.(event.pointerId)
+    listDragging = true
+    const move = (moveEvent: PointerEvent): void => setListWidth(moveEvent.clientX - left, false)
+    const up = (): void => {
+      listDragging = false
+      target.removeEventListener('pointermove', move)
+      target.removeEventListener('pointerup', up)
+      target.removeEventListener('pointercancel', up)
+      savePreferences(preferenceStorage, preferences)
+    }
+    target.addEventListener('pointermove', move)
+    target.addEventListener('pointerup', up)
+    target.addEventListener('pointercancel', up)
+  }
+
+  function toggleSidebar(): void {
+    preferences = { ...preferences, sidebarCollapsed: !preferences.sidebarCollapsed }
+    savePreferences(preferenceStorage, preferences)
   }
 
   function openSettings(section?: SettingsSection): void {
@@ -361,16 +483,56 @@
     return clean.charAt(0).toUpperCase() + clean.slice(1).replace(/[_-]+/g, ' ')
   }
 
+  const messageKinds = $derived(
+    new Map(
+      messages
+        .filter((message) => message.security.decrypted && message.mailbox !== 'trash' && message.mailbox !== 'drafts')
+        .flatMap((message) => {
+          const parsed = parseMessageLocally(message.from.name, message.subject, message.textBody)
+          return parsed ? [[message.id, parsed.kind] as const] : []
+        }),
+    ),
+  )
+
+  const aliasCounts = $derived(
+    messages.reduce<Record<string, number>>((counts, message) => {
+      const id = message.deliveredToAliasId
+      if (id && message.mailbox !== 'trash' && message.mailbox !== 'sent' && message.mailbox !== 'drafts') {
+        counts[id] = (counts[id] ?? 0) + 1
+      }
+      return counts
+    }, {}),
+  )
+
+  const aliasesWithMail = $derived(aliases.filter((alias) => (aliasCounts[alias.id] ?? 0) > 0))
+
+  function inView(message: MailMessage, view: NavView): boolean {
+    if (view === 'packages') return messageKinds.get(message.id) === 'shipment'
+    if (view === 'receipts') return messageKinds.get(message.id) === 'receipt'
+    if (view === 'alias') {
+      return message.deliveredToAliasId === activeAliasId && message.mailbox !== 'trash' && message.mailbox !== 'sent' && message.mailbox !== 'drafts'
+    }
+    return message.mailbox === view
+  }
+
+  const viewCounts = $derived({
+    packages: messages.filter((m) => messageKinds.get(m.id) === 'shipment').length,
+    receipts: messages.filter((m) => messageKinds.get(m.id) === 'receipt').length,
+    drafts: messages.filter((m) => m.mailbox === 'drafts').length,
+  })
+
   const filteredMessages = $derived.by(() => {
-    const role = isMailView(activeView) ? activeView : 'inbox'
+    const view: NavView = isMailView(activeView) ? activeView : 'inbox'
     searchIndex.indexAll(messages)
     const matchIds = searchIndex.search(searchQuery)
     return messages.filter((m) => {
-      if (m.mailbox !== role) return false
+      if (!inView(m, view)) return false
       if (matchIds && !matchIds.has(m.id)) return false
       return true
     })
   })
+
+  const storageRatio = $derived(quotaBytes > 0 ? Math.min(1, usedBytes / quotaBytes) : 0)
 
   const selectedMessage = $derived.by(() => {
     return (
@@ -412,18 +574,38 @@
     ),
   )
 
-  function isMailView(view: NavView): view is MailboxRole {
-    return (
-      view === 'inbox' ||
-      view === 'sent' ||
-      view === 'drafts' ||
-      view === 'archive' ||
-      view === 'trash'
-    )
+  const contacts = $derived(collectContacts(messages, fromOptions))
+  const inlineDraft = $derived(
+    selectedMessage ? (drafts.visible.find((draft) => draft.host === 'inline' && draft.replyToId === selectedMessage.id) ?? null) : null,
+  )
+
+  $effect(() => {
+    const current = selectedId
+    untrack(() => {
+      for (const draft of drafts.visible) {
+        if (draft.host === 'inline' && draft.replyToId !== current) drafts.setLayout(draft.key, { host: 'dock', state: 'minimised' })
+      }
+    })
+  })
+
+  function emptyText(view: NavView): string {
+    if (view === 'packages') return 'Shipping updates show up here.'
+    if (view === 'receipts') return 'Receipts and order confirmations show up here.'
+    if (view === 'alias') return 'No mail to this alias yet.'
+    if (view === 'drafts') return 'No drafts.'
+    return 'No messages in this folder.'
+  }
+
+  function isMailView(view: NavView): view is MailboxRole | SmartView {
+    return view !== 'settings' && view !== 'scheduled'
   }
 
   function viewTitle(view: NavView): string {
     if (view === 'settings') return 'Settings'
+    if (view === 'scheduled') return 'Scheduled'
+    if (view === 'packages') return 'Packages'
+    if (view === 'receipts') return 'Receipts'
+    if (view === 'alias') return aliases.find((alias) => alias.id === activeAliasId)?.note || 'Alias'
     return FOLDERS.find((folder) => folder.id === view)?.label ?? 'Inbox'
   }
 
@@ -525,14 +707,20 @@
       mailboxIds = mailResult.value.mailboxIds
       messages = mailResult.value.messages
       selectedId = mailResult.value.messages[0]?.id ?? ''
-      statusNotice = ''
     } else {
       messages = []
       selectedId = ''
-      statusNotice =
-        mailResult.reason instanceof Error
-          ? mailResult.reason.message
-          : 'Mail engine is syncing your mailbox.'
+      notices.showError(
+        mailResult.reason instanceof Error ? mailResult.reason.message : 'Mail engine is syncing your mailbox.',
+      )
+    }
+    try {
+      const caps = await jmapClient.capabilities()
+      if (!guard.isCurrent(gen)) return
+      sendCaps = caps
+      void loadScheduled()
+    } catch {
+      if (guard.isCurrent(gen)) sendCaps = { futureRelease: false, sendLaterLimitSeconds: 0, uploads: false }
     }
   }
 
@@ -574,11 +762,11 @@
         }
       }
       await hydrateLiveWorkspace(session)
-      if (keyNotice) statusNotice = keyNotice
+      if (keyNotice) notices.showError(keyNotice)
     } catch (err) {
       if (mailboxActivated) {
         needsMailboxActivation = false
-        statusNotice = err instanceof Error ? err.message : 'Mailbox created, but sync is pending.'
+        notices.showError(err instanceof Error ? err.message : 'Mailbox created, but sync is pending.')
       } else {
         claimError = err instanceof Error ? err.message : 'Unable to create mailbox.'
       }
@@ -618,6 +806,9 @@
     domains = []
     appPasswords = []
     messages = []
+    scheduled = []
+    cancelingScheduled = []
+    scheduledLoadSeq += 1
     selectedId = ''
     unlockedPrivateKey = null
     keyFingerprint = ''
@@ -626,7 +817,10 @@
     keyPassphrase = ''
     privateKeyInput = ''
     unlockPassphrase = ''
-    statusNotice = ''
+    notices.reset()
+    drafts.reset()
+    sendCaps = { futureRelease: false, sendLaterLimitSeconds: 0, uploads: false }
+    activeAliasId = ''
     authError = ''
     identityId = ''
     displayName = ''
@@ -647,6 +841,10 @@
   }
 
   function selectMessage(msg: MailMessage): void {
+    if (msg.mailbox === 'drafts') {
+      drafts.openExisting(msg)
+      return
+    }
     selectedId = msg.id
     messageOpen = true
     showSecurityDetail = false
@@ -658,29 +856,44 @@
     }
   }
 
-  async function moveSelected(target: MailboxRole): Promise<void> {
-    if (!selectedMessage) return
-    const targetId = selectedMessage.id
+  async function moveMessage(messageId: string, target: MailboxRole, from?: MailboxRole): Promise<boolean> {
     const gen = guard.snapshot()
     if (jmapClient) {
       if (!mailboxIds[target]) {
-        statusNotice = 'Destination mailbox is unavailable.'
-        return
+        notices.showError('Destination mailbox is unavailable.')
+        return false
       }
       try {
-        await jmapClient.moveToMailbox(targetId, mailboxIds[target])
+        await jmapClient.moveToMailbox(messageId, mailboxIds[target])
       } catch (err) {
-        if (!guard.isCurrent(gen)) return
-        statusNotice = err instanceof Error ? err.message : 'Unable to move message.'
-        return
+        if (guard.isCurrent(gen)) notices.showError(err instanceof Error ? err.message : 'Unable to move message.')
+        return false
       }
     }
-    if (!guard.isCurrent(gen)) return
-    messages = messages.map((item) =>
-      item.id === targetId ? { ...item, mailbox: target } : item,
-    )
+    if (!guard.isCurrent(gen)) return false
+    messages = messages.map((item) => (item.id === messageId ? { ...item, mailbox: target } : item))
+    if (from) {
+      const label = target === 'archive' ? 'Archived' : target === 'trash' ? 'Moved to Trash' : `Moved to ${FOLDERS.find((f) => f.id === target)?.label ?? target}`
+      notices.show(label, {
+        action: {
+          label: 'Undo',
+          run: () => {
+            void moveMessage(messageId, from).then((moved) => {
+              if (moved) notices.show('Moved back.')
+            })
+          },
+        },
+      })
+    }
+    return true
+  }
+
+  async function moveSelected(target: MailboxRole): Promise<void> {
+    if (!selectedMessage) return
+    const message = selectedMessage
+    const moved = await moveMessage(message.id, target, message.mailbox)
+    if (!moved) return
     messageOpen = false
-    statusNotice = target === 'archive' ? 'Message archived.' : 'Moved to trash.'
     void restoreFocusIfLost('.message-list .message-row', '.search-box input')
   }
 
@@ -694,13 +907,13 @@
         await accountApi.disableAlias(aliasId)
       } catch (err) {
         if (!guard.isCurrent(gen)) return
-        statusNotice = err instanceof Error ? err.message : 'Unable to turn off this alias.'
+        notices.showError(err instanceof Error ? err.message : 'Unable to turn off this alias.')
         return
       }
     }
     if (!guard.isCurrent(gen)) return
     aliases = aliases.map((item) => (item.id === aliasId ? { ...item, active: false } : item))
-    statusNotice = `${existing.address} is turned off.`
+    notices.show(`${existing.address} is turned off.`)
     void focusAfterRender(`[data-alias-row="${CSS.escape(aliasId)}"]`)
   }
 
@@ -721,10 +934,10 @@
         aliases = [created, ...aliases]
         newAliasLocalPart = ''
         newAliasNote = ''
-        statusNotice = `Created ${created.address}.`
+        notices.show(`Created ${created.address}.`)
       } catch (err) {
         if (!guard.isCurrent(gen)) return
-        statusNotice = err instanceof Error ? err.message : 'Unable to create alias.'
+        notices.showError(err instanceof Error ? err.message : 'Unable to create alias.')
       }
       return
     }
@@ -739,7 +952,7 @@
     aliases = [created, ...aliases]
     newAliasLocalPart = ''
     newAliasNote = ''
-    statusNotice = `Created preview alias ${created.address}.`
+    notices.show(`Created preview alias ${created.address}.`)
   }
 
   async function handleAddDomain(event: SubmitEvent): Promise<void> {
@@ -753,10 +966,10 @@
         if (!guard.isCurrent(gen)) return
         domains = [created, ...domains]
         newDomainName = ''
-        statusNotice = `Added TXT record challenge for ${clean}.`
+        notices.show(`Added TXT record challenge for ${clean}.`)
       } catch (err) {
         if (!guard.isCurrent(gen)) return
-        statusNotice = err instanceof Error ? err.message : 'Unable to claim domain.'
+        notices.showError(err instanceof Error ? err.message : 'Unable to claim domain.')
       }
       return
     }
@@ -768,7 +981,7 @@
     }
     domains = [created, ...domains]
     newDomainName = ''
-    statusNotice = `Added preview TXT record for ${clean}.`
+    notices.show(`Added preview TXT record for ${clean}.`)
   }
 
   async function handleCreateAppPassword(event: SubmitEvent): Promise<void> {
@@ -789,7 +1002,7 @@
         newAppPasswordLabel = label
       } catch (err) {
         if (!guard.isCurrent(gen)) return
-        statusNotice = err instanceof Error ? err.message : 'Unable to create app password.'
+        notices.showError(err instanceof Error ? err.message : 'Unable to create app password.')
       }
       return
     }
@@ -811,13 +1024,13 @@
         await accountApi.revokeAppPassword(id)
       } catch (err) {
         if (!guard.isCurrent(gen)) return
-        statusNotice = err instanceof Error ? err.message : 'Unable to revoke app password.'
+        notices.showError(err instanceof Error ? err.message : 'Unable to revoke app password.')
         return
       }
     }
     if (!guard.isCurrent(gen)) return
     appPasswords = appPasswords.filter((p) => p.id !== id)
-    statusNotice = 'App password revoked.'
+    notices.show('App password revoked.')
   }
 
   function downloadFile(content: string, filename: string, mimeType: string): void {
@@ -847,13 +1060,13 @@
         await accountApi.registerPublicKey(pair.publicKeyArmored)
         if (!guard.isCurrent(gen)) return
         keyPublished = true
-        statusNotice = 'Your key is ready. The private key backup has downloaded and the public key is published.'
+        notices.show('Your key is ready. The private key backup has downloaded and the public key is published.')
       } else {
-        statusNotice = 'Keypair generated and private key backup downloaded locally (preview only).'
+        notices.show('Keypair generated and private key backup downloaded locally (preview only).')
       }
     } catch (err) {
       if (!guard.isCurrent(gen)) return
-      statusNotice = err instanceof Error ? err.message : 'Key generation failed.'
+      notices.showError(err instanceof Error ? err.message : 'Key generation failed.')
     }
   }
 
@@ -866,16 +1079,16 @@
       unlockedPrivateKey = unlocked
       privateKeyInput = ''
       unlockPassphrase = ''
-      statusNotice = 'Private key unlocked in memory for this session.'
+      notices.show('Private key unlocked in memory for this session.')
     } catch (err) {
       if (!guard.isCurrent(gen)) return
-      statusNotice = err instanceof Error ? err.message : 'Unable to unlock private key.'
+      notices.showError(err instanceof Error ? err.message : 'Unable to unlock private key.')
     }
   }
 
   async function decryptSelectedMessage(): Promise<void> {
     if (!selectedMessage?.pgpArmor || !unlockedPrivateKey) {
-      statusNotice = 'Unlock your OpenPGP private key in Settings under Encryption first.'
+      notices.showError('Unlock your OpenPGP private key in Settings under Encryption first.')
       return
     }
     const gen = guard.snapshot()
@@ -899,10 +1112,10 @@
             }
           : item,
       )
-      statusNotice = 'Message decrypted locally.'
+      notices.show('Message decrypted locally.')
     } catch (err) {
       if (!guard.isCurrent(gen)) return
-      statusNotice = err instanceof Error ? err.message : 'Decryption failed.'
+      notices.showError(err instanceof Error ? err.message : 'Decryption failed.')
     }
   }
 
@@ -937,7 +1150,7 @@
     signature = clean.textSignature
     nameDraft = clean.name
     signatureDraft = clean.textSignature
-    statusNotice = 'Name and signature saved.'
+    notices.show('Name and signature saved.')
   }
 
   async function copyAppPassword(): Promise<void> {
@@ -945,9 +1158,9 @@
     const gen = guard.snapshot()
     try {
       await navigator.clipboard.writeText(newAppPasswordSecret)
-      if (guard.isCurrent(gen)) statusNotice = 'App password copied.'
+      if (guard.isCurrent(gen)) notices.show('App password copied.')
     } catch {
-      if (guard.isCurrent(gen)) statusNotice = 'Copy failed. Select the password and copy it by hand.'
+      if (guard.isCurrent(gen)) notices.showError('Copy failed. Select the password and copy it by hand.')
     }
   }
 
@@ -964,7 +1177,7 @@
     downloadFile(exportMessagesToMbox(messages), 'sesame-mail.mbox', 'application/mbox')
   }
 
-  async function refreshLiveMessages(): Promise<void> {
+  async function refreshLiveMessages(quiet = false): Promise<void> {
     if (!jmapClient) return
     const gen = guard.snapshot()
     try {
@@ -975,90 +1188,75 @@
       if (!messages.some((m) => m.id === selectedId)) {
         selectedId = refreshed.messages[0]?.id ?? ''
       }
-      statusNotice = ''
     } catch (err) {
-      if (!guard.isCurrent(gen)) return
-      statusNotice = err instanceof Error ? err.message : 'Unable to refresh mailbox.'
+      if (!guard.isCurrent(gen) || quiet) return
+      notices.showError(err instanceof Error ? err.message : 'Unable to refresh mailbox.')
+    }
+    await loadScheduled()
+  }
+
+  async function loadScheduled(): Promise<void> {
+    if (!jmapClient || !sendCaps.futureRelease) return
+    const client = jmapClient
+    const gen = guard.snapshot()
+    const seq = ++scheduledLoadSeq
+    try {
+      const list = await client.scheduledSends()
+      if (guard.isCurrent(gen) && seq === scheduledLoadSeq) scheduled = list.filter((item) => !cancelingScheduled.includes(item.submissionId))
+    } catch {
+      if (guard.isCurrent(gen) && activeView === 'scheduled') notices.showError('Scheduled mail could not be loaded.')
     }
   }
 
-  function openReply(): void {
-    if (!selectedMessage) return
-    composeReplyTo = selectedMessage.from.email
-    composeSubject = selectedMessage.subject.startsWith('Re:')
-      ? selectedMessage.subject
-      : `Re: ${selectedMessage.subject}`
-    composeOpen = true
-  }
-
-  function openCompose(): void {
-    composeReplyTo = ''
-    composeSubject = ''
-    composeOpen = true
-  }
-
-  async function handleSendDraft(draft: {
-    from: string
-    to: string
-    subject: string
-    body: string
-  }): Promise<void> {
-    if (sending) return
-    if (jmapClient) {
-      const client = jmapClient
-      const gen = guard.snapshot()
-      sending = true
-      try {
-        await client.sendMessage({
-          from: { name: displayName, email: draft.from },
-          to: draft.to,
-          subject: draft.subject,
-          body: draft.body,
-          sentMailboxId: mailboxIds.sent,
-        })
-      } catch (err) {
-        if (guard.isCurrent(gen)) statusNotice = err instanceof Error ? err.message : 'Failed to send message.'
-        return
-      } finally {
-        sending = false
-      }
-      if (!guard.isCurrent(gen)) return
-      composeOpen = false
-      statusNotice = 'Message sent.'
-      try {
-        const refreshed = await client.fetchMessages()
-        if (!guard.isCurrent(gen)) return
-        mailboxIds = refreshed.mailboxIds
-        messages = refreshed.messages
-        selectedId = refreshed.messages[0]?.id ?? ''
-      } catch {
-        if (guard.isCurrent(gen)) statusNotice = 'Message sent. Refresh to see it in Sent.'
-      }
+  async function cancelScheduled(item: ScheduledSend): Promise<void> {
+    if (cancelingScheduled.includes(item.submissionId)) return
+    if (!jmapClient) {
+      scheduled = scheduled.filter((entry) => entry.submissionId !== item.submissionId)
+      notices.show('Moved to Drafts.')
       return
     }
-    const sent: MailMessage = {
-      id: `msg-${randomHex(6)}`,
-      mailbox: 'sent',
-      unread: false,
-      from: { name: displayName || draft.from, email: draft.from },
-      to: [{ name: draft.to, email: draft.to }],
-      receivedAt: new Date().toISOString(),
-      subject: draft.subject,
-      preview: draft.body.slice(0, 100),
-      textBody: draft.body,
-      security: {
-        encrypted: false,
-        decrypted: true,
-        signed: false,
-        verified: false,
-      },
+    const client = jmapClient
+    const gen = guard.snapshot()
+    cancelingScheduled = [...cancelingScheduled, item.submissionId]
+    try {
+      const outcome = await client.cancelSubmission({
+        submissionId: item.submissionId,
+        emailId: item.emailId,
+        draftsMailboxId: mailboxIds.drafts,
+        sentMailboxId: mailboxIds.sent,
+      })
+      if (!guard.isCurrent(gen)) return
+      scheduled = scheduled.filter((entry) => entry.submissionId !== item.submissionId)
+      if (outcome === 'already-sent') notices.show('Already sent.')
+      else if (outcome === 'canceled-in-sent') notices.show('Canceled. The message is in Sent.')
+      else notices.show('Moved to Drafts.')
+      await refreshLiveMessages(true)
+    } catch (err) {
+      if (guard.isCurrent(gen)) notices.showError(err instanceof Error ? err.message : 'The message could not be held back.')
+    } finally {
+      if (guard.isCurrent(gen)) cancelingScheduled = cancelingScheduled.filter((id) => id !== item.submissionId)
     }
-    messages = [sent, ...messages]
-    composeOpen = false
-    statusNotice = jmapClient ? 'Message sent.' : 'Message added to Sent (preview mode).'
+  }
+
+  function scheduledTime(iso: string): string {
+    const date = new Date(iso)
+    return Number.isNaN(date.getTime()) ? '' : formatSendTime(date)
+  }
+
+  function replyTo(message: MailMessage): void {
+    const aliasFrom = message.deliveredToAliasId
+      ? aliases.find((alias) => alias.id === message.deliveredToAliasId && alias.active)?.address
+      : undefined
+    const from = aliasFrom && fromOptions.includes(aliasFrom) ? aliasFrom : accountAddress || fromOptions[0] || ''
+    drafts.openReply(message, from)
   }
 
   onMount(() => {
+    function onBeforeUnload(event: BeforeUnloadEvent): void {
+      if (!drafts.hasPendingSends) return
+      event.preventDefault()
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
     function onKeyDown(event: KeyboardEvent): void {
       if (
         event.key === '/' &&
@@ -1112,6 +1310,7 @@
     }
 
     return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload)
       window.removeEventListener('keydown', onKeyDown)
       darkQuery?.removeEventListener('change', onSchemeChange)
       wideQuery?.removeEventListener('change', onWidthChange)
@@ -1239,14 +1438,14 @@
     </svg>
   {/snippet}
 
-  {#snippet accountMenu(compact: boolean)}
+  {#snippet accountMenu(compact: boolean, placement: 'up' | 'down')}
     <AccountMenu
       name={displayName}
       address={accountAddress}
       storage={storageText}
       links={accountLinks}
       theme={preferences.theme}
-      placement={compact ? 'down' : 'up'}
+      {placement}
       {compact}
       onThemeChange={setTheme}
       onOpenSettings={() => void openSettingsFromMenu()}
@@ -1254,13 +1453,30 @@
     />
   {/snippet}
 
-  <div class="app-shell" class:nav-open={navOpen}>
+  {#snippet viewIcon(id: SmartView)}
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      {#if id === 'packages'}
+        <path d="M21 8 12 3 3 8v8l9 5 9-5Z" />
+        <path d="m3 8 9 5 9-5" />
+        <path d="M12 13v8" />
+      {:else if id === 'receipts'}
+        <path d="M5 3v18l2.5-1.5L10 21l2-1.5 2 1.5 2.5-1.5L19 21V3l-2.5 1.5L14 3l-2 1.5L10 3 7.5 4.5Z" />
+        <path d="M9 9h6" />
+        <path d="M9 13h6" />
+      {:else}
+        <circle cx="12" cy="12" r="4" />
+        <path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" />
+      {/if}
+    </svg>
+  {/snippet}
+
+  <div class="app-shell" class:nav-open={navOpen} class:rail={preferences.sidebarCollapsed}>
     <header class="mobile-bar" inert={navOpen}>
       <button
         bind:this={navToggleEl}
         type="button"
         class="icon-button"
-        aria-label="Folders and settings"
+        aria-label="Folders"
         aria-expanded={navOpen}
         aria-controls="mail-sidebar"
         onclick={() => void openNav()}
@@ -1275,7 +1491,7 @@
         <SesameMailMark size={24} />
         <span class="brand-wordmark">Sesame Mail</span>
       </div>
-      {@render accountMenu(true)}
+      {@render accountMenu(true, 'down')}
     </header>
 
     {#if navOpen}
@@ -1286,9 +1502,30 @@
       <div class="brand">
         <SesameMailMark size={28} />
         <span class="brand-wordmark">Sesame Mail</span>
+        <button
+          type="button"
+          class="icon-button rail-toggle"
+          aria-label={preferences.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          aria-pressed={preferences.sidebarCollapsed}
+          title={preferences.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          onclick={toggleSidebar}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect width="18" height="18" x="3" y="3" rx="2" />
+            <path d="M9 3v18" />
+          </svg>
+        </button>
       </div>
 
-      <nav aria-label="Mail folders">
+      <button type="button" class="primary-button sidebar-compose" title="Compose" onclick={openCompose}>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 20h9" />
+          <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+        </svg>
+        <span class="nav-label">Compose</span>
+      </button>
+
+      <nav class="sidebar-nav" aria-label="Mail folders">
         <div class="nav-group">
           {#each FOLDERS as folder (folder.id)}
             <button
@@ -1296,45 +1533,124 @@
               class="nav-item"
               class:active={activeView === folder.id}
               aria-current={activeView === folder.id ? 'page' : undefined}
+              title={folder.label}
               onclick={() => openFolder(folder.id)}
             >
               {@render folderIcon(folder.id)}
-              <span>{folder.label}</span>
+              <span class="nav-label">{folder.label}</span>
               {#if folder.id === 'inbox' && unreadInboxCount > 0}
-                <span class="nav-count" aria-label={`${unreadInboxCount} unread`}>{unreadInboxCount}</span>
+                <span class="nav-count strong" aria-label={`${unreadInboxCount} unread`}>{unreadInboxCount}</span>
+              {:else if folder.id === 'drafts' && viewCounts.drafts > 0}
+                <span class="nav-count" aria-label={`${viewCounts.drafts} drafts`}>{viewCounts.drafts}</span>
               {/if}
             </button>
           {/each}
+          {#if scheduled.length > 0 || activeView === 'scheduled'}
+            <button
+              type="button"
+              class="nav-item"
+              class:active={activeView === 'scheduled'}
+              aria-current={activeView === 'scheduled' ? 'page' : undefined}
+              title="Scheduled"
+              onclick={() => {
+                openFolder('scheduled')
+                void loadScheduled()
+              }}
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 7v5l3 2" />
+              </svg>
+              <span class="nav-label">Scheduled</span>
+              {#if scheduled.length > 0}<span class="nav-count" aria-label={`${scheduled.length} scheduled`}>{scheduled.length}</span>{/if}
+            </button>
+          {/if}
+        </div>
+
+        <div class="nav-group">
+          <h2 class="nav-heading">Views</h2>
+          {#each [['packages', 'Packages', viewCounts.packages], ['receipts', 'Receipts', viewCounts.receipts]] as const as [id, label, count] (id)}
+            <button
+              type="button"
+              class="nav-item"
+              class:active={activeView === id}
+              aria-current={activeView === id ? 'page' : undefined}
+              title={label}
+              onclick={() => openFolder(id)}
+            >
+              {@render viewIcon(id)}
+              <span class="nav-label">{label}</span>
+              {#if count > 0}<span class="nav-count">{count}</span>{/if}
+            </button>
+          {/each}
+          {#if aliasesWithMail.length > 0}
+            <button
+              type="button"
+              class="nav-item"
+              class:active={activeView === 'alias' && !aliasesOpen}
+              aria-expanded={aliasesOpen}
+              aria-controls="alias-views"
+              title="By alias"
+              onclick={() => {
+                if (preferences.sidebarCollapsed) toggleSidebar()
+                aliasesOpen = !aliasesOpen
+              }}
+            >
+              {@render viewIcon('alias')}
+              <span class="nav-label">By alias</span>
+              <svg class="nav-chevron" class:open={aliasesOpen} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6" /></svg>
+            </button>
+            {#if aliasesOpen}
+              <div class="nav-sub" id="alias-views">
+                {#each aliasesWithMail as alias (alias.id)}
+                  <button
+                    type="button"
+                    class="nav-item nav-sub-item"
+                    class:active={activeView === 'alias' && activeAliasId === alias.id}
+                    aria-current={activeView === 'alias' && activeAliasId === alias.id ? 'page' : undefined}
+                    title={alias.address}
+                    onclick={() => openFolder('alias', alias.id)}
+                  >
+                    <span class="nav-label">{alias.note || alias.address.split('@')[0]}</span>
+                    <span class="nav-count">{aliasCounts[alias.id]}</span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          {/if}
         </div>
       </nav>
 
       <div class="sidebar-bottom">
-        <button
-          type="button"
-          class="nav-item"
-          class:active={activeView === 'settings'}
-          aria-current={activeView === 'settings' ? 'page' : undefined}
-          onclick={() => openSettings()}
-        >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M20 7h-9" />
-            <path d="M14 17H5" />
-            <circle cx="17" cy="17" r="3" />
-            <circle cx="7" cy="7" r="3" />
-          </svg>
-          <span>Settings</span>
-        </button>
+        {#if quotaBytes > 0}
+          <button
+            type="button"
+            class="storage-meter"
+            class:warn={storageRatio >= 0.8 && storageRatio < 0.95}
+            class:full={storageRatio >= 0.95}
+            title={storageText}
+            onclick={() => openSettings('storage')}
+          >
+            <span class="storage-meter-text">
+              <span class="nav-label">Storage</span>
+              <span class="storage-meter-value">{formatBytes(usedBytes)} of {formatBytes(quotaBytes)}</span>
+            </span>
+            <span class="storage-meter-track" aria-hidden="true">
+              <span style={`width: ${Math.max(2, storageRatio * 100)}%`}></span>
+            </span>
+          </button>
+        {/if}
         {#if isDemoMode}
           <p class="sidebar-status">This preview uses sample mail.</p>
         {/if}
         <div class="sidebar-account">
-          {@render accountMenu(false)}
+          {@render accountMenu(preferences.sidebarCollapsed, 'up')}
         </div>
       </div>
     </aside>
 
     <main class="workspace" inert={navOpen}>
-      <header class="view-header">
+      <header class="view-header" class:narrow={activeView === 'settings'}>
         <h1 bind:this={viewHeadingEl} tabindex="-1">{viewTitle(activeView)}</h1>
         <div class="header-actions">
           {#if session && activeView !== 'settings'}
@@ -1342,16 +1658,17 @@
               Refresh
             </button>
           {/if}
-          <button type="button" class="primary-button" onclick={openCompose}>Compose</button>
         </div>
       </header>
 
-      {#if statusNotice}
-        <p class="status-banner" role="status">{statusNotice}</p>
-      {/if}
-
       {#if isMailView(activeView)}
-        <section class="mail-layout" class:message-open={messageOpen && selectedMessage} aria-label="Messages">
+        <section
+          class="mail-layout"
+          class:message-open={messageOpen && selectedMessage}
+          class:dragging={listDragging}
+          style={`--list-width: ${preferences.listWidth}px`}
+          aria-label="Messages"
+        >
           <div class="list-panel">
             <label class="search-box">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1381,19 +1698,40 @@
                     {#if msg.unread}
                       <span class="unread-dot" aria-label="Unread"></span>
                     {/if}
-                    <span class="message-sender">{msg.from.name}</span>
+                    <span class="message-sender">
+                      {#if msg.mailbox === 'drafts'}
+                        <span class="draft-mark">Draft</span>
+                        {msg.to.map((r) => r.email).join(', ') || 'No recipients'}
+                      {:else}
+                        {msg.from.name}
+                      {/if}
+                    </span>
                     <span class="message-time">{formatTime(msg.receivedAt)}</span>
                   </div>
-                  <div class="message-subject">{msg.subject}</div>
+                  <div class="message-subject">{msg.subject || 'No subject'}</div>
                   <div class="message-preview">{msg.preview}</div>
                 </button>
               {:else}
                 <div class="empty-state">
-                  <p>No messages in this folder.</p>
+                  <p>{emptyText(activeView)}</p>
                 </div>
               {/each}
             </div>
           </div>
+
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+          <div
+            class="list-splitter"
+            role="separator"
+            tabindex="0"
+            aria-orientation="vertical"
+            aria-label="Resize message list"
+            aria-valuemin={LIST_WIDTH_MIN}
+            aria-valuemax={LIST_WIDTH_MAX}
+            aria-valuenow={preferences.listWidth}
+            onkeydown={splitterKeydown}
+            onpointerdown={splitterPointerdown}
+          ></div>
 
           <article class="reading-pane">
             {#if selectedMessage}
@@ -1406,7 +1744,7 @@
               <div class="reading-head">
                 <h2>{selectedMessage.subject}</h2>
                 <div class="toolbar">
-                  <button type="button" class="icon-button" title="Reply" aria-label="Reply" onclick={openReply}>
+                  <button type="button" class="icon-button" title="Reply" aria-label="Reply" onclick={() => replyTo(selectedMessage)}>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <polyline points="9 17 4 12 9 7" />
                       <path d="M20 18v-2a4 4 0 0 0-4-4H4" />
@@ -1574,12 +1912,28 @@
                 {/if}
               </div>
 
-              <div class="reply-bar">
-                <button type="button" class="secondary-button" onclick={openReply}>Reply</button>
-                <button type="button" class="secondary-button" onclick={exportSelectedEml}>
-                  Export EML
-                </button>
-              </div>
+              {#if inlineDraft}
+                <div class="inline-reply">
+                  <Composer
+                    draft={inlineDraft}
+                    manager={drafts}
+                    {fromOptions}
+                    {contacts}
+                    sendLater={sendCaps.futureRelease}
+                    sendLaterLimitSeconds={sendCaps.sendLaterLimitSeconds}
+                  />
+                </div>
+              {:else if selectedMessage.mailbox !== 'sent'}
+                <div class="reply-bar">
+                  <button type="button" class="secondary-button" onclick={() => replyTo(selectedMessage)}>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polyline points="9 17 4 12 9 7" />
+                      <path d="M20 18v-2a4 4 0 0 0-4-4H4" />
+                    </svg>
+                    Reply
+                  </button>
+                </div>
+              {/if}
             {:else}
               <div class="empty-state">
                 <p>Select a message to read.</p>
@@ -1587,9 +1941,42 @@
             {/if}
           </article>
         </section>
+        <button type="button" class="primary-button compose-fab" onclick={openCompose}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 20h9" />
+            <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+          </svg>
+          <span>Compose</span>
+        </button>
+      {:else if activeView === 'scheduled'}
+        <section class="scheduled-view" aria-label="Scheduled mail">
+          <div class="surface-list">
+            {#each scheduled as item (item.submissionId)}
+              <div class="list-row scheduled-row">
+                <div class="scheduled-text">
+                  <div class="row-title">{item.subject || 'No subject'}</div>
+                  <p class="row-note scheduled-time">Sends {scheduledTime(item.sendAt)}</p>
+                  <p class="row-note">{item.to.join(', ') || 'No recipients'}</p>
+                </div>
+                <button
+                  type="button"
+                  class="secondary-button"
+                  aria-label={`Cancel sending ${item.subject || 'No subject'}`}
+                  disabled={cancelingScheduled.includes(item.submissionId)}
+                  onclick={() => void cancelScheduled(item)}
+                >
+                  {cancelingScheduled.includes(item.submissionId) ? 'Canceling...' : 'Cancel send'}
+                </button>
+              </div>
+            {:else}
+              <p class="list-empty">Nothing is scheduled.</p>
+            {/each}
+          </div>
+          <p class="row-note scheduled-hint">Canceled messages move to Drafts.</p>
+        </section>
       {:else}
         <section class="settings-layout" class:section-open={settingsSectionOpen} aria-label="Settings">
-          <nav class="settings-nav" aria-label="Settings sections">
+          <nav class="settings-nav" aria-label="Settings sections" use:slidingSelection>
             {#each SETTINGS_SECTIONS as section (section.id)}
               <button
                 type="button"
@@ -1598,12 +1985,16 @@
                 aria-current={settingsSection === section.id ? 'page' : undefined}
                 onclick={() => chooseSettingsSection(section.id)}
               >
-                {section.label}
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={section.icon} /></svg>
+                <span>{section.label}</span>
+                <svg class="settings-nav-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6" /></svg>
               </button>
             {/each}
           </nav>
 
           <div class="settings-content">
+            {#key settingsSection}
+            <div class="settings-pane">
             <button type="button" class="back-button" onclick={closeSettingsSection}>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="m15 18-6-6 6-6" />
@@ -1619,7 +2010,7 @@
                     <div class="row-title" id="pref-theme">Theme</div>
                     <p class="row-note">System follows your device.</p>
                   </div>
-                  <div class="segmented" role="radiogroup" aria-labelledby="pref-theme">
+                  <div class="segmented" use:slidingSelection={'.selected'} role="radiogroup" aria-labelledby="pref-theme">
                     {#each [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']] as [id, label] (id)}
                       <label class:selected={preferences.theme === id}>
                         <input
@@ -1639,7 +2030,7 @@
                     <div class="row-title" id="pref-images">Remote images</div>
                     <p class="row-note">Loading them tells the sender your IP address.</p>
                   </div>
-                  <div class="segmented" role="radiogroup" aria-labelledby="pref-images">
+                  <div class="segmented" use:slidingSelection={'.selected'} role="radiogroup" aria-labelledby="pref-images">
                     {#each [['ask', 'Ask'], ['never', 'Never load']] as [id, label] (id)}
                       <label class:selected={preferences.remoteImages === id}>
                         <input
@@ -1670,6 +2061,73 @@
                   ></button>
                 </div>
               </div>
+            {:else if settingsSection === 'compose'}
+              <h2 class="settings-title">Compose</h2>
+              <div class="surface-list">
+                <div class="list-row">
+                  <div>
+                    <div class="row-title" id="pref-compose">New messages open</div>
+                    <p class="row-note">Replies always open under the message.</p>
+                  </div>
+                  <div class="segmented" use:slidingSelection={'.selected'} role="radiogroup" aria-labelledby="pref-compose">
+                    {#each [['docked', 'Docked'], ['expanded', 'Full size']] as [id, label] (id)}
+                      <label class:selected={preferences.composeMode === id}>
+                        <input
+                          type="radio"
+                          name="pref-compose"
+                          value={id}
+                          checked={preferences.composeMode === id}
+                          onchange={() => updatePreferences({ composeMode: id as ComposeMode })}
+                        />
+                        <span>{label}</span>
+                      </label>
+                    {/each}
+                  </div>
+                </div>
+                <div class="list-row">
+                  <div>
+                    <div class="row-title" id="pref-undo">Undo send</div>
+                    <p class="row-note">How long you can take a message back.</p>
+                  </div>
+                  <div class="segmented" use:slidingSelection={'.selected'} role="radiogroup" aria-labelledby="pref-undo">
+                    {#each UNDO_SEND_CHOICES as seconds (seconds)}
+                      <label class:selected={preferences.undoSendSeconds === seconds}>
+                        <input
+                          type="radio"
+                          name="pref-undo"
+                          value={seconds}
+                          checked={preferences.undoSendSeconds === seconds}
+                          onchange={() => updatePreferences({ undoSendSeconds: seconds })}
+                        />
+                        <span>{seconds === 0 ? 'Off' : `${seconds}s`}</span>
+                      </label>
+                    {/each}
+                  </div>
+                </div>
+                <div class="list-row">
+                  <div>
+                    <div class="row-title">Name and signature</div>
+                    <p class="row-note">{signature ? 'Added to new messages.' : 'No signature yet.'}</p>
+                  </div>
+                  <button type="button" class="secondary-button" onclick={() => chooseSettingsSection('addresses')}>Edit</button>
+                </div>
+              </div>
+            {:else if settingsSection === 'storage'}
+              <h2 class="settings-title">Storage</h2>
+              <StorageView
+                client={jmapClient}
+                trashMailboxId={mailboxIds.trash ?? ''}
+                preview={demoStorage}
+                {usedBytes}
+                {quotaBytes}
+                {notices}
+                {guard}
+                onMove={(id, target) => moveMessage(id, target, messages.find((m) => m.id === id)?.mailbox)}
+                onEmptied={(ids) => {
+                  if (ids) messages = messages.filter((m) => !ids.includes(m.id) && m.mailbox !== 'trash')
+                  else void refreshLiveMessages()
+                }}
+              />
             {:else if settingsSection === 'addresses'}
               <h2 class="settings-title">Addresses</h2>
               <div class="surface-list">
@@ -1878,21 +2336,13 @@
               </div>
             {:else}
               <h2 class="settings-title">Account</h2>
-              {#if planTier || storageText}
-              <div class="surface-list">
-                {#if planTier}
+              {#if planTier}
+                <div class="surface-list">
                   <div class="list-row">
                     <div class="row-title">Plan</div>
                     <span class="row-value">{planLabel(planTier)}</span>
                   </div>
-                {/if}
-                {#if storageText}
-                  <div class="list-row">
-                    <div class="row-title">Storage</div>
-                    <span class="row-value">{storageText}</span>
-                  </div>
-                {/if}
-              </div>
+                </div>
               {/if}
               {#if accountLinks}
                 <h3 class="section-label">On your Sesame account</h3>
@@ -1909,21 +2359,20 @@
                 </div>
               {/if}
             {/if}
+            </div>
+            {/key}
           </div>
         </section>
       {/if}
     </main>
   </div>
 
-  {#if composeOpen}
-    <ComposeModal
-      {fromOptions}
-      initialTo={composeReplyTo}
-      initialSubject={composeSubject}
-      {signature}
-      {sending}
-      onClose={() => (composeOpen = false)}
-      onSend={(draft) => void handleSendDraft(draft)}
-    />
-  {/if}
+  <Toast center={notices} />
+  <ComposeDock
+    manager={drafts}
+    {fromOptions}
+    {contacts}
+    sendLater={sendCaps.futureRelease}
+    sendLaterLimitSeconds={sendCaps.sendLaterLimitSeconds}
+  />
 {/if}

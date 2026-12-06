@@ -40,7 +40,7 @@ export function formatStorage(usedBytes: number, quotaBytes: number): string {
   return `${formatBytes(usedBytes)} of ${formatBytes(quotaBytes)} used`
 }
 
-function formatBytes(bytes: number): string {
+export function formatBytes(bytes: number): string {
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
   let value = bytes
   let unit = 0

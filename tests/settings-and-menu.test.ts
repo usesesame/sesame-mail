@@ -1,10 +1,11 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/svelte'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte'
 import { tick } from 'svelte'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import App from '../src/App.svelte'
 import AccountMenu from '../src/lib/components/AccountMenu.svelte'
 import { buildAccountLinks, formatStorage } from '../src/lib/accountLinks'
 import { JmapClient, cleanIdentityInput } from '../src/lib/jmap'
+import { openSettings } from './support/ui'
 import {
   DEFAULT_PREFERENCES,
   PREFERENCES_STORAGE_KEY,
@@ -59,9 +60,21 @@ describe('mail preferences', () => {
       parsePreferences(JSON.stringify({ theme: 'purple', remoteImages: 'always', smartCards: 'yes', extra: 1 })),
     ).toEqual(DEFAULT_PREFERENCES)
     expect(parsePreferences(JSON.stringify({ theme: 'dark', remoteImages: 'never', smartCards: false }))).toEqual({
+      ...DEFAULT_PREFERENCES,
       theme: 'dark',
       remoteImages: 'never',
       smartCards: false,
+    })
+    expect(
+      parsePreferences(
+        JSON.stringify({ theme: 'dark', composeMode: 'floating', undoSendSeconds: 7, sidebarCollapsed: 'yes', listWidth: 'wide' }),
+      ),
+    ).toEqual({ ...DEFAULT_PREFERENCES, theme: 'dark' })
+    expect(parsePreferences(JSON.stringify({ listWidth: 99999, undoSendSeconds: 30, composeMode: 'expanded' }))).toEqual({
+      ...DEFAULT_PREFERENCES,
+      listWidth: 560,
+      undoSendSeconds: 30,
+      composeMode: 'expanded',
     })
   })
 
@@ -83,9 +96,10 @@ describe('mail preferences', () => {
   it('writes only known keys and resolves System from the device setting', () => {
     const written: Record<string, string> = {}
     const storage = { setItem: (key: string, value: string) => (written[key] = value) }
-    const dirty = { theme: 'light', remoteImages: 'never', smartCards: true, injected: '<script>' }
+    const dirty = { ...DEFAULT_PREFERENCES, theme: 'light', remoteImages: 'never', smartCards: true, injected: '<script>' }
     expect(savePreferences(storage, dirty as never)).toBe(true)
     expect(JSON.parse(written[PREFERENCES_STORAGE_KEY])).toEqual({
+      ...DEFAULT_PREFERENCES,
       theme: 'light',
       remoteImages: 'never',
       smartCards: true,
@@ -284,17 +298,28 @@ describe('account menu', () => {
 })
 
 describe('mail app settings', () => {
-  it('keeps only folders and Settings in the sidebar', () => {
+  it('keeps folders and views in the sidebar and Settings only in the account menu', async () => {
     render(App)
     const sidebar = document.getElementById('mail-sidebar') as HTMLElement
     const labels = [...sidebar.querySelectorAll('.nav-item')].map((item) => item.textContent?.replace(/\d+/g, '').trim())
-    expect(labels).toEqual(['Inbox', 'Sent', 'Drafts', 'Archive', 'Trash', 'Settings'])
+    expect(labels).toEqual(['Inbox', 'Sent', 'Drafts', 'Archive', 'Trash', 'Scheduled', 'Packages', 'Receipts', 'By alias'])
+    expect(within(sidebar).queryByRole('button', { name: 'Settings' })).toBeNull()
+    await fireEvent.click(within(sidebar).getByRole('button', { name: 'By alias' }))
+    const aliasViews = [...sidebar.querySelectorAll('.nav-sub-item .nav-label')].map((item) => item.textContent)
+    expect(aliasViews.length).toBeGreaterThan(0)
+    await fireEvent.click(sidebar.querySelector('.nav-sub-item') as HTMLElement)
+    const rows = [...document.querySelectorAll('.message-row')]
+    expect(rows.length).toBeGreaterThan(0)
+    await fireEvent.click(within(sidebar).getByRole('button', { name: /^Packages/ }))
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Packages')
+    const packages = [...document.querySelectorAll('.message-subject')].map((item) => item.textContent)
+    expect(packages).toEqual(['Order #4819 is out for delivery', 'Your lamp has shipped'])
     expect(screen.queryByText('Light', { selector: '.view-header *' })).toBeNull()
   })
 
   it('applies and remembers the theme chosen in Settings', async () => {
     render(App)
-    await fireEvent.click(screen.getAllByRole('button', { name: 'Settings' })[0])
+    await openSettings()
     await fireEvent.click(screen.getByRole('radio', { name: 'Dark' }))
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
     expect(JSON.parse(window.localStorage.getItem(PREFERENCES_STORAGE_KEY) ?? '{}').theme).toBe('dark')
@@ -327,7 +352,7 @@ describe('mail app settings', () => {
 
   it('saves the display name and signature and refuses a name with a control character', async () => {
     render(App)
-    await fireEvent.click(screen.getAllByRole('button', { name: 'Settings' })[0])
+    await openSettings()
     await fireEvent.click(screen.getByRole('button', { name: 'Addresses' }))
     const nameField = screen.getByLabelText('Name shown to people you write to') as HTMLInputElement
     await fireEvent.input(nameField, { target: { value: 'Mira\tBcc' } })
@@ -337,14 +362,14 @@ describe('mail app settings', () => {
     await fireEvent.input(screen.getByLabelText('Signature'), { target: { value: 'Mira K\nStudio Elm' } })
     await fireEvent.click(screen.getByRole('button', { name: 'Save' }))
     expect(screen.getByRole('status').textContent).toContain('saved')
-    await fireEvent.click(screen.getByRole('button', { name: 'Compose' }))
-    const body = screen.getByPlaceholderText('Write your message') as HTMLTextAreaElement
-    expect(body.value).toBe('\n\n-- \nMira K\nStudio Elm')
+    await fireEvent.click(screen.getAllByRole('button', { name: 'Compose' })[0])
+    const body = screen.getByRole('textbox', { name: 'Message' })
+    expect(body.innerHTML).toBe('<p><br></p><p>-- <br>Mira K<br>Studio Elm</p>')
   })
 
   it('shows a new app password once with Copy and clears it on Done', async () => {
     render(App)
-    await fireEvent.click(screen.getAllByRole('button', { name: 'Settings' })[0])
+    await openSettings()
     await fireEvent.click(screen.getByRole('button', { name: 'Mail apps' }))
     await fireEvent.input(screen.getByLabelText('App password label'), { target: { value: 'Laptop' } })
     await fireEvent.click(screen.getByRole('button', { name: 'Create password' }))
@@ -378,7 +403,7 @@ describe('mail app settings', () => {
   it('closes the phone drawer when a folder is chosen or Escape is pressed', async () => {
     render(App)
     const shell = document.querySelector('.app-shell') as HTMLElement
-    const toggle = screen.getByRole('button', { name: 'Folders and settings' })
+    const toggle = screen.getByRole('button', { name: 'Folders' })
     await fireEvent.click(toggle)
     expect(shell.classList.contains('nav-open')).toBe(true)
     await fireEvent.keyDown(window, { key: 'Escape' })

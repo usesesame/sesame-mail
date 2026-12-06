@@ -3,11 +3,12 @@ import { tick } from 'svelte'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
 import AccountMenu from '../src/lib/components/AccountMenu.svelte'
-import ComposeModal from '../src/lib/components/ComposeModal.svelte'
+import RichEditor from '../src/lib/components/RichEditor.svelte'
 import { buildAccountLinks } from '../src/lib/accountLinks'
-import { JmapClient, cleanIdentityInput } from '../src/lib/jmap'
+import { JmapClient, cleanIdentityInput, type OutgoingMessage } from '../src/lib/jmap'
 import { SessionGuard } from '../src/lib/sessionGuard'
 import type { ThemePreference } from '../src/lib/preferences'
+import { openSettings } from './support/ui'
 
 beforeEach(() => {
   window.localStorage.clear()
@@ -25,7 +26,7 @@ async function settle(): Promise<void> {
 }
 
 async function openSettingsSection(name: string): Promise<void> {
-  await fireEvent.click(screen.getAllByRole('button', { name: 'Settings' })[0])
+  await openSettings()
   await fireEvent.click(screen.getByRole('button', { name }))
 }
 
@@ -115,7 +116,7 @@ describe('phone focus', () => {
 
   it('moves focus into a settings section and back to its button', async () => {
     render(App)
-    await fireEvent.click(screen.getAllByRole('button', { name: 'Settings' })[0])
+    await openSettings()
     await fireEvent.click(screen.getByRole('button', { name: 'Encryption' }))
     await settle()
     const back = document.querySelector('.settings-content .back-button') as HTMLElement
@@ -127,7 +128,7 @@ describe('phone focus', () => {
 
   it('keeps focus inside the open drawer and returns it to the toggle', async () => {
     render(App)
-    const toggle = screen.getByRole('button', { name: 'Folders and settings' })
+    const toggle = screen.getByRole('button', { name: 'Folders' })
     await fireEvent.click(toggle)
     await settle()
     const sidebar = document.getElementById('mail-sidebar') as HTMLElement
@@ -210,14 +211,12 @@ describe('identity text', () => {
     const fetchImpl = vi.fn()
     const client = new JmapClient('https://mail.example.test', 'tok', fetchImpl as unknown as typeof fetch)
     await expect(
-      client.sendMessage({
-        from: { name: 'Mira‮gnp.exe', email: 'mira@mail.example.test' },
-        to: 'lena@example.test',
-        subject: 'Hello',
-        body: 'Hi',
+      client.sendDraft({
+        message: outgoing({ from: { name: 'Mira\u202egnp.exe', email: 'mira@mail.example.test' } }),
+        draftsMailboxId: 'drafts',
         sentMailboxId: 'sent',
       }),
-    ).rejects.toThrow('control characters')
+    ).rejects.toThrow('cannot be sent')
     expect(fetchImpl).not.toHaveBeenCalled()
   })
 })
@@ -240,14 +239,15 @@ describe('device theme', () => {
 })
 
 describe('compose', () => {
-  it('keeps what was typed when the signature changes', async () => {
-    const base = { fromOptions: ['mira@mail.example.test'], signature: 'Mira', onClose: () => {}, onSend: () => {} }
-    const view = render(ComposeModal, { props: base })
-    const body = screen.getByPlaceholderText('Write your message') as HTMLTextAreaElement
-    expect(body.value).toBe('\n\n-- \nMira')
-    await fireEvent.input(body, { target: { value: 'Draft text' } })
-    await view.rerender({ ...base, signature: 'Someone else' })
-    expect(body.value).toBe('Draft text')
+  it('keeps what was typed when the starting text changes', async () => {
+    const base = { html: '<p><br></p><p>-- <br>Mira</p>', plain: false, plainText: '', label: 'Message', showToolbar: false, onChange: () => {}, onFiles: () => {}, onSubmitShortcut: () => {} }
+    const view = render(RichEditor, { props: base })
+    const body = screen.getByRole('textbox', { name: 'Message' })
+    expect(body.innerHTML).toBe('<p><br></p><p>-- <br>Mira</p>')
+    body.innerHTML = '<p>Draft text</p>'
+    await fireEvent.input(body)
+    await view.rerender({ ...base, html: '<p>-- <br>Someone else</p>' })
+    expect(body.innerHTML).toBe('<p>Draft text</p>')
   })
 })
 
@@ -327,15 +327,23 @@ describe('second review fixes', () => {
     const client = new JmapClient('https://mail.example.test', 'tok', fetchImpl as unknown as typeof fetch)
     for (const subject of ['Invoice‮fdp.exe', 'Hello Bcc: x@example.test']) {
       await expect(
-        client.sendMessage({
-          from: { name: 'Mira', email: 'mira@mail.example.test' },
-          to: 'lena@example.test',
-          subject,
-          body: 'Hi',
-          sentMailboxId: 'sent',
-        }),
-      ).rejects.toThrow('control characters')
+        client.sendDraft({ message: outgoing({ subject }), draftsMailboxId: 'drafts', sentMailboxId: 'sent' }),
+      ).rejects.toThrow('cannot be sent')
     }
     expect(fetchImpl).not.toHaveBeenCalled()
   })
 })
+
+function outgoing(patch: Partial<OutgoingMessage> = {}): OutgoingMessage {
+  return {
+    from: { name: 'Mira', email: 'mira@mail.example.test' },
+    to: ['lena@example.test'],
+    cc: [],
+    bcc: [],
+    subject: 'Hello',
+    html: '<p>Hi</p>',
+    text: 'Hi',
+    attachments: [],
+    ...patch,
+  }
+}

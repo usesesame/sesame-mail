@@ -17,6 +17,18 @@ export class FakeServer {
   failRefresh = false
   heldEmailSet: Array<() => void> = []
   holdEmailSet = false
+  futureRelease = true
+  maxDelayedSend = 2592000
+  cannotUnsend = false
+  failDraftMove = false
+  holdQuery = false
+  heldQueries: Array<() => void> = []
+  submissions: Array<{ envelope: Record<string, unknown>; onSuccessUpdateEmail: unknown }> = []
+  canceled: string[] = []
+  scheduled: Array<{ id: string; emailId: string; sendAt: string; subject: string; to: string }> = []
+  holdCancel = false
+  heldCancels: Array<() => void> = []
+  private nextId = 1
 
   route(key: string, handler: Handler): void {
     this.overrides.set(key, handler)
@@ -59,9 +71,22 @@ export class FakeServer {
       case `GET ${ACCOUNT_API}/v1/mail/app-passwords`:
         return json({ appPasswords: [] })
       case `GET ${ACCOUNT_API}/v1/mail/preferences`:
-        return json({ remoteImages: 'ask', summaryCards: true, version: 0 })
+        return json({ remoteImages: 'ask', summaryCards: true, composeMode: 'docked', undoSendSeconds: 10, version: 0 })
       case `GET ${JMAP}/jmap/session`:
-        return json({ apiUrl: `${JMAP}/jmap/api`, username: ADDRESS, primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acct1' } })
+        return json({
+          apiUrl: `${JMAP}/jmap/api`,
+          username: ADDRESS,
+          primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acct1' },
+          accounts: {
+            acct1: {
+              accountCapabilities: {
+                'urn:ietf:params:jmap:submission': this.futureRelease
+                  ? { maxDelayedSend: this.maxDelayedSend, submissionExtensions: { FUTURERELEASE: [] } }
+                  : { maxDelayedSend: 0, submissionExtensions: {} },
+              },
+            },
+          },
+        })
       case `POST ${JMAP}/jmap/api`:
         return this.jmap(body as { methodCalls: Array<[string, Record<string, unknown>, string]> })
       default:
@@ -77,7 +102,18 @@ export class FakeServer {
       if (this.failRefresh && this.sentOnce) return json({}, 503)
       return json({
         methodResponses: [
-          ['Mailbox/get', { list: [{ id: 'mb-in', name: 'Inbox', role: 'inbox' }, { id: 'mb-sent', name: 'Sent', role: 'sent' }] }, 'm0'],
+          [
+            'Mailbox/get',
+            {
+              list: [
+                { id: 'mb-in', name: 'Inbox', role: 'inbox' },
+                { id: 'mb-sent', name: 'Sent', role: 'sent' },
+                { id: 'mb-drafts', name: 'Drafts', role: 'drafts' },
+                { id: 'mb-trash', name: 'Trash', role: 'trash' },
+              ],
+            },
+            'm0',
+          ],
           ['Email/query', { ids: [] }, 'q0'],
           ['Email/get', { list: [] }, 'e0'],
         ],
@@ -87,14 +123,47 @@ export class FakeServer {
       return json({ methodResponses: [['Identity/get', { list: [{ id: 'id-1', email: ADDRESS, name: 'Mira Kalne', textSignature: '' }] }, 'i0']] })
     }
     if (first === 'Email/set') {
-      if (this.holdEmailSet) await new Promise<void>((resolve) => this.heldEmailSet.push(resolve))
-      this.sentOnce = true
+      if (this.failDraftMove && body.methodCalls[0][2] === 'm0') return json({}, 500)
+      const [, args, callId] = body.methodCalls[0]
+      const submission = body.methodCalls.find((call) => call[0] === 'EmailSubmission/set')
+      if (submission && this.holdEmailSet) await new Promise<void>((resolve) => this.heldEmailSet.push(resolve))
+      const created: Record<string, { id: string }> = {}
+      for (const key of Object.keys((args.create as Record<string, unknown> | undefined) ?? {})) created[key] = { id: `em-${this.nextId++}` }
+      const updated: Record<string, null> = {}
+      for (const key of Object.keys((args.update as Record<string, unknown> | undefined) ?? {})) updated[key] = null
+      const responses: unknown[] = [['Email/set', { created, updated, destroyed: args.destroy ?? [] }, callId]]
+      if (submission) {
+        this.sentOnce = true
+        const subArgs = submission[1] as { create: Record<string, { envelope: Record<string, unknown> }>; onSuccessUpdateEmail: unknown }
+        const subCreated: Record<string, { id: string }> = {}
+        for (const [key, value] of Object.entries(subArgs.create)) {
+          this.submissions.push({ envelope: value.envelope, onSuccessUpdateEmail: subArgs.onSuccessUpdateEmail })
+          subCreated[key] = { id: `sub-${this.nextId++}` }
+        }
+        responses.push(['EmailSubmission/set', { created: subCreated }, submission[2]])
+      }
+      return json({ methodResponses: responses })
+    }
+    if (first === 'EmailSubmission/query') {
+      const scheduled = [...this.scheduled]
+      if (this.holdQuery) await new Promise<void>((resolve) => this.heldQueries.push(resolve))
       return json({
         methodResponses: [
-          ['Email/set', { created: { draft0: { id: 'em-1' } } }, 'c0'],
-          ['EmailSubmission/set', { created: { sub0: { id: 'sub-1' } } }, 's0'],
+          ['EmailSubmission/query', { ids: scheduled.map((item) => item.id) }, 'q0'],
+          ['EmailSubmission/get', { list: scheduled.map((item) => ({ id: item.id, emailId: item.emailId, sendAt: item.sendAt, undoStatus: 'pending' })) }, 's0'],
+          ['Email/get', { list: scheduled.map((item) => ({ id: item.emailId, subject: item.subject, to: [{ name: null, email: item.to }] })) }, 'e0'],
         ],
       })
+    }
+    if (first === 'EmailSubmission/set') {
+      const [, args, callId] = body.methodCalls[0]
+      const ids = Object.keys((args.update as Record<string, unknown> | undefined) ?? {})
+      if (this.holdCancel) await new Promise<void>((resolve) => this.heldCancels.push(resolve))
+      if (this.cannotUnsend) {
+        return json({ methodResponses: [['EmailSubmission/set', { notUpdated: Object.fromEntries(ids.map((id) => [id, { type: 'cannotUnsend' }])) }, callId]] })
+      }
+      this.canceled.push(...ids)
+      return json({ methodResponses: [['EmailSubmission/set', { updated: Object.fromEntries(ids.map((id) => [id, null])) }, callId]] })
     }
     return json({}, 500)
   }

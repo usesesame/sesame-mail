@@ -68,8 +68,16 @@ export interface MailMessage {
   id: string
   mailbox: MailboxRole
   unread: boolean
+  draft?: boolean
   from: MailAddress
   to: MailAddress[]
+  cc?: MailAddress[]
+  bcc?: MailAddress[]
+  messageId?: string[]
+  references?: string[]
+  sizeBytes?: number
+  attachments?: Array<{ name: string; size: number; blobId?: string; type?: string }>
+  inReplyTo?: string[]
   receivedAt: string
   subject: string
   preview: string
@@ -100,4 +108,10 @@ export interface MailAppPassword {
   label: string
   createdAt: string
   lastUsedAt?: string
+}
+
+export interface StorageSnapshot {
+  sizes: Record<MailboxRole, number>
+  partial: boolean
+  largest: Array<{ id: string; subject: string; from: string; receivedAt: string; size: number; mailbox: MailboxRole }>
 }

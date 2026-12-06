@@ -153,6 +153,10 @@ function normalizeTag(tag: string):
 export function sanitizeEmailHtml(html: string): SanitizedEmailBody {
   const parser = new DOMParser()
   const doc = parser.parseFromString(html, 'text/html')
+  return sanitizeDomChildren(doc.body)
+}
+
+export function sanitizeDomChildren(root: Node | null): SanitizedEmailBody {
   let count = 0
   let visited = 0
   let blockedImageCount = 0
@@ -211,8 +215,8 @@ export function sanitizeEmailHtml(html: string): SanitizedEmailBody {
   }
 
   const nodes: SanitizedNode[] = []
-  if (doc.body) {
-    for (const child of Array.from(doc.body.childNodes)) {
+  if (root) {
+    for (const child of Array.from(root.childNodes)) {
       if (count >= MAX_NODES || visited >= MAX_VISITED) break
       nodes.push(...walk(child, 0))
     }

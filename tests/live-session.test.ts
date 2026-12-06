@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/sv
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
 import { ACCOUNT_API, ADDRESS, FakeServer, ISSUER, endLiveSession, json, startLiveSession } from './support/liveServer'
+import { openSettings } from './support/ui'
 
 let server: FakeServer
 
@@ -36,32 +37,95 @@ describe('signed-in mail', () => {
     expect(screen.getByRole('menuitem', { name: 'Sign out' })).toBeTruthy()
   })
 
-  it('reports a sent message as sent when the refresh after it fails', async () => {
+  it('holds a sent message on the server and keeps quiet when the refresh after it fails', async () => {
     server.failRefresh = true
     await signIn()
-    await fireEvent.click(screen.getByRole('button', { name: 'Compose' }))
-    await fireEvent.input(screen.getByLabelText('To'), { target: { value: 'lena@example.test' } })
+    await compose('lena@example.test')
     await fireEvent.click(screen.getByRole('button', { name: 'Send' }))
-    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Message sent. Refresh to see it in Sent.'))
-    expect(screen.queryByRole('dialog')).toBeNull()
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Sending'))
+    await settle()
+    expect(screen.queryByRole('alert')).toBeNull()
     expect(emailSetCalls()).toBe(1)
+    expect(server.submissions).toHaveLength(1)
+    const envelope = server.submissions[0].envelope as { mailFrom: { email: string; parameters?: Record<string, string> }; rcptTo: unknown }
+    expect(envelope.mailFrom).toEqual({ email: ADDRESS, parameters: { HOLDFOR: '10' } })
+    expect(envelope.rcptTo).toEqual([{ email: 'lena@example.test' }])
+    expect(server.submissions[0].onSuccessUpdateEmail).toEqual({
+      '#sub0': { 'mailboxIds/mb-drafts': null, 'mailboxIds/mb-sent': true, 'keywords/$draft': null },
+    })
   })
 
   it('sends once when Send is pressed twice', async () => {
     server.holdEmailSet = true
     await signIn()
-    await fireEvent.click(screen.getByRole('button', { name: 'Compose' }))
-    await fireEvent.input(screen.getByLabelText('To'), { target: { value: 'lena@example.test' } })
-    await fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await compose('lena@example.test')
+    const send = screen.getByRole('button', { name: 'Send' })
+    await fireEvent.click(send)
+    await fireEvent.click(send)
     await waitFor(() => expect(server.heldEmailSet.length).toBe(1))
-    const button = screen.getByRole('button', { name: 'Sending...' }) as HTMLButtonElement
-    expect(button.disabled).toBe(true)
-    await fireEvent.submit(button.closest('form') as HTMLFormElement)
+    await fireEvent.keyDown(document.body, { key: 'Enter', ctrlKey: true })
     for (const release of server.heldEmailSet) release()
-    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Message sent.'))
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Sending'))
     expect(emailSetCalls()).toBe(1)
+    expect(server.submissions).toHaveLength(1)
+  })
+
+  it('takes a held message back with Undo and reopens it as a draft', async () => {
+    await signIn()
+    await compose('lena@example.test')
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Undo' })).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: 'Undo' }))
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Sending undone'))
+    expect(server.canceled).toHaveLength(1)
+    const reopened = document.querySelector('[data-composer]') as HTMLElement
+    expect(reopened).toBeTruthy()
+    expect(reopened.textContent).toContain('lena@example.test')
+  })
+
+  it('waits in the browser when the undo time is longer than the server can hold, and warns before leaving', async () => {
+    server.maxDelayedSend = 5
+    await signIn()
+    await compose('lena@example.test')
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Undo' })).toBeTruthy())
+    await settle()
+    expect(server.submissions).toHaveLength(0)
+    expect(screen.queryByRole('alert')).toBeNull()
+    const leaving = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(leaving)
+    expect(leaving.defaultPrevented).toBe(true)
+    await fireEvent.click(screen.getByRole('button', { name: 'Undo' }))
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Sending undone'))
+    const after = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(after)
+    expect(after.defaultPrevented).toBe(false)
+    expect(server.submissions).toHaveLength(0)
+  })
+
+  it('says the message already went out when the server can no longer stop it', async () => {
+    server.cannotUnsend = true
+    await signIn()
+    await compose('lena@example.test')
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Undo' })).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: 'Undo' }))
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Already sent'))
+    expect(document.querySelector('[data-composer]')).toBeNull()
   })
 })
+
+async function compose(to: string): Promise<void> {
+  await fireEvent.click(screen.getAllByRole('button', { name: 'Compose' })[0])
+  const field = screen.getByRole('combobox', { name: 'To' })
+  await fireEvent.input(field, { target: { value: to } })
+  await fireEvent.keyDown(field, { key: 'Enter' })
+  await fireEvent.input(screen.getByRole('textbox', { name: 'Subject' }), { target: { value: 'Plans' } })
+}
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 0))
+}
 
 const navigation = vi.hoisted(() => ({ urls: [] as string[] }))
 vi.mock('../src/lib/navigate', () => ({
@@ -69,6 +133,88 @@ vi.mock('../src/lib/navigate', () => ({
     navigation.urls.push(url)
   },
 }))
+
+describe('scheduled mail', () => {
+  function schedule(): void {
+    server.scheduled = [
+      { id: 'sub-later', emailId: 'em-later', sendAt: new Date(Date.now() + 2 * 86_400_000).toISOString(), subject: 'Quarterly plan', to: 'lena@example.test' },
+    ]
+  }
+
+  async function openScheduled(): Promise<void> {
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Scheduled/ })).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /^Scheduled/ }))
+  }
+
+  it('lists mail set to send later and moves a canceled one to Drafts', async () => {
+    schedule()
+    await signIn()
+    await openScheduled()
+    expect(screen.getByText('Quarterly plan')).toBeTruthy()
+    server.scheduled = []
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel sending Quarterly plan' }))
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Moved to Drafts.'))
+    expect(server.canceled).toEqual(['sub-later'])
+    expect(screen.getByText('Nothing is scheduled.')).toBeTruthy()
+  })
+
+  it('says the message already went out when it can no longer be canceled', async () => {
+    schedule()
+    server.cannotUnsend = true
+    await signIn()
+    await openScheduled()
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel sending Quarterly plan' }))
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Already sent.'))
+    expect(server.canceled).toEqual([])
+  })
+
+  it('says the message stayed in Sent when it cannot move back to Drafts', async () => {
+    schedule()
+    server.failDraftMove = true
+    await signIn()
+    await openScheduled()
+    server.scheduled = []
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel sending Quarterly plan' }))
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Canceled. The message is in Sent.'))
+    expect(server.canceled).toEqual(['sub-later'])
+    expect(screen.queryByText('Moved to Drafts.')).toBeNull()
+  })
+
+  it('keeps the newest list when an older load finishes last', async () => {
+    schedule()
+    await signIn()
+    await openScheduled()
+    expect(screen.getByText('Quarterly plan')).toBeTruthy()
+    server.holdQuery = true
+    await fireEvent.click(screen.getByRole('button', { name: /^Scheduled/ }))
+    await waitFor(() => expect(server.heldQueries.length).toBe(1))
+    server.holdQuery = false
+    server.scheduled = []
+    await fireEvent.click(screen.getByRole('button', { name: /^Scheduled/ }))
+    await waitFor(() => expect(screen.getByText('Nothing is scheduled.')).toBeTruthy())
+    server.heldQueries[0]()
+    await settle()
+    expect(screen.queryByText('Quarterly plan')).toBeNull()
+  })
+
+  it('does nothing when a cancel finishes after sign out', async () => {
+    schedule()
+    server.holdCancel = true
+    await signIn()
+    await openScheduled()
+    await fireEvent.click(screen.getByRole('button', { name: 'Cancel sending Quarterly plan' }))
+    await waitFor(() => expect(server.heldCancels.length).toBe(1))
+    await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Sign out' }))
+    const calls = server.calls.length
+    server.heldCancels[0]()
+    await settle()
+    expect(screen.queryByText('Moved to Drafts.')).toBeNull()
+    const later = server.calls.slice(calls).map((call) => (call.body as { methodCalls?: unknown[][] } | undefined)?.methodCalls?.[0]?.[0])
+    expect(later).not.toContain('Mailbox/get')
+    expect(later).not.toContain('EmailSubmission/query')
+  })
+})
 
 describe('sign out', () => {
   beforeEach(() => {
@@ -135,12 +281,12 @@ describe('mail settings on the server', () => {
   }
 
   async function openGeneral(): Promise<void> {
-    await fireEvent.click(screen.getAllByRole('button', { name: 'Settings' })[0])
+    await openSettings()
     await fireEvent.click(screen.getByRole('button', { name: 'General' }))
   }
 
   it('loads remote images and summary cards from the server', async () => {
-    server.route(`GET ${ACCOUNT_API}/v1/mail/preferences`, () => json({ remoteImages: 'never', summaryCards: false, version: 4 }))
+    server.route(`GET ${ACCOUNT_API}/v1/mail/preferences`, () => json({ remoteImages: 'never', summaryCards: false, composeMode: 'docked', undoSendSeconds: 10, version: 4 }))
     await signIn()
     await openGeneral()
     expect((screen.getByRole('radio', { name: 'Never load' }) as HTMLInputElement).checked).toBe(true)
@@ -149,12 +295,12 @@ describe('mail settings on the server', () => {
 
   it('saves changes in order with the latest version', async () => {
     let version = 3
-    server.route(`GET ${ACCOUNT_API}/v1/mail/preferences`, () => json({ remoteImages: 'ask', summaryCards: true, version }))
+    server.route(`GET ${ACCOUNT_API}/v1/mail/preferences`, () => json({ remoteImages: 'ask', summaryCards: true, composeMode: 'docked', undoSendSeconds: 10, version }))
     server.route(`PUT ${ACCOUNT_API}/v1/mail/preferences`, (_url, _init, body) => {
-      const next = body as { remoteImages: string; summaryCards: boolean; version: number }
+      const next = body as { remoteImages: string; summaryCards: boolean; composeMode: string; undoSendSeconds: number; version: number }
       if (next.version !== version) return json({ error: { code: 'mail_preferences_changed' } }, 409)
       version += 1
-      return json({ remoteImages: next.remoteImages, summaryCards: next.summaryCards, version })
+      return json({ ...next, version })
     })
     await signIn()
     await openGeneral()
@@ -162,10 +308,22 @@ describe('mail settings on the server', () => {
     await fireEvent.click(screen.getByRole('switch', { name: 'Summary cards' }))
     await waitFor(() => expect(putBodies()).toHaveLength(2))
     expect(putBodies()).toEqual([
-      { remoteImages: 'never', summaryCards: true, version: 3 },
-      { remoteImages: 'never', summaryCards: false, version: 4 },
+      { remoteImages: 'never', summaryCards: true, composeMode: 'docked', undoSendSeconds: 10, version: 3 },
+      { remoteImages: 'never', summaryCards: false, composeMode: 'docked', undoSendSeconds: 10, version: 4 },
     ])
-    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.getByRole('status').textContent).toBe('')
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('sends only the fields a server without compose settings knows', async () => {
+    server.route(`GET ${ACCOUNT_API}/v1/mail/preferences`, () => json({ remoteImages: 'ask', summaryCards: true, version: 2 }))
+    server.route(`PUT ${ACCOUNT_API}/v1/mail/preferences`, (_url, _init, body) => json({ ...(body as object), version: 3 }))
+    await signIn()
+    await openGeneral()
+    await fireEvent.click(screen.getByRole('radio', { name: 'Never load' }))
+    await waitFor(() => expect(putBodies()).toHaveLength(1))
+    expect(putBodies()[0]).toEqual({ remoteImages: 'never', summaryCards: true, version: 2 })
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 
   it('reloads settings changed in another window', async () => {
@@ -173,8 +331,8 @@ describe('mail settings on the server', () => {
     server.route(`GET ${ACCOUNT_API}/v1/mail/preferences`, () => {
       calls += 1
       return calls === 1
-        ? json({ remoteImages: 'ask', summaryCards: true, version: 1 })
-        : json({ remoteImages: 'ask', summaryCards: false, version: 2 })
+        ? json({ remoteImages: 'ask', summaryCards: true, composeMode: 'docked', undoSendSeconds: 10, version: 1 })
+        : json({ remoteImages: 'ask', summaryCards: false, composeMode: 'docked', undoSendSeconds: 10, version: 2 })
     })
     server.route(`PUT ${ACCOUNT_API}/v1/mail/preferences`, () => json({ error: { code: 'mail_preferences_changed' } }, 409))
     await signIn()
@@ -186,7 +344,7 @@ describe('mail settings on the server', () => {
   })
 
   it('shows what the server holds after a failed save, on screen and in the browser copy', async () => {
-    let held: { remoteImages: string; summaryCards: boolean; version: number } = { remoteImages: 'ask', summaryCards: true, version: 1 }
+    let held: { remoteImages: string; summaryCards: boolean; composeMode: string; undoSendSeconds: number; version: number } = { remoteImages: 'ask', summaryCards: true, composeMode: 'docked', undoSendSeconds: 10, version: 1 }
     let puts = 0
     const release: Array<() => void> = []
     server.route(`GET ${ACCOUNT_API}/v1/mail/preferences`, () => json(held))
@@ -196,7 +354,7 @@ describe('mail settings on the server', () => {
       if (puts === 1) await new Promise<void>((resolve) => release.push(resolve))
       if (puts === 3) return json({ error: { code: 'too_many_attempts' } }, 429)
       if (next.version !== held.version) return json({ error: { code: 'mail_preferences_changed' } }, 409)
-      held = { remoteImages: next.remoteImages, summaryCards: next.summaryCards, version: held.version + 1 }
+      held = { remoteImages: next.remoteImages, summaryCards: next.summaryCards, composeMode: 'docked', undoSendSeconds: 10, version: held.version + 1 }
       return json(held)
     })
     await signIn()
@@ -207,7 +365,7 @@ describe('mail settings on the server', () => {
     await fireEvent.click(screen.getByRole('radio', { name: 'Ask' }))
     release[0]()
     await waitFor(() => expect(puts).toBe(3))
-    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Mail settings could not be saved. Try again.'))
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Mail settings could not be saved. Try again.'))
     const screenCards = screen.getByRole('switch', { name: 'Summary cards' }).getAttribute('aria-checked') === 'true'
     const screenImages = (screen.getByRole('radio', { name: 'Never load' }) as HTMLInputElement).checked ? 'never' : 'ask'
     expect({ remoteImages: screenImages, summaryCards: screenCards }).toEqual({ remoteImages: held.remoteImages, summaryCards: held.summaryCards })
@@ -219,13 +377,13 @@ describe('mail settings on the server', () => {
     let gets = 0
     server.route(`GET ${ACCOUNT_API}/v1/mail/preferences`, () => {
       gets += 1
-      return json(gets === 1 ? { remoteImages: 'ask', summaryCards: true, version: 1 } : { remoteImages: 'ask', summaryCards: false, version: 2 })
+      return json(gets === 1 ? { remoteImages: 'ask', summaryCards: true, composeMode: 'docked', undoSendSeconds: 10, version: 1 } : { remoteImages: 'ask', summaryCards: false, composeMode: 'docked', undoSendSeconds: 10, version: 2 })
     })
     server.route(`PUT ${ACCOUNT_API}/v1/mail/preferences`, () => json({ error: { code: 'mail_error' } }, 500))
     await signIn()
     await openGeneral()
     await fireEvent.click(screen.getByRole('radio', { name: 'Never load' }))
-    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Mail settings could not be saved. Try again.'))
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Mail settings could not be saved. Try again.'))
     const stored = JSON.parse(window.localStorage.getItem('sesame-mail.preferences') ?? '{}')
     expect({ remoteImages: stored.remoteImages, smartCards: stored.smartCards }).toEqual({ remoteImages: 'ask', smartCards: false })
     expect(screen.getByRole('switch', { name: 'Summary cards' }).getAttribute('aria-checked')).toBe('false')
@@ -236,7 +394,7 @@ describe('mail settings on the server', () => {
     await signIn()
     await openGeneral()
     await fireEvent.click(screen.getByRole('radio', { name: 'Never load' }))
-    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Mail settings could not be saved. Try again.'))
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Mail settings could not be saved. Try again.'))
     expect((screen.getByRole('radio', { name: 'Ask' }) as HTMLInputElement).checked).toBe(true)
   })
 

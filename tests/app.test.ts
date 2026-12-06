@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import App from '../src/App.svelte'
 import SanitizedNodes from '../src/lib/components/SanitizedNodes.svelte'
 import { sanitizeEmailHtml } from '../src/lib/sanitize'
+import { openSettings } from './support/ui'
 
 afterEach(() => {
   cleanup()
@@ -29,7 +30,7 @@ describe('Sesame Mail UI', () => {
     await fireEvent.click(turnOff)
     await fireEvent.click(within(screen.getByRole('group', { name: `Turn off ${address}` })).getByRole('button', { name: 'Turn off' }))
     expect(screen.queryByRole('button', { name: `Turn off ${address}` })).toBeNull()
-    expect(screen.getByText(`${address} is turned off.`)).toBeTruthy()
+    expect(screen.getByRole('status').textContent).toContain(`${address} is turned off.`)
     await fireEvent.click(screen.getByRole('button', { name: /^Inbox/ }))
 
     const studioRow = screen.getByText('Elena Lind')
@@ -48,7 +49,7 @@ describe('Sesame Mail UI', () => {
     expect(screen.getAllByText('Birch Books').length).toBeGreaterThan(0)
     expect(screen.queryByText('North Atelier')).toBeNull()
 
-    await fireEvent.click(screen.getAllByRole('button', { name: 'Settings' })[0])
+    await openSettings()
     await fireEvent.click(screen.getByRole('button', { name: 'Addresses' }))
     expect(screen.getByRole('heading', { name: 'Aliases' })).toBeTruthy()
   })
@@ -69,7 +70,7 @@ describe('Sesame Mail UI', () => {
 
   it('uses a multiline autocomplete-off textarea for armored private keys in Encryption settings', async () => {
     render(App)
-    await fireEvent.click(screen.getAllByRole('button', { name: 'Settings' })[0])
+    await openSettings()
     await fireEvent.click(screen.getByRole('button', { name: 'Encryption' }))
     const keyField = screen.getByLabelText('Armored private key')
     expect(keyField.tagName).toBe('TEXTAREA')

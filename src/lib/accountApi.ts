@@ -29,8 +29,12 @@ export interface MailboxProfileResponse {
 export interface ServerMailPreferences {
   remoteImages: 'ask' | 'never'
   summaryCards: boolean
+  composeMode?: 'docked' | 'expanded'
+  undoSendSeconds?: number
   version: number
 }
+
+const SERVER_UNDO_SEND_CHOICES = [0, 5, 10, 20, 30]
 
 export function parseServerPreferences(raw: unknown): ServerMailPreferences {
   const record = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null
@@ -38,13 +42,22 @@ export function parseServerPreferences(raw: unknown): ServerMailPreferences {
     !record ||
     (record.remoteImages !== 'ask' && record.remoteImages !== 'never') ||
     typeof record.summaryCards !== 'boolean' ||
+    (record.composeMode !== undefined && record.composeMode !== 'docked' && record.composeMode !== 'expanded') ||
+    (record.undoSendSeconds !== undefined &&
+      (typeof record.undoSendSeconds !== 'number' || !SERVER_UNDO_SEND_CHOICES.includes(record.undoSendSeconds))) ||
     typeof record.version !== 'number' ||
     !Number.isSafeInteger(record.version) ||
     record.version < 0
   ) {
     throw new Error('Mail settings from the server could not be read.')
   }
-  return { remoteImages: record.remoteImages, summaryCards: record.summaryCards, version: record.version }
+  return {
+    remoteImages: record.remoteImages,
+    summaryCards: record.summaryCards,
+    ...(record.composeMode !== undefined ? { composeMode: record.composeMode } : {}),
+    ...(record.undoSendSeconds !== undefined ? { undoSendSeconds: record.undoSendSeconds as number } : {}),
+    version: record.version,
+  }
 }
 
 export interface CreatedAppPasswordResponse extends MailAppPassword {

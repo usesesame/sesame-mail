@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { MailAccountApi } from '../src/lib/accountApi'
-import { JmapClient } from '../src/lib/jmap'
+import { JmapClient, type OutgoingMessage } from '../src/lib/jmap'
 import {
   assertSafeEndpoint,
   buildAuthorizationRequest,
@@ -243,32 +243,22 @@ describe('JMAP and Account API clients', () => {
       }
       return new Response(
         JSON.stringify({
-          methodResponses: [['Email/set', { notCreated: { draft0: { type: 'forbidden' } } }, 'c0']],
+          methodResponses: [
+            ['Email/set', { notCreated: { d0: { type: 'forbidden' } } }, 's0'],
+            ['EmailSubmission/set', { notCreated: { sub0: { type: 'forbidden' } } }, 'u0'],
+          ],
         }),
         { status: 200 },
       )
     }
 
     const client = new JmapClient('https://mail.example.test', 'bearer-tok', mockFetch)
+    const target = { draftsMailboxId: 'mb-drafts', sentMailboxId: 'mb-sent' }
     await expect(
-      client.sendMessage({
-        from: { name: 'Mira', email: 'mira@mail.example.test' },
-        to: 'bad@example.test\r\nBcc: evil@invalid',
-        subject: 'Hi',
-        body: 'Body',
-        sentMailboxId: 'mb-sent',
-      }),
+      client.sendDraft({ ...target, message: outgoing({ to: ['bad@example.test\r\nBcc: evil@invalid'] }) }),
     ).rejects.toThrow('Email address is invalid')
-
-    await expect(
-      client.sendMessage({
-        from: { name: 'Mira', email: 'mira@mail.example.test' },
-        to: 'elena@example.test',
-        subject: 'Hi',
-        body: 'Body',
-        sentMailboxId: 'mb-sent',
-      }),
-    ).rejects.toThrow('failed to create')
+    await expect(client.sendDraft({ ...target, message: outgoing() })).rejects.toThrow('The message was not sent.')
+    await expect(client.sendDraft({ ...target, message: outgoing() })).rejects.not.toThrow('saved in Drafts')
   })
 
   it('rejects path-segment traversal IDs in MailAccountApi', async () => {
@@ -342,3 +332,17 @@ describe('JMAP and Account API clients', () => {
     expect(fetchedUrls.some((u) => u.includes('/jmap/download/'))).toBe(false)
   })
 })
+
+function outgoing(patch: Partial<OutgoingMessage> = {}): OutgoingMessage {
+  return {
+    from: { name: 'Mira', email: 'mira@mail.example.test' },
+    to: ['lena@example.test'],
+    cc: [],
+    bcc: [],
+    subject: 'Hello',
+    html: '<p>Hi</p>',
+    text: 'Hi',
+    attachments: [],
+    ...patch,
+  }
+}

@@ -1,4 +1,5 @@
-import type { MailAlias, MailAppPassword, MailCustomDomain, MailMessage } from './types'
+import type { ScheduledSend } from './jmap'
+import type { MailAlias, MailAppPassword, MailCustomDomain, MailMessage, StorageSnapshot } from './types'
 
 export const DEMO_ACCOUNT_ADDRESS = 'mira@mail.example.test'
 
@@ -95,7 +96,55 @@ export function createDemoMessages(): MailMessage[] {
         keyFingerprint: '9D4A 2B11 C80E 7742 5F10 A2C9 6E33 1B88 4F8A 91C2',
       },
     },
+    {
+      id: 'msg-shipment-5',
+      mailbox: 'archive',
+      unread: false,
+      from: { name: 'Harbor Lamps', email: 'shipping@harbor-lamps.test' },
+      to: [{ name: 'Mira', email: 'shop-7k2m@mail.example.test' }],
+      receivedAt: '2026-12-02T08:40:00Z',
+      subject: 'Your lamp has shipped',
+      preview: 'Your order left our warehouse with DHL Express.',
+      textBody: 'Your order left our warehouse with DHL Express.\nTracking number: DHX-55120-LT.',
+      deliveredToAliasId: 'alias-1',
+      sizeBytes: 48_000,
+      security: { encrypted: false, decrypted: true, signed: false, verified: false },
+    },
+    {
+      id: 'msg-receipt-6',
+      mailbox: 'archive',
+      unread: false,
+      from: { name: 'Pine Cinema', email: 'tickets@pine-cinema.test' },
+      to: [{ name: 'Mira', email: 'tickets-9x1a@mail.example.test' }],
+      receivedAt: '2026-11-28T19:05:00Z',
+      subject: 'Receipt for two tickets',
+      preview: 'Total paid: €21.00. Order PC-7731.',
+      textBody: 'Thanks for your purchase. This is your receipt.\nOrder number: PC-7731\nTotal paid: €21.00',
+      deliveredToAliasId: 'alias-3',
+      sizeBytes: 31_000,
+      security: { encrypted: false, decrypted: true, signed: false, verified: false },
+    },
   ]
+}
+
+export function createDemoScheduled(now = new Date()): ScheduledSend[] {
+  const sendAt = new Date(now.getTime() + 2 * 86_400_000)
+  sendAt.setHours(9, 0, 0, 0)
+  return [{ submissionId: 'sched-1', emailId: 'sched-email-1', sendAt: sendAt.toISOString(), subject: 'Thursday walkthrough notes', to: ['elena@studio-elm.test'] }]
+}
+
+export function createDemoStorage(): StorageSnapshot {
+  return {
+    sizes: { inbox: 1_180_000_000, archive: 640_000_000, sent: 236_000_000, trash: 72_000_000, drafts: 2_000_000 },
+    partial: false,
+    largest: [
+      { id: 'big-1', subject: 'Studio photos, full resolution', from: 'Elena Lind', receivedAt: '2026-11-12T10:00:00Z', size: 24_800_000, mailbox: 'inbox' },
+      { id: 'big-2', subject: 'Signed lease and floor plans', from: 'Elm Property', receivedAt: '2026-10-30T15:20:00Z', size: 18_200_000, mailbox: 'archive' },
+      { id: 'big-3', subject: 'Holiday video', from: 'Jonas Kalne', receivedAt: '2026-09-02T18:45:00Z', size: 14_900_000, mailbox: 'trash' },
+      { id: 'big-4', subject: 'Brand guidelines 2027', from: 'North Atelier', receivedAt: '2026-11-20T09:10:00Z', size: 6_400_000, mailbox: 'archive' },
+      { id: 'big-5', subject: 'Invoice archive', from: 'Birch Books', receivedAt: '2026-08-14T12:00:00Z', size: 2_100_000, mailbox: 'archive' },
+    ],
+  }
 }
 
 export function createDemoAliases(): MailAlias[] {

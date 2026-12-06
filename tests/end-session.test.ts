@@ -69,39 +69,50 @@ describe('ID token', () => {
 
 describe('server mail settings', () => {
   it('accepts only the known shape', () => {
-    expect(parseServerPreferences({ remoteImages: 'never', summaryCards: false, version: 3, extra: 1 })).toEqual({
-      remoteImages: 'never',
-      summaryCards: false,
-      version: 3,
-    })
+    const good = { remoteImages: 'never', summaryCards: false, composeMode: 'expanded', undoSendSeconds: 20, version: 3 }
+    expect(parseServerPreferences({ ...good, extra: 1 })).toEqual(good)
     for (const bad of [
       null,
       [],
       'never',
-      { remoteImages: 'always', summaryCards: true, version: 1 },
-      { remoteImages: 'ask', summaryCards: 'yes', version: 1 },
-      { remoteImages: 'ask', summaryCards: true, version: -1 },
-      { remoteImages: 'ask', summaryCards: true, version: 1.5 },
-      { remoteImages: 'ask', summaryCards: true, version: '1' },
-      { remoteImages: 'ask', summaryCards: true },
+      { ...good, remoteImages: 'always' },
+      { ...good, summaryCards: 'yes' },
+      { ...good, version: -1 },
+      { ...good, version: 1.5 },
+      { ...good, version: '1' },
+      { ...good, version: undefined },
+      { ...good, composeMode: 'floating' },
+      { ...good, composeMode: null },
+      { ...good, undoSendSeconds: 7 },
+      { ...good, undoSendSeconds: '10' },
+      { ...good, undoSendSeconds: null },
     ]) {
       expect(() => parseServerPreferences(bad)).toThrow('could not be read')
     }
   })
 
-  it('sends only the three fields and checks the reply', async () => {
+  it('reads a server that has no compose settings yet', () => {
+    expect(parseServerPreferences({ remoteImages: 'ask', summaryCards: true, version: 4 })).toEqual({ remoteImages: 'ask', summaryCards: true, version: 4 })
+  })
+
+  it('sends only the known fields and checks the reply', async () => {
     const sent: string[] = []
-    const reply = { remoteImages: 'never', summaryCards: true, version: 2 }
+    const reply = { remoteImages: 'never', summaryCards: true, composeMode: 'docked', undoSendSeconds: 10, version: 2 }
     const fetchImpl = (async (_url: string, init: RequestInit) => {
       sent.push(String(init.body))
       return new Response(JSON.stringify(reply), { status: 200, headers: { 'Content-Type': 'application/json' } })
     }) as unknown as typeof fetch
     const api = new MailAccountApi('https://api.example.test', 'tok', fetchImpl)
-    const next = { remoteImages: 'never', summaryCards: true, version: 1, theme: 'dark' } as unknown as Parameters<
-      MailAccountApi['updatePreferences']
-    >[0]
+    const next = {
+      remoteImages: 'never',
+      summaryCards: true,
+      composeMode: 'docked',
+      undoSendSeconds: 10,
+      version: 1,
+      theme: 'dark',
+    } as unknown as Parameters<MailAccountApi['updatePreferences']>[0]
     expect(await api.updatePreferences(next)).toEqual(reply)
-    expect(JSON.parse(sent[0])).toEqual({ remoteImages: 'never', summaryCards: true, version: 1 })
+    expect(JSON.parse(sent[0])).toEqual({ remoteImages: 'never', summaryCards: true, composeMode: 'docked', undoSendSeconds: 10, version: 1 })
 
     const broken = new MailAccountApi(
       'https://api.example.test',

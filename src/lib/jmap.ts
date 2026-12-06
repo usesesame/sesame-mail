@@ -4,8 +4,67 @@ import type { MailAddress, MailMessage, MailboxRole } from './types'
 export interface JmapSession {
   apiUrl: string
   downloadUrl?: string
+  uploadUrl?: string
   accountId: string
   username: string
+  futureRelease: boolean
+  maxDelayedSendSeconds: number
+}
+
+export const MAX_RECIPIENTS = 50
+export const MAX_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024
+export const MAX_ATTACHMENT_NAME_LENGTH = 200
+export const SEND_LATER_LIMIT_SECONDS = 7 * 24 * 60 * 60
+
+export interface OutgoingAttachment {
+  blobId: string
+  name: string
+  type: string
+  size: number
+}
+
+export interface OutgoingMessage {
+  from: MailAddress
+  to: string[]
+  cc: string[]
+  bcc: string[]
+  subject: string
+  html: string
+  text: string
+  attachments: OutgoingAttachment[]
+  inReplyTo?: string[]
+  references?: string[]
+}
+
+export interface StorageMessage {
+  id: string
+  subject: string
+  from: string
+  receivedAt: string
+  size: number
+  mailbox: MailboxRole
+}
+
+export type SubmissionCancelResult = 'canceled' | 'canceled-in-sent' | 'already-sent'
+
+export interface ScheduledSend {
+  submissionId: string
+  emailId: string
+  sendAt: string
+  subject: string
+  to: string[]
+}
+
+const SCHEDULED_MIN_LEAD_MS = 60_000
+
+export class SendFailedError extends Error {
+  readonly draftId: string | null
+
+  constructor(message: string, draftId: string | null) {
+    super(message)
+    this.name = 'SendFailedError'
+    this.draftId = draftId
+  }
 }
 
 interface JmapBodyPart {
@@ -29,6 +88,12 @@ interface JmapEmailRecord {
   keywords?: Record<string, boolean>
   from?: Array<{ name?: string | null; email?: string | null }>
   to?: Array<{ name?: string | null; email?: string | null }>
+  cc?: Array<{ name?: string | null; email?: string | null }>
+  bcc?: Array<{ name?: string | null; email?: string | null }>
+  messageId?: string[] | null
+  inReplyTo?: string[] | null
+  references?: string[] | null
+  size?: number
   receivedAt?: string
   subject?: string
   preview?: string
@@ -143,6 +208,113 @@ export interface MailIdentity {
 
 const UNSAFE_TEXT_PATTERN = /[\p{Cc}\p{Zl}\p{Zp}\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u
 
+const MIME_TYPE_PATTERN = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/
+const MESSAGE_ID_PATTERN = /^[^\s<>"]{1,250}@[^\s<>"]{1,250}$/
+
+export function cleanAttachmentName(raw: string): string {
+  const base = raw.split(/[\\/]/).pop() ?? ''
+  const clean = Array.from(base)
+    .filter((ch) => !UNSAFE_TEXT_PATTERN.test(ch) && ch !== '"')
+    .join('')
+    .trim()
+    .replace(/^\.+/, '')
+    .slice(0, MAX_ATTACHMENT_NAME_LENGTH)
+  return clean || 'attachment'
+}
+
+export function cleanMimeType(raw: string): string {
+  const lower = raw.trim().toLowerCase()
+  return MIME_TYPE_PATTERN.test(lower) ? lower : 'application/octet-stream'
+}
+
+function isSafeSize(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function cleanMessageIds(ids: string[] | undefined): string[] | undefined {
+  if (!Array.isArray(ids)) return undefined
+  const clean = ids.filter((id) => typeof id === 'string' && MESSAGE_ID_PATTERN.test(id)).slice(0, 20)
+  return clean.length > 0 ? clean : undefined
+}
+
+export function validateOutgoing(message: OutgoingMessage, options: { requireRecipient: boolean }): OutgoingMessage {
+  const from = assertValidAddress(message.from.email)
+  if (hasUnsafeTextChars(message.subject) || hasUnsafeTextChars(message.from.name)) {
+    throw new Error('The subject or name has characters that cannot be sent.')
+  }
+  const lists = [message.to, message.cc, message.bcc].map((list) =>
+    list.map((raw) => raw.trim()).filter(Boolean).map(assertValidAddress),
+  )
+  const total = lists.reduce((sum, list) => sum + list.length, 0)
+  if (options.requireRecipient && total === 0) throw new Error('Add at least one recipient.')
+  if (total > MAX_RECIPIENTS) throw new Error(`Send to ${MAX_RECIPIENTS} people or fewer.`)
+  let bytes = 0
+  const attachments = message.attachments.map((att) => {
+    if (!isSafePathToken(att.blobId)) throw new Error('An attachment could not be read.')
+    if (!isSafeSize(att.size)) throw new Error('An attachment could not be read.')
+    bytes += att.size
+    return { blobId: att.blobId, name: cleanAttachmentName(att.name), type: cleanMimeType(att.type), size: att.size }
+  })
+  if (bytes > MAX_ATTACHMENT_TOTAL_BYTES) throw new Error('Attachments can add up to 25 MB.')
+  return {
+    from: { name: message.from.name.trim(), email: from },
+    to: lists[0],
+    cc: lists[1],
+    bcc: lists[2],
+    subject: message.subject.trim(),
+    html: message.html,
+    text: message.text,
+    attachments,
+    inReplyTo: cleanMessageIds(message.inReplyTo),
+    references: cleanMessageIds(message.references),
+  }
+}
+
+export function buildEmailCreate(
+  message: OutgoingMessage,
+  mailboxId: string,
+  keywords: Record<string, boolean>,
+): Record<string, unknown> {
+  const email: Record<string, unknown> = {
+    mailboxIds: { [mailboxId]: true },
+    keywords,
+    from: [{ name: message.from.name, email: message.from.email }],
+    subject: message.subject,
+    bodyValues: { text: { value: message.text } },
+    textBody: [{ partId: 'text', type: 'text/plain' }],
+  }
+  if (message.to.length) email.to = message.to.map((email) => ({ email }))
+  if (message.cc.length) email.cc = message.cc.map((email) => ({ email }))
+  if (message.bcc.length) email.bcc = message.bcc.map((email) => ({ email }))
+  if (message.html) {
+    email.bodyValues = { text: { value: message.text }, html: { value: message.html } }
+    email.htmlBody = [{ partId: 'html', type: 'text/html' }]
+  }
+  if (message.attachments.length) {
+    email.attachments = message.attachments.map((att) => ({
+      blobId: att.blobId,
+      type: att.type,
+      name: att.name,
+      disposition: 'attachment',
+    }))
+  }
+  if (message.inReplyTo) email.inReplyTo = message.inReplyTo
+  if (message.references) email.references = message.references
+  return email
+}
+
+function sameOriginTemplate(template: unknown, base: URL, fills: Record<string, string>): string | undefined {
+  if (typeof template !== 'string' || !template.trim()) return undefined
+  try {
+    let candidate = template
+    for (const [key, value] of Object.entries(fills)) candidate = candidate.replaceAll(`{${key}}`, value)
+    const resolved = assertSafeEndpoint(new URL(candidate, base).toString())
+    return resolved.origin === base.origin ? template : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export function hasUnsafeTextChars(value: string): boolean {
   return UNSAFE_TEXT_PATTERN.test(value)
 }
@@ -182,6 +354,57 @@ function mapRole(role: string | null | undefined, name: string): MailboxRole {
   if (normalized === 'drafts') return 'drafts'
   if (normalized === 'trash') return 'trash'
   return 'archive'
+}
+
+const ARCHIVE_NAME = /^(archive|archives|archived|archiv|archivo|archivio|archief|archives|arkiv|arkivet|arkisto|archyvas|arquivo|arsip|arşiv|archiwum|archívum|архив)$/i
+
+function assignMailboxRoles(boxes: JmapMailboxRecord[]): { roleById: Map<string, MailboxRole>; mailboxIds: Record<MailboxRole, string> } {
+  const roleById = new Map<string, MailboxRole>()
+  const mailboxIds: Record<MailboxRole, string> = { inbox: '', sent: '', drafts: '', archive: '', trash: '' }
+  for (const box of boxes) {
+    if (!box.role) continue
+    const role = mapRole(box.role, box.name)
+    roleById.set(box.id, role)
+    if (!mailboxIds[role] && box.role.toLowerCase() === role) mailboxIds[role] = box.id
+  }
+  const archiveFallback: string[] = []
+  for (const box of boxes) {
+    if (box.role) continue
+    let role = mapRole(null, box.name)
+    if (role !== 'archive' && mailboxIds[role]) role = 'archive'
+    roleById.set(box.id, role)
+    if (!mailboxIds[role] && box.name.toLowerCase() === role) mailboxIds[role] = box.id
+    else if (role === 'archive' && ARCHIVE_NAME.test(box.name.trim())) archiveFallback.push(box.id)
+  }
+  if (!mailboxIds.archive && archiveFallback.length) mailboxIds.archive = archiveFallback[0]
+  return { roleById, mailboxIds }
+}
+
+function describeLimit(seconds: number): string {
+  if (seconds >= 86_400) {
+    const days = Math.floor(seconds / 86_400)
+    return days === 1 ? '1 day' : `${days} days`
+  }
+  if (seconds >= 3_600) {
+    const hours = Math.floor(seconds / 3_600)
+    return hours === 1 ? '1 hour' : `${hours} hours`
+  }
+  const minutes = Math.max(1, Math.floor(seconds / 60))
+  return minutes === 1 ? '1 minute' : `${minutes} minutes`
+}
+
+function draftAttachments(parts: JmapBodyPart[] | undefined): MailMessage['attachments'] {
+  if (!Array.isArray(parts)) return undefined
+  const list = parts
+    .filter((part) => typeof part.blobId === 'string' && isSafePathToken(part.blobId) && isSafeSize(part.size))
+    .slice(0, 50)
+    .map((part) => ({
+      blobId: part.blobId as string,
+      name: cleanAttachmentName(part.name ?? ''),
+      type: cleanMimeType(part.type ?? ''),
+      size: part.size as number,
+    }))
+  return list.length ? list : undefined
 }
 
 function mapAddresses(list?: Array<{ name?: string | null; email?: string | null }>): MailAddress[] {
@@ -252,8 +475,10 @@ export class JmapClient {
     const data = (await response.json()) as {
       apiUrl?: unknown
       downloadUrl?: unknown
+      uploadUrl?: unknown
       username?: unknown
       primaryAccounts?: Record<string, unknown>
+      accounts?: Record<string, { accountCapabilities?: Record<string, unknown> }>
     }
     if (typeof data.apiUrl !== 'string' || !data.apiUrl.trim()) {
       throw new Error('JMAP session is missing apiUrl.')
@@ -283,11 +508,23 @@ export class JmapClient {
     if (typeof accountId !== 'string' || !accountId) {
       throw new Error('JMAP session has no primary mail account.')
     }
+    const uploadUrl = sameOriginTemplate(data.uploadUrl, this.baseUrl, { accountId: 'a' })
+    const submission = data.accounts?.[accountId]?.accountCapabilities?.['urn:ietf:params:jmap:submission'] as
+      | { maxDelayedSend?: unknown; submissionExtensions?: unknown }
+      | undefined
+    const extensions =
+      submission?.submissionExtensions && typeof submission.submissionExtensions === 'object'
+        ? Object.keys(submission.submissionExtensions as object).map((key) => key.toUpperCase())
+        : []
+    const maxDelayed = isSafeSize(submission?.maxDelayedSend) ? submission.maxDelayedSend : 0
     this.session = {
       apiUrl: apiParsed.toString(),
       downloadUrl,
+      uploadUrl,
       accountId,
       username: typeof data.username === 'string' ? data.username : '',
+      futureRelease: extensions.includes('FUTURERELEASE') && maxDelayed > 0,
+      maxDelayedSendSeconds: maxDelayed,
     }
     return this.session
   }
@@ -328,6 +565,12 @@ export class JmapClient {
   }
 
   private async call(methodCalls: unknown[][]): Promise<Array<[string, Record<string, unknown>, string]>> {
+    const responses = await this.callUnchecked(methodCalls)
+    assertJmapResponsesOk(responses)
+    return responses
+  }
+
+  private async callUnchecked(methodCalls: unknown[][]): Promise<Array<[string, Record<string, unknown>, string]>> {
     const session = await this.discover()
     const fetcher = this.fetchImpl
     const response = await fetcher(session.apiUrl, {
@@ -351,7 +594,12 @@ export class JmapClient {
       throw new Error('JMAP response is malformed.')
     }
     const responses = data.methodResponses as Array<[string, Record<string, unknown>, string]>
-    assertJmapResponsesOk(responses)
+    for (const [name, payload] of responses) {
+      if (name === 'error') {
+        const errType = typeof payload?.type === 'string' ? payload.type : 'unknown'
+        throw new Error(`JMAP method error: ${errType}.`)
+      }
+    }
     if (responses.length < methodCalls.length) {
       throw new Error('JMAP response returned fewer results than requested.')
     }
@@ -385,6 +633,12 @@ export class JmapClient {
             'keywords',
             'from',
             'to',
+            'cc',
+            'bcc',
+            'messageId',
+            'inReplyTo',
+            'references',
+            'size',
             'receivedAt',
             'subject',
             'preview',
@@ -405,19 +659,7 @@ export class JmapClient {
     const emailResponse = responses.find((entry) => entry[0] === 'Email/get')
 
     const mailboxes = (mailboxResponse?.[1]?.list as JmapMailboxRecord[] | undefined) ?? []
-    const roleById = new Map<string, MailboxRole>()
-    const mailboxIds: Record<MailboxRole, string> = {
-      inbox: '',
-      sent: '',
-      drafts: '',
-      archive: '',
-      trash: '',
-    }
-    for (const box of mailboxes) {
-      const role = mapRole(box.role, box.name)
-      roleById.set(box.id, role)
-      if (!mailboxIds[role]) mailboxIds[role] = box.id
-    }
+    const { roleById, mailboxIds } = assignMailboxRoles(mailboxes)
 
     const rawEmails = (emailResponse?.[1]?.list as JmapEmailRecord[] | undefined) ?? []
     const messages: MailMessage[] = await Promise.all(
@@ -450,8 +692,16 @@ export class JmapClient {
           id: item.id,
           mailbox,
           unread: !item.keywords?.$seen,
+          draft: Boolean(item.keywords?.$draft),
           from: fromList[0] ?? { name: 'Unknown sender', email: 'unknown@invalid' },
           to: mapAddresses(item.to),
+          cc: mapAddresses(item.cc),
+          bcc: mapAddresses(item.bcc),
+          messageId: cleanMessageIds(item.messageId ?? undefined),
+          inReplyTo: cleanMessageIds(item.inReplyTo ?? undefined),
+          references: cleanMessageIds(item.references ?? undefined),
+          attachments: item.keywords?.$draft ? draftAttachments(item.attachments) : undefined,
+          sizeBytes: isSafeSize(item.size) ? item.size : undefined,
           receivedAt: item.receivedAt ?? new Date().toISOString(),
           subject: item.subject ?? '(No subject)',
           preview: hasPgpArmor ? 'Encrypted message' : item.preview ?? textBody.slice(0, 120),
@@ -528,51 +778,121 @@ export class JmapClient {
     ])
   }
 
-  async sendMessage(input: {
-    from: MailAddress
-    to: string
-    subject: string
-    body: string
-    sentMailboxId: string
-  }): Promise<void> {
-    if (!input.sentMailboxId.trim()) {
-      throw new Error('Sent mailbox ID is required.')
-    }
-    const cleanFrom = assertValidAddress(input.from.email)
-    const cleanTo = assertValidAddress(input.to)
-    if (hasUnsafeTextChars(input.subject) || hasUnsafeTextChars(input.from.name)) {
-      throw new Error('Message headers must not contain control characters.')
-    }
+  private async identityFor(fromEmail: string): Promise<string> {
     const session = await this.discover()
-    const identityRes = await this.call([
-      ['Identity/get', { accountId: session.accountId }, 'i0'],
-    ])
-    const identities = (identityRes[0]?.[1]?.list as Array<{ id?: string; email?: string }> | undefined) ?? []
-    const matchedIdentity =
-      identities.find((item) => typeof item.email === 'string' && item.email.toLowerCase() === cleanFrom.toLowerCase()) ??
-      identities[0]
-    const identityId = matchedIdentity?.id
-    if (typeof identityId !== 'string' || !identityId) {
-      throw new Error('No JMAP sending identity is available for this mailbox.')
+    const responses = await this.call([['Identity/get', { accountId: session.accountId }, 'i0']])
+    const identities = (responses[0]?.[1]?.list as Array<{ id?: string; email?: string }> | undefined) ?? []
+    const matched = identities.find((item) => typeof item.email === 'string' && item.email.toLowerCase() === fromEmail.toLowerCase())
+    if (typeof matched?.id !== 'string' || !matched.id) {
+      throw new Error('This address cannot send mail. Choose another From address.')
     }
-    await this.call([
-      [
-        'Email/set',
-        {
-          accountId: session.accountId,
-          create: {
-            draft0: {
-              mailboxIds: { [input.sentMailboxId]: true },
-              from: [{ name: input.from.name, email: cleanFrom }],
-              to: [{ email: cleanTo }],
-              subject: input.subject.trim(),
-              textBody: [{ partId: 'body', type: 'text/plain' }],
-              bodyValues: { body: { value: input.body } },
-            },
-          },
-        },
-        'c0',
-      ],
+    return matched.id
+  }
+
+  async capabilities(): Promise<{ futureRelease: boolean; sendLaterLimitSeconds: number; uploads: boolean }> {
+    const session = await this.discover()
+    return {
+      futureRelease: session.futureRelease,
+      sendLaterLimitSeconds: Math.min(SEND_LATER_LIMIT_SECONDS, session.maxDelayedSendSeconds),
+      uploads: Boolean(session.uploadUrl),
+    }
+  }
+
+  async uploadBlob(data: Blob, type: string): Promise<{ blobId: string; type: string; size: number }> {
+    const session = await this.discover()
+    if (!session.uploadUrl || !isSafePathToken(session.accountId)) {
+      throw new Error('Attachments are not available on this mail server.')
+    }
+    if (data.size > MAX_ATTACHMENT_TOTAL_BYTES) throw new Error('Attachments can add up to 25 MB.')
+    const target = assertSafeEndpoint(
+      new URL(session.uploadUrl.replaceAll('{accountId}', encodeURIComponent(session.accountId)), this.baseUrl).toString(),
+    )
+    if (target.origin !== this.baseUrl.origin) throw new Error('Attachments are not available on this mail server.')
+    const cleanType = cleanMimeType(type)
+    const response = await this.fetchImpl(target.toString(), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${this.accessToken}`, 'Content-Type': cleanType },
+      body: data,
+      credentials: 'omit',
+      redirect: 'error',
+    })
+    if (!response.ok) throw new Error(`Upload failed with status ${response.status}.`)
+    const payload = (await response.json()) as { blobId?: unknown; size?: unknown }
+    if (typeof payload.blobId !== 'string' || !isSafePathToken(payload.blobId)) {
+      throw new Error('The mail server returned an unreadable upload.')
+    }
+    return { blobId: payload.blobId, type: cleanType, size: isSafeSize(payload.size) ? payload.size : data.size }
+  }
+
+  async saveDraft(message: OutgoingMessage, draftsMailboxId: string, replaceId?: string): Promise<string> {
+    if (!draftsMailboxId.trim()) throw new Error('Drafts folder is unavailable.')
+    const clean = validateOutgoing(message, { requireRecipient: false })
+    const session = await this.discover()
+    const setArgs: Record<string, unknown> = {
+      accountId: session.accountId,
+      create: { d0: buildEmailCreate(clean, draftsMailboxId, { $draft: true, $seen: true }) },
+    }
+    const responses = await this.call([['Email/set', setArgs, 's0']])
+    const created = (responses[0]?.[1]?.created as Record<string, { id?: unknown }> | undefined)?.d0
+    if (typeof created?.id !== 'string' || !created.id) throw new Error('The draft could not be saved.')
+    if (replaceId && replaceId !== created.id) await this.destroyEmails([replaceId]).catch(() => undefined)
+    return created.id
+  }
+
+  async destroyEmails(ids: string[]): Promise<void> {
+    const clean = ids.filter((id) => typeof id === 'string' && id.trim())
+    if (clean.length === 0) return
+    const session = await this.discover()
+    const responses = await this.callUnchecked([['Email/set', { accountId: session.accountId, destroy: clean }, 'x0']])
+    const notDestroyed = (responses[0]?.[1]?.notDestroyed as Record<string, { type?: unknown }> | undefined) ?? {}
+    if (Object.values(notDestroyed).some((entry) => entry?.type !== 'notFound')) {
+      throw new Error('The message could not be deleted.')
+    }
+  }
+
+  async sendDraft(input: {
+    message: OutgoingMessage
+    draftsMailboxId: string
+    sentMailboxId: string
+    replaceId?: string
+    holdForSeconds?: number
+    holdUntil?: Date
+    now?: Date
+  }): Promise<{ emailId: string; submissionId: string; sendAt?: string }> {
+    if (!input.draftsMailboxId.trim() || !input.sentMailboxId.trim()) {
+      throw new Error('Drafts or Sent folder is unavailable.')
+    }
+    const clean = validateOutgoing(input.message, { requireRecipient: true })
+    const session = await this.discover()
+    const parameters: Record<string, string> = {}
+    let sendAt: string | undefined
+    if (input.holdUntil || input.holdForSeconds) {
+      if (!session.futureRelease) throw new Error('This mail server cannot hold messages.')
+      const limit = Math.min(SEND_LATER_LIMIT_SECONDS, session.maxDelayedSendSeconds)
+      if (input.holdUntil) {
+        const now = (input.now ?? new Date()).getTime()
+        const at = input.holdUntil.getTime()
+        if (!Number.isFinite(at) || at < now + 60_000 || at > now + limit * 1000) {
+          throw new Error(`Pick a time between one minute and ${describeLimit(limit)} from now.`)
+        }
+        sendAt = new Date(Math.floor(at / 1000) * 1000).toISOString().replace('.000Z', 'Z')
+        parameters.HOLDUNTIL = sendAt
+      } else {
+        const seconds = input.holdForSeconds ?? 0
+        if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 60 || seconds > limit) {
+          throw new Error('The undo delay is invalid.')
+        }
+        parameters.HOLDFOR = String(seconds)
+      }
+    }
+    const identityId = await this.identityFor(clean.from.email)
+    const rcptTo = [...clean.to, ...clean.cc, ...clean.bcc].map((email) => ({ email }))
+    const setArgs: Record<string, unknown> = {
+      accountId: session.accountId,
+      create: { d0: buildEmailCreate(clean, input.draftsMailboxId, { $draft: true, $seen: true }) },
+    }
+    const responses = await this.callUnchecked([
+      ['Email/set', setArgs, 's0'],
       [
         'EmailSubmission/set',
         {
@@ -580,16 +900,237 @@ export class JmapClient {
           create: {
             sub0: {
               identityId,
-              emailId: '#draft0',
+              emailId: '#d0',
               envelope: {
-                mailFrom: { email: cleanFrom },
-                rcptTo: [{ email: cleanTo }],
+                mailFrom: Object.keys(parameters).length
+                  ? { email: clean.from.email, parameters }
+                  : { email: clean.from.email },
+                rcptTo,
               },
             },
           },
+          onSuccessUpdateEmail: {
+            '#sub0': {
+              [`mailboxIds/${input.draftsMailboxId}`]: null,
+              [`mailboxIds/${input.sentMailboxId}`]: true,
+              'keywords/$draft': null,
+            },
+          },
+        },
+        'u0',
+      ],
+    ])
+    const emailId = (responses.find((r) => r[0] === 'Email/set')?.[1]?.created as Record<string, { id?: unknown }> | undefined)
+      ?.d0?.id
+    const submissionId = (
+      responses.find((r) => r[0] === 'EmailSubmission/set')?.[1]?.created as Record<string, { id?: unknown }> | undefined
+    )?.sub0?.id
+    const draftId = typeof emailId === 'string' && emailId ? emailId : null
+    if (!draftId) throw new SendFailedError('The message was not sent.', input.replaceId ?? null)
+    if (input.replaceId && input.replaceId !== draftId) await this.destroyEmails([input.replaceId]).catch(() => undefined)
+    if (typeof submissionId !== 'string' || !submissionId) {
+      throw new SendFailedError('The message was not sent. It is saved in Drafts.', draftId)
+    }
+    return { emailId: draftId, submissionId, sendAt }
+  }
+
+  async scheduledSends(now = new Date()): Promise<ScheduledSend[]> {
+    const session = await this.discover()
+    const responses = await this.call([
+      ['EmailSubmission/query', { accountId: session.accountId, filter: { undoStatus: 'pending' }, limit: 100 }, 'q0'],
+      [
+        'EmailSubmission/get',
+        {
+          accountId: session.accountId,
+          '#ids': { resultOf: 'q0', name: 'EmailSubmission/query', path: '/ids' },
+          properties: ['id', 'emailId', 'sendAt', 'undoStatus'],
         },
         's0',
       ],
+      [
+        'Email/get',
+        {
+          accountId: session.accountId,
+          '#ids': { resultOf: 's0', name: 'EmailSubmission/get', path: '/list/*/emailId' },
+          properties: ['id', 'subject', 'to'],
+        },
+        'e0',
+      ],
     ])
+    const submissions = (responses.find((r) => r[0] === 'EmailSubmission/get')?.[1]?.list as Array<Record<string, unknown>> | undefined) ?? []
+    const emails = (responses.find((r) => r[0] === 'Email/get')?.[1]?.list as JmapEmailRecord[] | undefined) ?? []
+    const byId = new Map(emails.filter((item) => typeof item.id === 'string').map((item) => [item.id, item]))
+    const earliest = now.getTime() + SCHEDULED_MIN_LEAD_MS
+    const result: ScheduledSend[] = []
+    for (const item of Array.isArray(submissions) ? submissions : []) {
+      const { id, emailId, sendAt, undoStatus } = item
+      if (typeof id !== 'string' || !isSafePathToken(id)) continue
+      if (typeof emailId !== 'string' || !isSafePathToken(emailId)) continue
+      if (undoStatus !== 'pending' || typeof sendAt !== 'string') continue
+      const time = Date.parse(sendAt)
+      if (!Number.isFinite(time) || time < earliest) continue
+      const email = byId.get(emailId)
+      result.push({
+        submissionId: id,
+        emailId,
+        sendAt: new Date(time).toISOString(),
+        subject: typeof email?.subject === 'string' ? email.subject : '',
+        to: mapAddresses(email?.to).map((entry) => entry.email),
+      })
+    }
+    return result.sort((a, b) => a.sendAt.localeCompare(b.sendAt))
+  }
+
+  async cancelSubmission(input: {
+    submissionId: string
+    emailId: string
+    draftsMailboxId: string
+    sentMailboxId: string
+  }): Promise<SubmissionCancelResult> {
+    const session = await this.discover()
+    const responses = await this.callUnchecked([
+      [
+        'EmailSubmission/set',
+        { accountId: session.accountId, update: { [input.submissionId]: { undoStatus: 'canceled' } } },
+        'c0',
+      ],
+    ])
+    const payload = responses[0]?.[1] ?? {}
+    const notUpdated = payload.notUpdated as Record<string, { type?: unknown }> | undefined
+    const updated = payload.updated as Record<string, unknown> | undefined
+    if (notUpdated?.[input.submissionId]) {
+      if (notUpdated[input.submissionId]?.type === 'cannotUnsend') return 'already-sent'
+      throw new Error('The message could not be held back.')
+    }
+    if (!updated || !(input.submissionId in updated)) throw new Error('The message could not be held back.')
+    try {
+      await this.call([
+        [
+          'Email/set',
+          {
+            accountId: session.accountId,
+            update: {
+              [input.emailId]: {
+                [`mailboxIds/${input.sentMailboxId}`]: null,
+                [`mailboxIds/${input.draftsMailboxId}`]: true,
+                'keywords/$draft': true,
+              },
+            },
+          },
+          'm0',
+        ],
+      ])
+    } catch {
+      return 'canceled-in-sent'
+    }
+    return 'canceled'
+  }
+
+  private async roleMap(): Promise<Map<string, MailboxRole>> {
+    const session = await this.discover()
+    const responses = await this.call([['Mailbox/get', { accountId: session.accountId, properties: ['id', 'name', 'role'] }, 'm0']])
+    const boxes = (responses[0]?.[1]?.list as JmapMailboxRecord[] | undefined) ?? []
+    return assignMailboxRoles(boxes).roleById
+  }
+
+  async mailboxSizes(maxPerMailbox = 10_000): Promise<{ sizes: Record<MailboxRole, number>; partial: boolean }> {
+    const session = await this.discover()
+    const roles = await this.roleMap()
+    const sizes: Record<MailboxRole, number> = { inbox: 0, sent: 0, drafts: 0, archive: 0, trash: 0 }
+    let partial = false
+    const page = 500
+    for (const [mailboxId, role] of roles) {
+      for (let position = 0; ; position += page) {
+        if (position >= maxPerMailbox) {
+          partial = true
+          break
+        }
+        const responses = await this.call([
+          ['Email/query', { accountId: session.accountId, filter: { inMailbox: mailboxId }, position, limit: page }, 'q0'],
+          [
+            'Email/get',
+            { accountId: session.accountId, '#ids': { resultOf: 'q0', name: 'Email/query', path: '/ids' }, properties: ['size'] },
+            'g0',
+          ],
+        ])
+        const list = (responses.find((r) => r[0] === 'Email/get')?.[1]?.list as Array<{ size?: unknown }> | undefined) ?? []
+        for (const item of list) if (isSafeSize(item.size)) sizes[role] += item.size
+        if (list.length < page) break
+      }
+    }
+    return { sizes, partial }
+  }
+
+  async largestMessages(options: { limit?: number; minSize?: number } = {}): Promise<StorageMessage[]> {
+    const session = await this.discover()
+    const roles = await this.roleMap()
+    const limit = Math.min(Math.max(options.limit ?? 20, 1), 100)
+    const filter = isSafeSize(options.minSize) && options.minSize > 0 ? { minSize: options.minSize } : undefined
+    const responses = await this.call([
+      [
+        'Email/query',
+        { accountId: session.accountId, ...(filter ? { filter } : {}), sort: [{ property: 'size', isAscending: false }], limit },
+        'q0',
+      ],
+      [
+        'Email/get',
+        {
+          accountId: session.accountId,
+          '#ids': { resultOf: 'q0', name: 'Email/query', path: '/ids' },
+          properties: ['id', 'subject', 'from', 'receivedAt', 'size', 'mailboxIds'],
+        },
+        'g0',
+      ],
+    ])
+    const list = (responses.find((r) => r[0] === 'Email/get')?.[1]?.list as JmapEmailRecord[] | undefined) ?? []
+    return list
+      .filter((item) => typeof item.id === 'string' && isSafeSize(item.size))
+      .map((item) => {
+        const boxId = Object.keys(item.mailboxIds ?? {})[0]
+        const sender = mapAddresses(item.from)[0]
+        return {
+          id: item.id,
+          subject: item.subject ?? '(No subject)',
+          from: sender?.name ?? 'Unknown sender',
+          receivedAt: item.receivedAt ?? '',
+          size: item.size as number,
+          mailbox: (boxId && roles.get(boxId)) || 'archive',
+        }
+      })
+      .sort((a, b) => b.size - a.size)
+  }
+
+  async emptyMailbox(mailboxId: string, maxRounds = 20): Promise<{ deleted: number; kept: number }> {
+    if (!mailboxId.trim()) throw new Error('Trash folder is unavailable.')
+    const session = await this.discover()
+    let destroyed = 0
+    let kept = 0
+    for (let round = 0; round < maxRounds; round += 1) {
+      const responses = await this.call([
+        ['Email/query', { accountId: session.accountId, filter: { inMailbox: mailboxId }, position: kept, limit: 500 }, 'q0'],
+        [
+          'Email/get',
+          { accountId: session.accountId, '#ids': { resultOf: 'q0', name: 'Email/query', path: '/ids' }, properties: ['id', 'mailboxIds'] },
+          'g0',
+        ],
+      ])
+      const list = (responses.find((r) => r[0] === 'Email/get')?.[1]?.list as JmapEmailRecord[] | undefined) ?? []
+      if (list.length === 0) break
+      const ids = list
+        .filter((item) => {
+          if (typeof item.id !== 'string' || !isSafePathToken(item.id)) return false
+          const boxes = Object.keys(item.mailboxIds ?? {}).filter((key) => item.mailboxIds?.[key])
+          return boxes.length === 1 && boxes[0] === mailboxId
+        })
+        .map((item) => item.id)
+      kept += list.length - ids.length
+      if (ids.length === 0) continue
+      const result = await this.call([['Email/set', { accountId: session.accountId, destroy: ids }, 'x0']])
+      const gone = result.find((r) => r[0] === 'Email/set')?.[1]?.destroyed
+      const goneCount = Array.isArray(gone) ? gone.length : 0
+      destroyed += goneCount
+      kept += ids.length - goneCount
+    }
+    return { deleted: destroyed, kept }
   }
 }

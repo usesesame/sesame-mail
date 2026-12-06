@@ -1,17 +1,38 @@
 export type ThemePreference = 'system' | 'light' | 'dark'
 export type RemoteImagePreference = 'ask' | 'never'
+export type ComposeMode = 'docked' | 'expanded'
+
+export const UNDO_SEND_CHOICES: readonly number[] = [0, 5, 10, 20, 30]
+export const LIST_WIDTH_MIN = 280
+export const LIST_WIDTH_MAX = 560
+export const LIST_WIDTH_DEFAULT = 360
 
 export interface MailPreferences {
   theme: ThemePreference
   remoteImages: RemoteImagePreference
   smartCards: boolean
+  composeMode: ComposeMode
+  undoSendSeconds: number
+  sidebarCollapsed: boolean
+  listWidth: number
 }
 
 export const DEFAULT_PREFERENCES: Readonly<MailPreferences> = Object.freeze({
   theme: 'system',
   remoteImages: 'ask',
   smartCards: true,
+  composeMode: 'docked',
+  undoSendSeconds: 10,
+  sidebarCollapsed: false,
+  listWidth: LIST_WIDTH_DEFAULT,
 })
+
+const COMPOSE_MODES: readonly ComposeMode[] = ['docked', 'expanded']
+
+export function clampListWidth(value: number): number {
+  if (!Number.isFinite(value)) return LIST_WIDTH_DEFAULT
+  return Math.min(LIST_WIDTH_MAX, Math.max(LIST_WIDTH_MIN, Math.round(value)))
+}
 
 export const PREFERENCES_STORAGE_KEY = 'sesame-mail.preferences'
 
@@ -38,6 +59,18 @@ export function parsePreferences(raw: string | null): MailPreferences {
   }
   if (typeof record.smartCards === 'boolean') {
     result.smartCards = record.smartCards
+  }
+  if (COMPOSE_MODES.includes(record.composeMode as ComposeMode)) {
+    result.composeMode = record.composeMode as ComposeMode
+  }
+  if (typeof record.undoSendSeconds === 'number' && UNDO_SEND_CHOICES.includes(record.undoSendSeconds)) {
+    result.undoSendSeconds = record.undoSendSeconds
+  }
+  if (typeof record.sidebarCollapsed === 'boolean') {
+    result.sidebarCollapsed = record.sidebarCollapsed
+  }
+  if (typeof record.listWidth === 'number' && Number.isFinite(record.listWidth)) {
+    result.listWidth = clampListWidth(record.listWidth)
   }
   return result
 }
