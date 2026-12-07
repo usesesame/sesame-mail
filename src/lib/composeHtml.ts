@@ -147,7 +147,7 @@ function quoteHeader(message: MailMessage): string {
 }
 
 export function buildReplyQuote(message: MailMessage): ComposedBody {
-  const source = message.htmlBody && !message.pgpArmor ? serializeComposerHtml(message.htmlBody) : null
+  const source = message.htmlBody && !message.pgpArmor && !message.pgpBlobId ? serializeComposerHtml(message.htmlBody) : null
   const originalText = source?.text ?? message.textBody.trim()
   const header = quoteHeader(message)
   const quotedHtml = source?.html ?? plainTextToHtml(originalText)

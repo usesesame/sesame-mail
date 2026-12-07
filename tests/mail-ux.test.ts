@@ -553,12 +553,18 @@ describe('notices', () => {
 describe('review fixes', () => {
   afterEach(() => cleanup())
 
-  it('quotes a plain message in a reply but never an encrypted one', () => {
+  it('quotes a plain message, marks a quote of decrypted mail, and never quotes mail that is still encrypted', () => {
     const { manager } = managerWith(null)
-    expect(manager.openReply(fixtureMessage(), 'mira@mail.example.test').quote).not.toBeNull()
-    const secret = fixtureMessage({ id: 'em-8', security: { encrypted: true, decrypted: true, signed: false, verified: false } })
-    expect(manager.openReply(secret, 'mira@mail.example.test').quote).toBeNull()
-    expect(manager.openReply(fixtureMessage({ id: 'em-9', pgpArmor: '-----BEGIN PGP MESSAGE-----' }), 'mira@mail.example.test').quote).toBeNull()
+    const plain = manager.openReply(fixtureMessage(), 'mira@mail.example.test')
+    expect(plain.quote).not.toBeNull()
+    expect(plain.quotesEncrypted).toBe(false)
+    const secret = manager.openReply(
+      fixtureMessage({ id: 'em-8', pgpBlobId: 'blob-8', security: { encrypted: true, decrypted: true, signed: false, verified: false } }),
+      'mira@mail.example.test',
+    )
+    expect(secret.quote).not.toBeNull()
+    expect(secret.quotesEncrypted).toBe(true)
+    expect(manager.openReply(fixtureMessage({ id: 'em-9', pgpArmor: '-----BEGIN PGP MESSAGE-----', security: { encrypted: false, decrypted: false, signed: false, verified: false } }), 'mira@mail.example.test').quote).toBeNull()
   })
 
   it('lets a folder with a server role win over one that only has the name', async () => {
@@ -913,7 +919,17 @@ describe('scheduled and follow-ups', () => {
     })
     const list = await client.scheduledSends(now)
     expect(list.map((item) => item.submissionId)).toEqual(['soon', 'late'])
-    expect(list[0]).toEqual({ submissionId: 'soon', emailId: 'em-1', sendAt: '2026-12-07T09:00:00.000Z', subject: 'Soon', to: ['lena@example.test'] })
+    expect(list[0]).toEqual({
+      submissionId: 'soon',
+      mainSubmissionId: 'soon',
+      submissionIds: ['soon'],
+      submissionRecipients: [[]],
+      copyEmailIds: [],
+      emailId: 'em-1',
+      sendAt: '2026-12-07T09:00:00.000Z',
+      subject: 'Soon',
+      to: ['lena@example.test'],
+    })
     expect(list[1].subject).toBe('')
   })
 

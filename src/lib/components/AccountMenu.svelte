@@ -3,6 +3,7 @@
   import type { AccountLinks } from '../accountLinks'
   import { handleMenuItemKeydown, handleMenuTriggerKeydown, menuItemsIn } from '../menuKeys'
   import type { ThemePreference } from '../preferences'
+  import { slidingSelection } from '../slidingSelection'
 
   interface Props {
     name: string
@@ -15,6 +16,8 @@
     onThemeChange: (theme: ThemePreference) => void
     onOpenSettings: () => void
     onSignOut?: () => void
+    onLockKey?: () => void
+    onUnlockKey?: () => void
   }
 
   const {
@@ -28,12 +31,18 @@
     onThemeChange,
     onOpenSettings,
     onSignOut,
+    onLockKey,
+    onUnlockKey,
   }: Props = $props()
 
-  const themes: Array<{ id: ThemePreference; label: string }> = [
-    { id: 'system', label: 'System' },
-    { id: 'light', label: 'Light' },
-    { id: 'dark', label: 'Dark' },
+  const themes: Array<{ id: ThemePreference; label: string; icon: string }> = [
+    { id: 'system', label: 'System', icon: 'M4 5h16v11H4zM8 20h8M12 16v4' },
+    {
+      id: 'light',
+      label: 'Light',
+      icon: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41',
+    },
+    { id: 'dark', label: 'Dark', icon: 'M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z' },
   ]
 
   const menuId = `account-menu-${Math.random().toString(36).slice(2, 10)}`
@@ -85,6 +94,16 @@
   function chooseSettings(): void {
     close(false)
     onOpenSettings()
+  }
+
+  function chooseLockKey(): void {
+    close(false)
+    onLockKey?.()
+  }
+
+  function chooseUnlockKey(): void {
+    close(false)
+    onUnlockKey?.()
   }
 
   function chooseSignOut(): void {
@@ -144,18 +163,22 @@
         <div class="account-separator" role="separator"></div>
         <div class="account-theme" role="group" aria-label="Theme">
           <span class="account-theme-label" aria-hidden="true">Theme</span>
-          <div class="account-theme-options">
+          <div class="account-theme-options" use:slidingSelection={'.selected'}>
             {#each themes as option (option.id)}
               <button
                 type="button"
                 role="menuitemradio"
                 tabindex="-1"
                 aria-checked={theme === option.id}
+                aria-label={option.label}
+                title={option.label}
                 class:selected={theme === option.id}
                 onclick={() => onThemeChange(option.id)}
                 onkeydown={itemKeydown}
               >
-                {option.label}
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d={option.icon} />
+                </svg>
               </button>
             {/each}
           </div>
@@ -173,6 +196,15 @@
           >
             Help
           </a>
+        {/if}
+        {#if onLockKey}
+          <button type="button" role="menuitem" tabindex="-1" onclick={chooseLockKey} onkeydown={itemKeydown}>
+            Lock key
+          </button>
+        {:else if onUnlockKey}
+          <button type="button" role="menuitem" tabindex="-1" onclick={chooseUnlockKey} onkeydown={itemKeydown}>
+            Unlock key
+          </button>
         {/if}
         {#if onSignOut}
           <button type="button" role="menuitem" tabindex="-1" onclick={chooseSignOut} onkeydown={itemKeydown}>
@@ -354,34 +386,46 @@
   }
 
   .account-theme-options {
+    position: relative;
     display: inline-flex;
     gap: 2px;
     padding: 2px;
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius-md);
     background: var(--field-bg);
   }
 
   .account-theme-options button {
-    height: 26px;
+    position: relative;
+    z-index: 1;
+    display: grid;
+    width: 32px;
+    height: 28px;
+    place-items: center;
     border: 0;
     border-radius: var(--radius-sm);
-    padding: 0 8px;
+    padding: 0;
     color: var(--text-muted);
     background: transparent;
-    font-size: var(--type-2);
-    font-weight: var(--weight-bold);
+    transition: color 0.16s ease;
   }
 
-  .account-theme-options button:hover,
+  .account-theme-options svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .account-theme-options button:hover {
+    color: var(--text-heading);
+  }
+
   .account-theme-options button:focus-visible {
     color: var(--text-heading);
     outline: none;
-    box-shadow: inset 0 0 0 1px var(--focus-ring);
+    box-shadow: 0 0 0 2px var(--focus-ring);
   }
 
   .account-theme-options button.selected {
     color: var(--accent-link);
-    background: var(--control-active-bg);
   }
 
   @keyframes account-menu-in {

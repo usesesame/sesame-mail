@@ -172,3 +172,122 @@ function unwrapPgpMimePlaintext(raw: string): string {
   const body = normalized.slice(headerEnd + 2).trim()
   return body || raw
 }
+
+export const MAX_WKD_KEY_BYTES = 64 * 1024
+
+export type KeyCheck =
+  | { ok: true; key: OpenPGP.PublicKey; fingerprint: string }
+  | { ok: false; reason: 'unreadable' | 'count' | 'private' | 'primary' | 'user-id' | 'encryption' }
+
+export async function checkRecipientKey(bytes: Uint8Array, address: string, now = new Date()): Promise<KeyCheck> {
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_WKD_KEY_BYTES) return { ok: false, reason: 'unreadable' }
+  const openpgp = await loadOpenPgp()
+  let keys: OpenPGP.Key[]
+  try {
+    const head = new TextDecoder().decode(bytes.subarray(0, 40))
+    keys = head.includes('-----BEGIN PGP')
+      ? await openpgp.readKeys({ armoredKeys: new TextDecoder().decode(bytes) })
+      : await openpgp.readKeys({ binaryKeys: bytes })
+  } catch {
+    return { ok: false, reason: 'unreadable' }
+  }
+  if (keys.length !== 1) return { ok: false, reason: 'count' }
+  const key = keys[0]
+  if (key.isPrivate()) return { ok: false, reason: 'private' }
+  try {
+    await key.verifyPrimaryKey(now)
+    const expires = await key.getExpirationTime()
+    if (expires === null || (expires instanceof Date && expires.getTime() <= now.getTime())) {
+      return { ok: false, reason: 'primary' }
+    }
+  } catch {
+    return { ok: false, reason: 'primary' }
+  }
+  const wanted = address.trim().toLowerCase()
+  let userOk = false
+  for (const user of key.users) {
+    if (!user.userID || user.userID.email.trim().toLowerCase() !== wanted) continue
+    try {
+      if (await user.verify(now)) userOk = true
+    } catch {
+      continue
+    }
+  }
+  if (!userOk) return { ok: false, reason: 'user-id' }
+  try {
+    await key.getEncryptionKey(undefined, now)
+  } catch {
+    return { ok: false, reason: 'encryption' }
+  }
+  return { ok: true, key: key as OpenPGP.PublicKey, fingerprint: key.getFingerprint().toUpperCase() }
+}
+
+export async function checkOwnKey(key: OpenPGP.PrivateKey, now = new Date()): Promise<boolean> {
+  try {
+    await key.verifyPrimaryKey(now)
+    await key.getEncryptionKey(undefined, now)
+    await key.getSigningKey(undefined, now)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function encryptBytes(
+  data: Uint8Array,
+  encryptionKeys: OpenPGP.PublicKey[],
+  signingKey: OpenPGP.PrivateKey,
+): Promise<string> {
+  if (encryptionKeys.length === 0) throw new Error('At least one recipient public key is required.')
+  const openpgp = await loadOpenPgp()
+  const message = await openpgp.createMessage({ binary: data })
+  const armored = await openpgp.encrypt({ message, encryptionKeys, signingKeys: signingKey, format: 'armored' })
+  return String(armored)
+}
+
+export interface DecryptedBytes {
+  data: Uint8Array
+  signed: boolean
+  verified: boolean
+  signerFingerprint?: string
+}
+
+export async function decryptBytes(
+  armoredMessage: string,
+  decryptionKey: OpenPGP.PrivateKey,
+  verificationKey?: OpenPGP.PublicKey,
+): Promise<DecryptedBytes> {
+  const openpgp = await loadOpenPgp()
+  const message = await openpgp.readMessage({ armoredMessage })
+  const result = await openpgp.decrypt({
+    message,
+    decryptionKeys: decryptionKey,
+    verificationKeys: verificationKey ? [verificationKey] : undefined,
+    format: 'binary',
+  })
+  const data = result.data instanceof Uint8Array ? result.data : new Uint8Array(0)
+  const signed = result.signatures.length > 0
+  let verified = false
+  if (signed && verificationKey) {
+    verified = true
+    const ids = verificationKey.getKeyIDs()
+    for (const sig of result.signatures) {
+      try {
+        const ok = await sig.verified
+        if (ok !== true || !ids.some((id) => id.equals(sig.keyID))) verified = false
+      } catch {
+        verified = false
+      }
+    }
+  }
+  return {
+    data,
+    signed,
+    verified,
+    signerFingerprint: verified && verificationKey ? verificationKey.getFingerprint().toUpperCase() : undefined,
+  }
+}
+
+export async function publicKeyOf(key: OpenPGP.PrivateKey): Promise<OpenPGP.PublicKey> {
+  return key.toPublic()
+}

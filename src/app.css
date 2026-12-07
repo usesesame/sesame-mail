@@ -679,6 +679,27 @@ select:focus-visible {
   text-decoration: underline;
 }
 
+.text-link {
+  border: 0;
+  padding: 0;
+  color: var(--accent-link);
+  background: transparent;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.text-link:hover {
+  color: var(--text-heading);
+}
+
+.text-link:focus-visible {
+  border-radius: 2px;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
 .inset-panel {
   margin-top: var(--space-4);
   padding: var(--space-3) var(--space-4);
@@ -688,9 +709,10 @@ select:focus-visible {
 
 .security-detail {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-3);
+  gap: var(--space-2) var(--space-3);
   font-size: var(--type-1);
   color: var(--text-muted);
 }
@@ -698,6 +720,54 @@ select:focus-visible {
 .security-detail code {
   font-family: var(--font-code);
   color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.security-detail[data-verified='true'] .security-line {
+  color: var(--ok-text);
+}
+
+.security-line {
+  display: inline-flex;
+  flex: 1 1 16rem;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.security-line svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+.decrypted-files {
+  max-width: 64ch;
+  margin: var(--space-5) 0 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--border-soft);
+}
+
+.decrypted-files li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--border-soft);
+  font-size: var(--type-2);
+}
+
+.decrypted-file-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.decrypted-file-size {
+  color: var(--text-faint);
+  font-size: var(--type-1);
 }
 
 .parser-head {
@@ -1908,7 +1978,12 @@ select:focus-visible {
   font-size: var(--type-1);
 }
 
+.subject-field {
+  display: block;
+}
+
 .subject-field input {
+  display: block;
   width: 100%;
   height: 42px;
   border: 0;
@@ -1918,6 +1993,11 @@ select:focus-visible {
   background: transparent;
   font-size: var(--type-3);
   font-weight: var(--weight-medium);
+}
+
+.subject-field input::placeholder {
+  color: var(--text-muted);
+  font-weight: var(--weight-regular);
 }
 
 .composer-body {
@@ -2116,8 +2196,96 @@ select:focus-visible {
   margin: 0;
 }
 
+.confirm-text {
+  display: grid;
+  flex: 1 1 260px;
+  gap: 2px;
+  min-width: 0;
+}
+
 .composer-error {
   padding: 0 16px 8px;
+}
+
+.composer-security {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 6px 16px;
+  color: var(--text-muted);
+  font-size: var(--type-1);
+}
+
+.composer-security svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+.composer-security[data-state='e2ee'] {
+  color: var(--ok-text);
+}
+
+.composer-security[data-state='changed'] {
+  color: var(--warn-text);
+}
+
+.composer-security[data-state='checking'] {
+  color: var(--text-faint);
+}
+
+.security-toggle {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.security-reasons {
+  margin: 0;
+  padding: 0 16px 8px 38px;
+  color: var(--text-muted);
+  font-size: var(--type-1);
+}
+
+.key-change {
+  align-items: flex-start;
+}
+
+.key-change-text {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.key-change-text p {
+  margin: 0 0 var(--space-2);
+}
+
+.fingerprints {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px var(--space-3);
+  margin: 0 0 var(--space-2);
+}
+
+.fingerprints dt {
+  font-weight: var(--weight-medium);
+}
+
+.fingerprints dd {
+  margin: 0;
+  min-width: 0;
+}
+
+.fingerprints code {
+  font-family: var(--font-code);
+  font-size: var(--type-1);
+  overflow-wrap: anywhere;
 }
 
 .composer-foot {

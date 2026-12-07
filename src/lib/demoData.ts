@@ -1,4 +1,8 @@
+import type * as OpenPGP from 'openpgp'
+import { KeyPinConflictError } from './accountApi'
 import type { ScheduledSend } from './jmap'
+import type { PinApi } from './keyPins'
+import type { WkdResult } from './wkd'
 import type { MailAlias, MailAppPassword, MailCustomDomain, MailMessage, StorageSnapshot } from './types'
 
 export const DEMO_ACCOUNT_ADDRESS = 'mira@mail.example.test'
@@ -130,7 +134,7 @@ export function createDemoMessages(): MailMessage[] {
 export function createDemoScheduled(now = new Date()): ScheduledSend[] {
   const sendAt = new Date(now.getTime() + 2 * 86_400_000)
   sendAt.setHours(9, 0, 0, 0)
-  return [{ submissionId: 'sched-1', emailId: 'sched-email-1', sendAt: sendAt.toISOString(), subject: 'Thursday walkthrough notes', to: ['elena@studio-elm.test'] }]
+  return [{ submissionId: 'sched-1', mainSubmissionId: 'sched-1', submissionIds: ['sched-1'], submissionRecipients: [['elena@studio-elm.test']], copyEmailIds: [], emailId: 'sched-email-1', sendAt: sendAt.toISOString(), subject: 'Thursday walkthrough notes', to: ['elena@studio-elm.test'] }]
 }
 
 export function createDemoStorage(): StorageSnapshot {
@@ -193,4 +197,77 @@ export function createDemoAppPasswords(): MailAppPassword[] {
       lastUsedAt: '2026-12-06T09:00:00Z',
     },
   ]
+}
+
+const demoKeys = new Map<string, Uint8Array>()
+
+export async function demoWkdLookup(address: string): Promise<WkdResult> {
+  const bytes = demoKeys.get(address.trim().toLowerCase())
+  return bytes ? { status: 'found', bytes } : { status: 'none' }
+}
+
+export function createDemoPinApi(): PinApi {
+  let version = 0
+  let sealed: string | null = null
+  return {
+    async getKeyPins() {
+      return { version, sealed }
+    },
+    async putKeyPins(expected, next) {
+      if (expected !== version) throw new KeyPinConflictError()
+      version += 1
+      sealed = next
+      return { version, sealed }
+    },
+  }
+}
+
+export const DEMO_CHANGED_ADDRESS = 'kai@mail.example.test'
+export const DEMO_KEYED_ADDRESS = 'elena@studio-elm.test'
+
+export async function createDemoEncryption(): Promise<{
+  ownKey: OpenPGP.PrivateKey
+  oldChangedFingerprint: string
+  message: MailMessage
+}> {
+  const openpgp = await import('openpgp')
+  const generate = async (email: string, name: string) =>
+    openpgp.generateKey({ type: 'ecc', curve: 'curve25519Legacy', userIDs: [{ name, email }], format: 'object' })
+  const own = await generate(DEMO_ACCOUNT_ADDRESS, 'Mira')
+  const elena = await generate(DEMO_KEYED_ADDRESS, 'Elena Lind')
+  const kaiOld = await generate(DEMO_CHANGED_ADDRESS, 'Kai')
+  const kaiNew = await generate(DEMO_CHANGED_ADDRESS, 'Kai')
+  demoKeys.set(DEMO_KEYED_ADDRESS, elena.publicKey.write())
+  demoKeys.set(DEMO_CHANGED_ADDRESS, kaiNew.publicKey.write())
+  const inner = [
+    'Content-Type: text/plain; charset=utf-8',
+    '',
+    'Here are the door codes for Thursday. The side entrance code changes on Friday morning.',
+    '',
+    'Studio: 4471',
+    'Storage room: 9902',
+  ].join('\r\n')
+  const armored = await openpgp.encrypt({
+    message: await openpgp.createMessage({ binary: new TextEncoder().encode(inner) }),
+    encryptionKeys: own.publicKey,
+    signingKeys: elena.privateKey,
+    format: 'armored',
+  })
+  return {
+    ownKey: own.privateKey,
+    oldChangedFingerprint: kaiOld.publicKey.getFingerprint().toUpperCase(),
+    message: {
+      id: 'msg-encrypted-codes',
+      mailbox: 'inbox',
+      unread: true,
+      from: { name: 'Elena Lind', email: DEMO_KEYED_ADDRESS },
+      to: [{ name: 'Mira', email: DEMO_ACCOUNT_ADDRESS }],
+      receivedAt: '2026-12-06T16:40:00Z',
+      subject: 'Door codes for Thursday',
+      preview: 'Encrypted message',
+      textBody: '',
+      pgpArmor: String(armored),
+      security: { encrypted: true, decrypted: false, signed: false, verified: false },
+    },
+  }
 }

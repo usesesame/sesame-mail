@@ -13,6 +13,27 @@ export class AccountApiError extends Error {
   }
 }
 
+export interface SealedKeyPins {
+  version: number
+  sealed: string | null
+}
+
+export class KeyPinConflictError extends Error {
+  constructor() {
+    super('Saved keys changed on another device.')
+    this.name = 'KeyPinConflictError'
+  }
+}
+
+export function parseSealedKeyPins(raw: unknown): SealedKeyPins {
+  const value = raw as { version?: unknown; sealed?: unknown } | null
+  if (!value || typeof value !== 'object' || !Number.isSafeInteger(value.version) || (value.version as number) < 0) {
+    throw new Error('The saved keys reply is malformed.')
+  }
+  if (value.sealed !== null && typeof value.sealed !== 'string') throw new Error('The saved keys reply is malformed.')
+  return { version: value.version as number, sealed: value.sealed as string | null }
+}
+
 export interface MailboxProfileResponse {
   id: string
   primaryAddress: string
@@ -154,6 +175,20 @@ export class MailAccountApi {
       throw new Error('Only armored OpenPGP public keys may be uploaded.')
     }
     return this.request<MailboxProfileResponse>('PUT', '/v1/mail/pgp-key', { publicKey: trimmed })
+  }
+
+  async getKeyPins(): Promise<SealedKeyPins> {
+    return parseSealedKeyPins(await this.request<unknown>('GET', '/v1/mail/key-pins'))
+  }
+
+  async putKeyPins(version: number, sealed: string): Promise<SealedKeyPins> {
+    if (!Number.isSafeInteger(version) || version < 0) throw new Error('The saved keys version is invalid.')
+    try {
+      return parseSealedKeyPins(await this.request<unknown>('PUT', '/v1/mail/key-pins', { version, sealed }))
+    } catch (err) {
+      if (err instanceof AccountApiError && err.status === 409) throw new KeyPinConflictError()
+      throw err
+    }
   }
 
   claimDomain(domain: string): Promise<MailCustomDomain> {

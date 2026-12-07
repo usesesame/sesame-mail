@@ -331,6 +331,84 @@ describe('JMAP and Account API clients', () => {
     expect(messages[1].pgpArmor).toBeUndefined()
     expect(fetchedUrls.some((u) => u.includes('/jmap/download/'))).toBe(false)
   })
+
+  it('treats a message as encrypted only for an encrypted part or an attachment that holds a PGP message', async () => {
+    const armored = '-----BEGIN PGP MESSAGE-----\n\nwcBMA0fake4410\n-----END PGP MESSAGE-----'
+    const blobs: Record<string, string> = { 'blob-sig': '-----BEGIN PGP SIGNATURE-----\nsig\n-----END PGP SIGNATURE-----', 'blob-key': '-----BEGIN PGP PUBLIC KEY BLOCK-----\nkey\n-----END PGP PUBLIC KEY BLOCK-----', 'blob-notes': 'plain notes 4412', 'blob-armored': armored }
+    const downloads: string[] = []
+    const plain = (id: string, text: string, attachments: unknown[], extra: Record<string, unknown> = {}) => ({
+      id,
+      mailboxIds: { 'mb-in': true },
+      subject: id,
+      textBody: [{ partId: '1' }],
+      bodyValues: { '1': { value: text } },
+      attachments,
+      ...extra,
+    })
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url.endsWith('/jmap/session')) {
+        return new Response(
+          JSON.stringify({
+            apiUrl: '/jmap/',
+            downloadUrl: '/jmap/download/{accountId}/{blobId}/{name}?type={type}',
+            primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acc-1' },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.includes('/jmap/download/')) {
+        const blobId = url.split('/jmap/download/acc-1/')[1].split('/')[0]
+        downloads.push(blobId)
+        return new Response(blobs[blobId] ?? '', { status: blobs[blobId] ? 200 : 404 })
+      }
+      return new Response(
+        JSON.stringify({
+          methodResponses: [
+            ['Mailbox/get', { list: [{ id: 'mb-in', name: 'Inbox', role: 'inbox' }] }, 'm0'],
+            ['Email/query', { ids: [] }, 'q0'],
+            [
+              'Email/get',
+              {
+                list: [
+                  plain('signed', 'signed body 4401', [{ blobId: 'blob-sig', name: 'OpenPGP_signature.asc', type: 'application/pgp-signature', size: 80 }]),
+                  plain('with-key', 'key body 4402', [{ blobId: 'blob-key', name: '0xABCD.asc', type: 'application/pgp-keys', size: 80 }]),
+                  plain('notes', 'notes body 4403', [{ blobId: 'blob-notes', name: 'notes.asc', type: 'application/octet-stream', size: 80 }]),
+                  plain('attached', 'see attachment', [{ blobId: 'blob-armored', name: 'encrypted.asc', type: 'application/octet-stream', size: 80 }]),
+                  plain('draft', 'draft body 4405', [{ blobId: 'blob-armored', name: 'encrypted.asc', type: 'application/octet-stream', size: 80 }], { keywords: { $draft: true } }),
+                  plain('mime', 'Version: 1', [], {
+                    bodyStructure: {
+                      type: 'multipart/encrypted',
+                      subParts: [
+                        { type: 'application/pgp-encrypted', blobId: 'blob-version' },
+                        { type: 'application/octet-stream', blobId: 'blob-mime', size: 80 },
+                      ],
+                    },
+                  }),
+                ],
+              },
+              'e0',
+            ],
+          ],
+        }),
+        { status: 200 },
+      )
+    }
+    const client = new JmapClient('https://mail.example.test', 'bearer-tok', mockFetch)
+    const { messages } = await client.fetchMessages()
+    const byId = new Map(messages.map((item) => [item.id, item]))
+    for (const [id, body] of [['signed', 'signed body 4401'], ['with-key', 'key body 4402'], ['notes', 'notes body 4403'], ['draft', 'draft body 4405']]) {
+      const item = byId.get(id)
+      expect(item?.textBody, id).toBe(body)
+      expect(item?.pgpArmor, id).toBeUndefined()
+      expect(item?.pgpBlobId, id).toBeUndefined()
+    }
+    expect(byId.get('attached')?.pgpArmor).toBe(armored)
+    expect(byId.get('attached')?.textBody).toBe('')
+    expect(byId.get('mime')?.pgpBlobId).toBe('blob-mime')
+    expect(byId.get('mime')?.textBody).toBe('')
+    expect(downloads.sort()).toEqual(['blob-armored', 'blob-notes'])
+  })
 })
 
 function outgoing(patch: Partial<OutgoingMessage> = {}): OutgoingMessage {

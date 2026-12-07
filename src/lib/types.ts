@@ -61,6 +61,7 @@ export interface MessageSecurity {
   signed: boolean
   verified: boolean
   keyFingerprint?: string
+  keyChanged?: boolean
   error?: string
 }
 
@@ -84,6 +85,9 @@ export interface MailMessage {
   textBody: string
   htmlBody?: string
   pgpArmor?: string
+  pgpBlobId?: string
+  keywords?: string[]
+  decryptedAttachments?: Array<{ id: string; name: string; type: string; size: number }>
   deliveredToAliasId?: string
   security: MessageSecurity
 }

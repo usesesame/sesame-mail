@@ -6,15 +6,30 @@ import {
   type ComposedBody,
 } from './composeHtml'
 import {
+  ATTACHMENT_SIZE_MESSAGE,
   MAX_ATTACHMENT_TOTAL_BYTES,
+  SendCanceledError,
   SendFailedError,
   cleanAttachmentName,
   cleanMimeType,
+  newGroupKeyword,
   validateOutgoing,
+  type EncryptedGroupResult,
   type JmapClient,
+  type OutgoingAttachment,
   type OutgoingMessage,
 } from './jmap'
-import type { NoticeCenter } from './notices.svelte'
+import {
+  buildEncryptedSend,
+  buildSealedDraft,
+  evaluateSecurity,
+  recipientsSignature,
+  type E2eeContext,
+  type SecurityPlan,
+  type SecurityView,
+} from './e2ee'
+import type { MimeAttachment, MimeBody, SealedDraft } from './mime'
+import { NOTICE_WITH_ACTION_MS, type NoticeCenter } from './notices.svelte'
 import type { SessionGuard } from './sessionGuard'
 import type { MailMessage, MailboxRole } from './types'
 
@@ -26,8 +41,14 @@ export interface DraftAttachment {
   type: string
   size: number
   blobId?: string
+  local?: boolean
   status: 'uploading' | 'ready' | 'failed'
   error?: string
+}
+
+export interface ComposeSecurity {
+  recipients: string
+  view: SecurityView
 }
 
 export interface ComposeDraft {
@@ -58,6 +79,18 @@ export interface ComposeDraft {
   savedVersion: number
   error: string
   editorKey: number
+  sealed: boolean
+  security: ComposeSecurity
+  quotesEncrypted: boolean
+  prompt: 'key-change' | 'plain-confirm' | null
+  plainWarnings: string[]
+  saveBlocked: boolean
+}
+
+export interface E2eeDeps {
+  context(): E2eeContext | null
+  isCurrent(gen: number): boolean
+  canSubmit(gen: number): boolean
 }
 
 export interface DraftDeps {
@@ -77,6 +110,14 @@ export interface DraftDeps {
     addSent(message: MailMessage): void
   }
   afterSend(): Promise<void>
+  e2ee?: E2eeDeps
+}
+
+interface PlanEntry {
+  recipients: string
+  gen: number
+  controller: AbortController
+  promise: Promise<SecurityPlan>
 }
 
 function randomKey(): string {
@@ -92,6 +133,30 @@ export function draftBody(draft: Pick<ComposeDraft, 'plain' | 'plainText' | 'htm
     html: draft.plain ? '' : `${own.html}${draft.quote.html}`,
     text: `${own.text}\n\n${draft.quote.text}`.trim(),
   }
+}
+
+export const QUOTE_WARNING = 'This reply quotes an encrypted message.'
+export const SEALED_WARNING = 'This draft was saved encrypted.'
+export const REATTACH_MESSAGE = 'Attach this file again.'
+export const KEY_CHANGED_AGAIN_MESSAGE = 'The key changed again. Check it before you confirm.'
+
+function changeList(changes: ReadonlyArray<{ address: string; pinned: string; fingerprint: string }>): string {
+  return changes
+    .map((change) => `${change.address.toLowerCase()} ${change.pinned} ${change.fingerprint}`)
+    .sort()
+    .join('\n')
+}
+
+function fingerprintOf(context: E2eeContext): string {
+  return context.ownPublic.getFingerprint()
+}
+
+export function partlyCanceledMessage(recipients: string[]): string {
+  return recipients.length ? `Couldn't cancel for ${recipients.join(', ')}. The rest was canceled.` : "Some copies couldn't be canceled."
+}
+
+export function quotesEncryptedMail(draft: Pick<ComposeDraft, 'quotesEncrypted' | 'quote' | 'includeQuote'>): boolean {
+  return draft.quotesEncrypted && (!draft.quote || draft.includeQuote)
 }
 
 export function isDraftEmpty(draft: ComposeDraft): boolean {
@@ -110,6 +175,9 @@ export class DraftManager {
   private readonly chains = new Map<string, Promise<void>>()
   private readonly pendingSends = new Set<ReturnType<typeof setTimeout>>()
   private readonly inFlight = new Set<Promise<unknown>>()
+  private readonly bytes = new Map<string, Uint8Array>()
+  private readonly plans = new Map<string, PlanEntry>()
+  private readonly encryptedHolds = new Map<ReturnType<typeof setTimeout>, () => void>()
 
   constructor(deps: DraftDeps) {
     this.deps = deps
@@ -169,6 +237,12 @@ export class DraftManager {
       savedVersion: 0,
       error: '',
       editorKey: 0,
+      sealed: Boolean(this.deps.e2ee?.context()?.ownUsable),
+      security: { recipients: '', view: { state: 'empty' } },
+      quotesEncrypted: false,
+      prompt: null,
+      plainWarnings: [],
+      saveBlocked: false,
       ...patch,
     }
   }
@@ -186,7 +260,9 @@ export class DraftManager {
       }
     }
     this.drafts.push(draft)
-    return this.drafts[this.drafts.length - 1]
+    const added = this.drafts[this.drafts.length - 1]
+    void this.refreshSecurity(added.key)
+    return added
   }
 
   openNew(patch: Partial<ComposeDraft> = {}): ComposeDraft {
@@ -201,12 +277,15 @@ export class DraftManager {
     }
     const subject = /^re:/i.test(message.subject) ? message.subject : `Re: ${message.subject}`
     const references = [...(message.references ?? []), ...(message.messageId ?? [])]
+    const encrypted = Boolean(message.pgpArmor || message.pgpBlobId || message.security.encrypted)
+    const readable = !encrypted || message.security.decrypted
     return this.add(
       this.base({
         from,
         to: [message.from.email],
         subject,
-        quote: message.pgpArmor || message.security.encrypted ? null : buildReplyQuote(message),
+        quote: readable ? buildReplyQuote(message) : null,
+        quotesEncrypted: encrypted && readable,
         inReplyTo: message.messageId,
         references: references.length ? references : undefined,
         replyToId: message.id,
@@ -223,7 +302,7 @@ export class DraftManager {
       return existing
     }
     const html = message.htmlBody ? serializeComposerHtml(message.htmlBody).html : plainTextToHtml(message.textBody)
-    return this.add(
+    const opened = this.add(
       this.base({
         serverId: message.id,
         from: message.from.email,
@@ -248,6 +327,45 @@ export class DraftManager {
         saveState: 'saved',
       }),
     )
+    if (this.deps.e2ee?.context()?.ownUsable) {
+      opened.savedVersion = opened.version - 1
+      opened.saveState = 'idle'
+      void this.flush(opened.key)
+    }
+    return opened
+  }
+
+  openSealed(message: MailMessage, sealed: SealedDraft): ComposeDraft {
+    const existing = this.visible.find((draft) => draft.serverId === message.id)
+    if (existing) {
+      existing.state = 'open'
+      return existing
+    }
+    const { headers, body } = sealed
+    const attachments: DraftAttachment[] = body.attachments.slice(0, 50).map((att) => {
+      const key = randomKey()
+      this.bytes.set(key, att.bytes)
+      return { key, name: cleanAttachmentName(att.name), type: cleanMimeType(att.type), size: att.bytes.byteLength, local: true, status: 'ready' as const }
+    })
+    const html = body.html ? serializeComposerHtml(body.html).html : plainTextToHtml(body.text)
+    return this.add(
+      this.base({
+        serverId: message.id,
+        from: headers.from,
+        to: headers.to,
+        cc: headers.cc,
+        bcc: headers.bcc,
+        showCc: Boolean(headers.cc.length || headers.bcc.length),
+        subject: headers.subject,
+        html,
+        attachments,
+        inReplyTo: headers.inReplyTo,
+        references: headers.references,
+        quotesEncrypted: headers.quotesEncrypted,
+        saveState: 'saved',
+        sealed: true,
+      }),
+    )
   }
 
   update(key: string, patch: Partial<ComposeDraft>): void {
@@ -257,7 +375,99 @@ export class DraftManager {
     draft.version += 1
     draft.error = ''
     draft.saveState = 'idle'
+    if ('to' in patch || 'cc' in patch || 'bcc' in patch) {
+      draft.prompt = null
+      void this.refreshSecurity(key)
+    }
     this.schedule(key)
+  }
+
+  refreshSecurity(key: string, force = false): Promise<SecurityPlan | null> {
+    const draft = this.find(key)
+    if (!draft || draft.closed === 'discarded') return Promise.resolve(null)
+    const recipients = recipientsSignature(draft.to, draft.cc, draft.bcc)
+    const live = this.deps.e2ee?.context() ?? null
+    const context = live && this.deps.e2ee?.canSubmit(live.gen) ? live : null
+    const gen = context?.gen ?? -1
+    const existing = this.plans.get(key)
+    if (!force && existing && existing.recipients === recipients && existing.gen === gen) return existing.promise
+    if (existing && (existing.recipients !== recipients || existing.gen !== gen)) existing.controller.abort()
+    const controller = new AbortController()
+    draft.security = { recipients, view: { state: 'checking' } }
+    const promise = evaluateSecurity(context, [...draft.to], [...draft.cc], [...draft.bcc], controller.signal).then((plan) => {
+      const entry = this.plans.get(key)
+      const current = this.find(key)
+      if (entry?.promise === promise && current) current.security = { recipients: plan.recipients, view: plan.view }
+      return plan
+    })
+    this.plans.set(key, { recipients, gen, controller, promise })
+    return promise
+  }
+
+  refreshAll(): void {
+    for (const draft of this.visible) void this.refreshSecurity(draft.key, true)
+  }
+
+  async confirmKeyChange(key: string): Promise<void> {
+    const draft = this.find(key)
+    if (!draft || draft.closed || draft.security.view.state !== 'changed') return
+    const shown = changeList(draft.security.view.changes)
+    const plan = await this.refreshSecurity(key)
+    const current = this.find(key)
+    if (!current || current.closed || !plan || plan.view.state !== 'changed' || !plan.context) return
+    if (plan.recipients !== recipientsSignature(current.to, current.cc, current.bcc)) return
+    if (changeList(plan.view.changes) !== shown) {
+      current.prompt = 'key-change'
+      current.error = KEY_CHANGED_AGAIN_MESSAGE
+      return
+    }
+    try {
+      for (const change of plan.view.changes) {
+        await plan.context.pins.pin(change.address, change.fingerprint, change.pinned)
+      }
+      current.prompt = null
+      current.error = ''
+    } catch (err) {
+      current.error = err instanceof Error ? err.message : 'The new key could not be saved.'
+    }
+    await this.refreshSecurity(key, true)
+  }
+
+  reviewKeyChange(key: string): void {
+    const draft = this.find(key)
+    if (draft && draft.security.view.state === 'changed') draft.prompt = 'key-change'
+  }
+
+  dismissPrompt(key: string): void {
+    const draft = this.find(key)
+    if (draft) draft.prompt = null
+  }
+
+  async lockPrepare(): Promise<void> {
+    await Promise.all(this.visible.filter((draft) => draft.sealed).map((draft) => this.flush(draft.key)))
+  }
+
+  afterLock(): void {
+    for (const cancel of [...this.encryptedHolds.values()]) cancel()
+    this.encryptedHolds.clear()
+    this.syncPending()
+    this.pruneBytes()
+    this.refreshAll()
+  }
+
+  afterUnlock(rekeyed = false): void {
+    const usable = Boolean(this.deps.e2ee?.context()?.ownUsable)
+    for (const draft of this.visible) {
+      const resealed = usable && Boolean(draft.serverId) && (!draft.sealed || rekeyed)
+      if (usable) draft.sealed = true
+      if (resealed) draft.savedVersion = draft.version - 1
+      if (draft.saveBlocked || resealed) {
+        draft.saveBlocked = false
+        if (draft.saveState === 'error') draft.error = ''
+        this.schedule(draft.key)
+      }
+    }
+    this.refreshAll()
   }
 
   setLayout(key: string, patch: Partial<Pick<ComposeDraft, 'state' | 'expanded' | 'host'>>): void {
@@ -339,6 +549,19 @@ export class DraftManager {
     }
   }
 
+  private sealedLocalMessage(draft: ComposeDraft, id: string, armored: string): MailMessage {
+    return {
+      ...this.localMessage(draft, id, 'drafts'),
+      preview: 'Encrypted message',
+      textBody: '',
+      htmlBody: undefined,
+      attachments: [],
+      sizeBytes: armored.length,
+      pgpArmor: armored,
+      security: { encrypted: true, decrypted: false, signed: false, verified: false },
+    }
+  }
+
   private async saveNow(key: string): Promise<void> {
     const draft = this.find(key)
     if (!draft || draft.closed === 'discarded') return
@@ -346,9 +569,27 @@ export class DraftManager {
     if (version === draft.savedVersion && draft.serverId) return
     if (!draft.serverId && isDraftEmpty(draft)) return
     const client = this.deps.client()
+    let context: E2eeContext | null = null
+    if (draft.sealed || quotesEncryptedMail(draft)) {
+      context = this.deps.e2ee?.context() ?? null
+      if (!context || !context.ownUsable) {
+        draft.saveBlocked = true
+        draft.saveState = 'error'
+        draft.error = context ? "Your key can't encrypt, so this draft can't be saved. Make a new key in Settings." : 'Unlock your key to save this draft.'
+        return
+      }
+      draft.sealed = true
+    }
     if (!client) {
       const id = draft.serverId ?? `draft-${draft.key}`
-      this.deps.local.upsertDraft(this.localMessage(draft, id, 'drafts'))
+      if (context) {
+        const { armored } = await buildSealedDraft(context, this.sealedHeaders(draft), await this.mimeBody(draft, null), { quotesEncrypted: quotesEncryptedMail(draft) })
+        const current = this.find(key)
+        if (!current || current.closed === 'discarded' || !this.deps.e2ee?.isCurrent(context.gen)) return
+        this.deps.local.upsertDraft(this.sealedLocalMessage(current, id, armored))
+      } else {
+        this.deps.local.upsertDraft(this.localMessage(draft, id, 'drafts'))
+      }
       draft.serverId = id
       draft.savedVersion = version
       draft.saveState = 'saved'
@@ -357,7 +598,15 @@ export class DraftManager {
     const gen = this.deps.guard.snapshot()
     draft.saveState = 'saving'
     try {
-      const id = await client.saveDraft(this.outgoing(draft), this.deps.mailboxIds().drafts, draft.serverId ?? undefined)
+      let armored = ''
+      let id: string
+      if (context) {
+        const saved = await this.saveSealed(client, draft, context)
+        id = saved.id
+        armored = saved.armored
+      } else {
+        id = await client.saveDraft(this.outgoing(draft), this.deps.mailboxIds().drafts, draft.serverId ?? undefined)
+      }
       if (!this.deps.guard.isCurrent(gen)) return
       const current = this.find(key)
       if (!current) {
@@ -368,10 +617,16 @@ export class DraftManager {
       current.serverId = id
       if (current.closed !== 'discarded') {
         if (previous && previous !== id) this.deps.local.remove(previous)
-        this.deps.local.upsertDraft(this.localMessage(current, id, 'drafts'))
+        this.deps.local.upsertDraft(context ? this.sealedLocalMessage(current, id, armored) : this.localMessage(current, id, 'drafts'))
       }
       current.savedVersion = version
       current.saveState = current.version === version ? 'saved' : 'idle'
+      const now = this.deps.e2ee?.context() ?? null
+      if (current.closed !== 'discarded' && current.sealed && now?.ownUsable && (!context || fingerprintOf(context) !== fingerprintOf(now))) {
+        current.savedVersion = version - 1
+        current.saveState = 'idle'
+        this.schedule(key)
+      }
     } catch (err) {
       if (!this.deps.guard.isCurrent(gen)) return
       const current = this.find(key)
@@ -382,12 +637,81 @@ export class DraftManager {
     }
   }
 
+  private headersOf(draft: ComposeDraft): { clean: OutgoingMessage } {
+    const clean = validateOutgoing({ ...this.outgoing(draft), attachments: [] }, { requireRecipient: false })
+    return { clean }
+  }
+
+  private async mimeBody(draft: ComposeDraft, client: JmapClient | null): Promise<MimeBody> {
+    const body = draftBody(draft)
+    const attachments: MimeAttachment[] = []
+    for (const att of draft.attachments) {
+      if (att.status !== 'ready') continue
+      let data = this.bytes.get(att.key)
+      if (!data && att.blobId && client) {
+        data = (await client.downloadBlob(att.blobId, MAX_ATTACHMENT_TOTAL_BYTES, att.name, att.type)) ?? undefined
+        if (data) this.bytes.set(att.key, data)
+      }
+      if (!data) throw new Error('An attachment could not be read.')
+      attachments.push({ name: att.name, type: att.type, bytes: data })
+    }
+    return { text: body.text, html: body.html, attachments }
+  }
+
+  private sealedHeaders(draft: ComposeDraft): Parameters<typeof buildSealedDraft>[1] {
+    const { clean } = this.headersOf(draft)
+    return { from: clean.from, to: clean.to, cc: clean.cc, bcc: clean.bcc, subject: clean.subject, inReplyTo: clean.inReplyTo, references: clean.references }
+  }
+
+  private async saveSealed(client: JmapClient, draft: ComposeDraft, context: E2eeContext): Promise<{ id: string; armored: string }> {
+    const headers = this.sealedHeaders(draft)
+    const body = await this.mimeBody(draft, client)
+    const { raw, armored } = await buildSealedDraft(context, headers, body, { quotesEncrypted: quotesEncryptedMail(draft) })
+    const id = await client.saveSealedDraft(raw, this.deps.mailboxIds().drafts, draft.serverId ?? undefined)
+    return { id, armored }
+  }
+
+  private async uploadLocal(client: JmapClient, draft: ComposeDraft): Promise<OutgoingAttachment[]> {
+    const out: OutgoingAttachment[] = []
+    for (const att of draft.attachments) {
+      if (att.status !== 'ready') continue
+      if (att.blobId && !att.local) {
+        out.push({ blobId: att.blobId, name: att.name, type: att.type, size: att.size })
+        continue
+      }
+      const data = this.bytes.get(att.key)
+      if (!data) throw new Error('An attachment could not be read.')
+      const uploaded = await client.uploadBlob(new Blob([data as BlobPart], { type: att.type }), att.type)
+      out.push({ blobId: uploaded.blobId, name: att.name, type: att.type, size: uploaded.size })
+    }
+    return out
+  }
+
   private remove(key: string): void {
     const timer = this.timers.get(key)
     if (timer) clearTimeout(timer)
     this.timers.delete(key)
     this.chains.delete(key)
+    this.plans.get(key)?.controller.abort()
+    this.plans.delete(key)
     this.drafts = this.drafts.filter((draft) => draft.key !== key)
+  }
+
+  private forgetBytes(draft: ComposeDraft): void {
+    for (const att of draft.attachments) this.bytes.delete(att.key)
+  }
+
+  private pruneBytes(): void {
+    const kept = new Set(this.drafts.flatMap((draft) => draft.attachments.map((att) => att.key)))
+    for (const attKey of [...this.bytes.keys()]) if (!kept.has(attKey)) this.bytes.delete(attKey)
+  }
+
+  private forgetBytesAfter(draft: ComposeDraft, ms: number): void {
+    const keys = draft.attachments.map((att) => att.key)
+    setTimeout(() => {
+      const kept = new Set(this.drafts.flatMap((open) => open.attachments.map((att) => att.key)))
+      for (const attKey of keys) if (!kept.has(attKey)) this.bytes.delete(attKey)
+    }, ms)
   }
 
   async close(key: string): Promise<void> {
@@ -405,6 +729,7 @@ export class DraftManager {
       this.deps.notices.showError('The draft could not be saved, so it stays open.')
       return
     }
+    this.forgetBytes(current)
     this.remove(key)
     this.deps.notices.show('Draft saved.')
   }
@@ -420,6 +745,7 @@ export class DraftManager {
     await (this.chains.get(key) ?? Promise.resolve())
     if (!this.deps.guard.isCurrent(gen)) return
     const id = draft.serverId
+    this.forgetBytes(draft)
     this.remove(key)
     if (!id) return
     if (!client) {
@@ -445,12 +771,32 @@ export class DraftManager {
     const gen = this.deps.guard.snapshot()
     for (const file of files) {
       if (total + file.size > MAX_ATTACHMENT_TOTAL_BYTES) {
-        this.deps.notices.showError('Attachments can add up to 25 MB.')
+        this.deps.notices.showError(ATTACHMENT_SIZE_MESSAGE)
         continue
       }
       total += file.size
       const attKey = randomKey()
       draft.attachments.push({ key: attKey, name: cleanAttachmentName(file.name), type: cleanMimeType(file.type), size: file.size, status: 'uploading' })
+      if (draft.sealed) {
+        try {
+          const data = new Uint8Array(await file.arrayBuffer())
+          if (!this.deps.guard.isCurrent(gen)) return
+          const att = this.find(key)?.attachments.find((item) => item.key === attKey)
+          if (!att) continue
+          this.bytes.set(attKey, data)
+          att.local = true
+          att.size = data.byteLength
+          att.status = 'ready'
+          this.update(key, {})
+        } catch {
+          const att = this.find(key)?.attachments.find((item) => item.key === attKey)
+          if (att) {
+            att.status = 'failed'
+            att.error = 'The file could not be read.'
+          }
+        }
+        continue
+      }
       if (!client) {
         const att = draft.attachments.find((item) => item.key === attKey)
         if (att) {
@@ -483,10 +829,28 @@ export class DraftManager {
   removeAttachment(key: string, attKey: string): void {
     const draft = this.find(key)
     if (!draft) return
+    this.bytes.delete(attKey)
     this.update(key, { attachments: draft.attachments.filter((att) => att.key !== attKey) })
   }
 
-  private reopen(draft: ComposeDraft, serverId: string | null, error = '', unsaved = false): void {
+  private reopenPlain(draft: ComposeDraft, givenServerId: string | null, error = ''): ComposeDraft {
+    const plainCopy = draft.sealed && Boolean(givenServerId) && givenServerId !== draft.serverId
+    return this.reopen(draft, givenServerId, error, plainCopy, plainCopy)
+  }
+
+  private reopen(draft: ComposeDraft, givenServerId: string | null, error = '', unsaved = false, replace = false): ComposeDraft {
+    const usable = Boolean(this.deps.e2ee?.context()?.ownUsable)
+    const attachments = draft.attachments.map((att) => {
+      const data = this.bytes.get(att.key)
+      if (!data) return att.local ? { ...att, status: 'failed' as const, error: REATTACH_MESSAGE } : att
+      const key = randomKey()
+      this.bytes.delete(att.key)
+      this.bytes.set(key, data)
+      return { ...att, key }
+    })
+    const missing = attachments.some((att) => att.error === REATTACH_MESSAGE)
+    const serverId = missing && !replace ? null : givenServerId
+    const resave = unsaved || (usable && !draft.sealed && Boolean(serverId))
     const restored: ComposeDraft = {
       ...draft,
       key: randomKey(),
@@ -495,43 +859,132 @@ export class DraftManager {
       sending: false,
       host: 'dock',
       state: 'open',
-      saveState: serverId && !unsaved ? 'saved' : 'idle',
-      savedVersion: unsaved ? draft.version - 1 : draft.version,
+      sealed: draft.sealed || usable,
+      attachments,
+      saveState: serverId && !resave ? 'saved' : 'idle',
+      savedVersion: resave ? draft.version - 1 : draft.version,
       error,
       editorKey: draft.editorKey + 1,
     }
-    this.add(restored)
+    const added = this.add(restored)
+    if (resave && serverId && added.sealed) void this.flush(added.key)
+    return added
   }
 
-  async send(key: string, when?: Date): Promise<void> {
+  send(key: string, when?: Date, options: { confirmPlain?: boolean } = {}): Promise<void> {
+    const draft = this.find(key)
+    if (!draft || draft.sending || draft.closed) return Promise.resolve()
+    return this.track(this.sendNow(key, when, options))
+  }
+
+  private async sendNow(key: string, when: Date | undefined, options: { confirmPlain?: boolean }): Promise<void> {
     const draft = this.find(key)
     if (!draft || draft.sending || draft.closed) return
     if (draft.attachments.some((att) => att.status === 'uploading')) {
       draft.error = 'Wait for attachments to finish uploading.'
       return
     }
-    let message: OutgoingMessage
     try {
-      message = validateOutgoing(this.outgoing(draft), { requireRecipient: true })
+      validateOutgoing({ ...this.outgoing(draft), attachments: [] }, { requireRecipient: true })
     } catch (err) {
       draft.error = err instanceof Error ? err.message : 'The message could not be sent.'
       return
     }
+    const shown = draft.security.view.state
     draft.sending = true
-    draft.closed = 'sending'
+    draft.error = ''
     const gen = this.deps.guard.snapshot()
+    let plan = await this.refreshSecurity(key, true)
+    let current = this.find(key)
+    if (current && plan && plan.recipients !== recipientsSignature(current.to, current.cc, current.bcc)) {
+      plan = await this.refreshSecurity(key)
+      current = this.find(key)
+    }
+    if (!this.deps.guard.isCurrent(gen) || !current || current.closed) return
+    const stop = (error: string, prompt: ComposeDraft['prompt'] = null): void => {
+      current.sending = false
+      current.error = error
+      current.prompt = prompt
+    }
+    if (!plan || plan.recipients !== recipientsSignature(current.to, current.cc, current.bcc)) {
+      stop('Recipients changed. Press Send again.')
+      return
+    }
+    const live = this.deps.e2ee?.context()
+    if ((live && !this.deps.e2ee?.canSubmit(live.gen)) || (plan.context && plan.context.gen !== live?.gen)) {
+      stop('Your key was locked. Unlock it to send this message.')
+      return
+    }
+    if (plan.view.state === 'changed') {
+      stop('', 'key-change')
+      return
+    }
+    const encrypted = plan.view.state === 'e2ee'
+    if (encrypted && (!plan.context || !this.deps.e2ee?.canSubmit(plan.context.gen))) {
+      stop('Your key was locked. Unlock it to send this message.')
+      return
+    }
+    if (!encrypted && !options.confirmPlain) {
+      const warnings: string[] = []
+      const reasons = plan.view.state === 'plain' ? plan.view.reasons : []
+      if ((plan.context && shown !== 'plain') || (plan.view.state === 'plain' && plan.view.confirm)) warnings.push(...reasons)
+      if (current.sealed && (!plan.context || !plan.context.ownUsable)) warnings.push(SEALED_WARNING)
+      if (quotesEncryptedMail(current)) warnings.push(QUOTE_WARNING)
+      if (warnings.length) {
+        current.plainWarnings = warnings
+        stop('', 'plain-confirm')
+        return
+      }
+    }
+    let message: OutgoingMessage
+    try {
+      message = validateOutgoing(this.outgoing(current), { requireRecipient: true })
+    } catch (err) {
+      stop(err instanceof Error ? err.message : 'The message could not be sent.')
+      return
+    }
+    current.closed = 'sending'
+    current.prompt = null
     const client = this.deps.client()
     const timer = this.timers.get(key)
     if (timer) clearTimeout(timer)
     await this.track(this.chains.get(key) ?? Promise.resolve())
     if (!this.deps.guard.isCurrent(gen)) return
-    const snapshot = $state.snapshot(draft) as ComposeDraft
+    const snapshot = $state.snapshot(current) as ComposeDraft
     const undo = when ? 0 : this.deps.undoSeconds()
     this.remove(key)
 
     if (!client) {
-      this.sendLocally(snapshot, message, when, undo, gen)
+      let armored: string | undefined
+      if (encrypted) {
+        try {
+          const parts = await buildEncryptedSend(plan, this.sealedHeaders(snapshot), await this.mimeBody(snapshot, null))
+          armored = parts.main.armored
+        } catch (err) {
+          const text = err instanceof Error ? err.message : 'The message could not be sent.'
+          this.reopen(snapshot, snapshot.serverId, text)
+          return
+        }
+      }
+      this.sendLocally(snapshot, message, when, undo, gen, armored)
       return
+    }
+    if (encrypted) {
+      await this.sendEncrypted(client, snapshot, plan, when, undo, gen)
+      return
+    }
+    if (snapshot.attachments.some((att) => att.local)) {
+      try {
+        const attachments = await this.track(this.uploadLocal(client, snapshot))
+        if (!this.deps.guard.isCurrent(gen)) return
+        message = validateOutgoing({ ...message, attachments }, { requireRecipient: true })
+      } catch (err) {
+        if (!this.deps.guard.isCurrent(gen)) return
+        const text = err instanceof Error ? err.message : 'The message could not be sent.'
+        this.reopen(snapshot, snapshot.serverId, text)
+        this.deps.notices.showError(text)
+        return
+      }
     }
     if (!when && undo > 0 && !this.deps.canHold()) {
       await this.sendAfterDelay(client, snapshot, message, undo, gen)
@@ -553,16 +1006,188 @@ export class DraftManager {
         label: 'Undo',
         run: () => void this.undo(client, result, snapshot, gen),
       }
-      if (when) this.deps.notices.show('Scheduled', { message: formatSendTime(when), action: undoAction })
-      else if (undo > 0) this.deps.notices.show('Sending', { action: undoAction, durationMs: undo * 1000, expiresAt: sentAt + undo * 1000 - 500 })
-      else this.deps.notices.show('Message sent.')
+      if (when) {
+        this.deps.notices.show('Scheduled', { message: formatSendTime(when), action: undoAction })
+        this.forgetBytesAfter(snapshot, NOTICE_WITH_ACTION_MS)
+      } else if (undo > 0) {
+        this.deps.notices.show('Sending', { action: undoAction, durationMs: undo * 1000, expiresAt: sentAt + undo * 1000 - 500 })
+        this.forgetBytesAfter(snapshot, undo * 1000)
+      } else {
+        this.forgetBytes(snapshot)
+        this.deps.notices.show('Message sent.')
+      }
       void this.deps.afterSend()
     } catch (err) {
       if (!this.deps.guard.isCurrent(gen)) return
       const draftId = err instanceof SendFailedError ? err.draftId : snapshot.serverId
       const text = err instanceof Error ? err.message : 'The message could not be sent.'
+      this.reopenPlain(snapshot, draftId ?? null, text)
+      this.deps.notices.showError(text)
+    }
+  }
+
+  private async sendEncrypted(
+    client: JmapClient,
+    snapshot: ComposeDraft,
+    plan: SecurityPlan,
+    when: Date | undefined,
+    undo: number,
+    gen: number,
+  ): Promise<void> {
+    const context = plan.context as E2eeContext
+    const stillCurrent = (): boolean => this.deps.guard.isCurrent(gen) && Boolean(this.deps.e2ee?.canSubmit(context.gen))
+    const fail = (err: unknown): void => {
+      if (!this.deps.guard.isCurrent(gen)) return
+      const text = err instanceof Error ? err.message : 'The message could not be sent.'
+      const draftId = err instanceof SendFailedError ? err.draftId ?? snapshot.serverId : snapshot.serverId
       this.reopen(snapshot, draftId ?? null, text)
       this.deps.notices.showError(text)
+    }
+    let parts: Awaited<ReturnType<typeof buildEncryptedSend>>
+    let from: string
+    try {
+      for (const result of plan.keys.values()) {
+        if (result.status === 'ok' && !result.pinned) await this.track(context.pins.pin(result.address, result.fingerprint, undefined))
+      }
+      if (!stillCurrent()) throw new SendCanceledError()
+      const body = await this.track(this.mimeBody(snapshot, client))
+      if (!stillCurrent()) throw new SendCanceledError()
+      const clean = validateOutgoing({ ...this.outgoing(snapshot), attachments: [] }, { requireRecipient: true })
+      from = clean.from.email
+      parts = await this.track(
+        buildEncryptedSend(
+          plan,
+          { from: clean.from, to: clean.to, cc: clean.cc, bcc: clean.bcc, subject: clean.subject, inReplyTo: clean.inReplyTo, references: clean.references },
+          body,
+        ),
+      )
+      if (!stillCurrent()) throw new SendCanceledError()
+      const limit = await this.track(client.encryptedMessageLimit())
+      for (const raw of [parts.main.raw, ...parts.copies.map((copy) => copy.raw)]) {
+        if (new Blob([raw]).size > limit) throw new Error(ATTACHMENT_SIZE_MESSAGE)
+      }
+    } catch (err) {
+      fail(err)
+      return
+    }
+    const ids = this.deps.mailboxIds()
+    const groupKeyword = parts.copies.length ? newGroupKeyword() : undefined
+    const submit = (holdForSeconds?: number): Promise<EncryptedGroupResult> =>
+      this.track(
+        client.sendEncryptedGroup({
+          from,
+          main: parts.main,
+          copies: parts.copies,
+          groupKeyword,
+          draftsMailboxId: ids.drafts,
+          sentMailboxId: ids.sent,
+          replaceId: snapshot.serverId ?? undefined,
+          holdForSeconds,
+          holdUntil: when,
+          stillCurrent,
+        }),
+      )
+    if (!when && undo > 0 && !this.deps.canHold()) {
+      let done = false
+      let noticeId: number | undefined
+      const cancel = (message: string): void => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        this.deps.notices.dismiss(noticeId)
+        this.pendingSends.delete(timer)
+        this.encryptedHolds.delete(timer)
+        this.syncPending()
+        if (!this.deps.guard.isCurrent(gen)) return
+        this.reopen(snapshot, snapshot.serverId)
+        this.deps.notices.show(message)
+      }
+      const timer = setTimeout(() => {
+        if (done) return
+        done = true
+        this.pendingSends.delete(timer)
+        this.encryptedHolds.delete(timer)
+        this.syncPending()
+        if (!stillCurrent()) {
+          fail(new SendCanceledError())
+          return
+        }
+        void submit()
+          .then(() => {
+            if (!this.deps.guard.isCurrent(gen)) return
+            this.forgetBytes(snapshot)
+            this.deps.notices.show('Message sent.')
+            void this.deps.afterSend()
+          })
+          .catch(fail)
+      }, undo * 1000)
+      this.pendingSends.add(timer)
+      this.encryptedHolds.set(timer, () => cancel('Sending stopped because your key was locked.'))
+      this.syncPending()
+      noticeId = this.deps.notices.show('Sending', {
+        durationMs: undo * 1000,
+        expiresAt: Date.now() + undo * 1000,
+        action: { label: 'Undo', run: () => cancel('Sending undone.') },
+      })
+      return
+    }
+    const sentAt = Date.now()
+    try {
+      const result = await submit(!when && undo > 0 ? undo : undefined)
+      if (!this.deps.guard.isCurrent(gen)) return
+      const undoAction = { label: 'Undo', run: () => void this.undoGroup(client, result, snapshot, gen) }
+      if (when) {
+        this.deps.notices.show('Scheduled', { message: formatSendTime(when), action: undoAction })
+        this.forgetBytesAfter(snapshot, NOTICE_WITH_ACTION_MS)
+      } else if (undo > 0) {
+        this.deps.notices.show('Sending', { action: undoAction, durationMs: undo * 1000, expiresAt: sentAt + undo * 1000 - 500 })
+        this.forgetBytesAfter(snapshot, undo * 1000)
+      } else {
+        this.forgetBytes(snapshot)
+        this.deps.notices.show('Message sent.')
+      }
+      void this.deps.afterSend()
+    } catch (err) {
+      fail(err)
+    }
+  }
+
+  private async undoGroup(client: JmapClient, result: EncryptedGroupResult, snapshot: ComposeDraft, gen: number): Promise<void> {
+    if (!this.deps.guard.isCurrent(gen)) return
+    const ids = this.deps.mailboxIds()
+    try {
+      const outcome = await this.track(
+        client.cancelGroup({
+          submissionIds: result.submissionIds,
+          mainSubmissionId: result.mainSubmissionId,
+          emailId: result.emailId,
+          copyEmailIds: result.copyEmailIds,
+          draftsMailboxId: ids.drafts,
+          sentMailboxId: ids.sent,
+        }),
+      )
+      if (!this.deps.guard.isCurrent(gen)) return
+      if (outcome.status === 'already-sent') {
+        this.deps.notices.show('Already sent.')
+        return
+      }
+      if (outcome.status === 'partly-sent') {
+        const missed = outcome.notCanceled.flatMap((id) => result.submissionRecipients[result.submissionIds.indexOf(id)] ?? [])
+        const text = partlyCanceledMessage(missed)
+        if (outcome.mainCanceled) {
+          this.reopen(snapshot, result.emailId, text, true)
+          void this.deps.afterSend()
+        }
+        this.deps.notices.showError(text)
+        return
+      }
+      this.reopen(snapshot, result.emailId, '', true)
+      this.deps.notices.show('Sending undone.')
+      void this.deps.afterSend()
+    } catch (err) {
+      if (this.deps.guard.isCurrent(gen)) {
+        this.deps.notices.showError(err instanceof Error ? err.message : 'The message could not be held back.')
+      }
     }
   }
 
@@ -588,7 +1213,8 @@ export class DraftManager {
         this.deps.notices.show('Already sent.')
         return
       }
-      this.reopen(snapshot, result.emailId, '', outcome === 'canceled-in-sent')
+      if (outcome === 'canceled-in-sent') this.reopen(snapshot, result.emailId, '', true)
+      else this.reopenPlain(snapshot, result.emailId)
       this.deps.notices.show('Sending undone.')
       void this.deps.afterSend()
     } catch (err) {
@@ -624,12 +1250,13 @@ export class DraftManager {
         try {
           await this.track(client.sendDraft({ message, draftsMailboxId: ids.drafts, sentMailboxId: ids.sent, replaceId: draftId ?? undefined }))
           if (!this.deps.guard.isCurrent(gen)) return
+          this.forgetBytes(snapshot)
           this.deps.notices.show('Message sent.')
           void this.deps.afterSend()
         } catch (err) {
           if (!this.deps.guard.isCurrent(gen)) return
           const reopenedId = err instanceof SendFailedError ? err.draftId : draftId
-          this.reopen(snapshot, reopenedId ?? null, err instanceof Error ? err.message : 'The message could not be sent.')
+          this.reopenPlain(snapshot, reopenedId ?? null, err instanceof Error ? err.message : 'The message could not be sent.')
           this.deps.notices.showError(err instanceof Error ? err.message : 'The message could not be sent.')
         }
       })()
@@ -647,19 +1274,20 @@ export class DraftManager {
           clearTimeout(timer)
           this.pendingSends.delete(timer)
           this.syncPending()
-          this.reopen(snapshot, draftId ?? null)
+          this.reopenPlain(snapshot, draftId ?? null)
           this.deps.notices.show('Sending undone.')
         },
       },
     })
   }
 
-  private sendLocally(snapshot: ComposeDraft, message: OutgoingMessage, when: Date | undefined, undo: number, gen: number): void {
+  private sendLocally(snapshot: ComposeDraft, message: OutgoingMessage, when: Date | undefined, undo: number, gen: number, armored?: string): void {
     const sentId = `sent-${snapshot.key}`
     const deliver = (): void => {
       if (!this.deps.guard.isCurrent(gen)) return
       if (snapshot.serverId) this.deps.local.remove(snapshot.serverId)
-      this.deps.local.addSent({ ...this.localMessage(snapshot, sentId, 'sent'), subject: message.subject || '(No subject)' })
+      const local = armored ? { ...this.sealedLocalMessage(snapshot, sentId, armored), mailbox: 'sent' as const, draft: false } : this.localMessage(snapshot, sentId, 'sent')
+      this.deps.local.addSent({ ...local, subject: message.subject || '(No subject)' })
     }
     if (when) {
       deliver()
@@ -710,6 +1338,10 @@ export class DraftManager {
   reset(): void {
     for (const timer of this.timers.values()) clearTimeout(timer)
     for (const timer of this.pendingSends) clearTimeout(timer)
+    for (const entry of this.plans.values()) entry.controller.abort()
+    this.plans.clear()
+    this.bytes.clear()
+    this.encryptedHolds.clear()
     this.timers.clear()
     this.pendingSends.clear()
     this.inFlight.clear()

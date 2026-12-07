@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
 import { afterEach, describe, expect, it } from 'vitest'
 import App from '../src/App.svelte'
 import SanitizedNodes from '../src/lib/components/SanitizedNodes.svelte'
@@ -18,6 +18,14 @@ describe('Sesame Mail UI', () => {
     expect(screen.queryByText(/OpenPGP local/i)).toBeNull()
   })
 
+  it('opens the unlock form from Unlock key in the account menu', async () => {
+    render(App)
+    await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Unlock key' }))
+    expect(screen.getByRole('heading', { name: 'Encryption' })).toBeTruthy()
+    await waitFor(() => expect(document.activeElement?.getAttribute('aria-label')).toBe('Armored private key'))
+  })
+
   it('turns off an alias only after confirming and opens quiet encryption details only on lock click', async () => {
     render(App)
 
@@ -35,11 +43,11 @@ describe('Sesame Mail UI', () => {
 
     const studioRow = screen.getByText('Elena Lind')
     await fireEvent.click(studioRow)
-    expect(screen.queryByText('Encrypted and signed')).toBeNull()
+    expect(screen.queryByText(/Body encrypted and signed by/)).toBeNull()
 
     const lockBtn = screen.getByRole('button', { name: 'Encryption details' })
     await fireEvent.click(lockBtn)
-    expect(screen.getByText('Encrypted and signed')).toBeTruthy()
+    expect(screen.getByText(/Body encrypted and signed by/)).toBeTruthy()
   })
 
   it('filters locally and opens aliases in Settings', async () => {

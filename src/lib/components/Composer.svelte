@@ -1,5 +1,6 @@
 <script lang="ts">
   import { mentionsAttachment, serializeComposerHtml } from '../composeHtml'
+  import { formatFingerprint } from '../pgp'
   import { draftBody, formatSendTime, type ComposeDraft, type DraftManager } from '../drafts.svelte'
   import type { MailAddress } from '../types'
   import RecipientField from './RecipientField.svelte'
@@ -31,8 +32,28 @@
   let showToolbar = $state(true)
   let showQuote = $state(false)
   let fileInput = $state<HTMLInputElement | null>(null)
+  let showWhy = $state(false)
 
   const inline = $derived(draft.host === 'inline')
+  const securityView = $derived(draft.security.view)
+  const securityText = $derived(
+    securityView.state === 'e2ee'
+      ? 'End-to-end encrypted'
+      : securityView.state === 'checking'
+        ? 'Checking keys'
+        : securityView.state === 'changed'
+          ? 'A key changed'
+          : securityView.state === 'plain'
+            ? 'Not end-to-end encrypted'
+            : '',
+  )
+  const securityReasons = $derived(
+    securityView.state === 'plain' || securityView.state === 'changed'
+      ? securityView.reasons
+      : securityView.state === 'e2ee'
+        ? ["The subject and recipients aren't encrypted."]
+        : [],
+  )
   const titleText = $derived(draft.subject.trim() || (draft.replyToId ? 'Reply' : 'New message'))
   const saveText = $derived(
     draft.saveState === 'saving' ? 'Saving' : draft.saveState === 'saved' ? 'Saved' : draft.saveState === 'error' ? 'Not saved' : '',
@@ -75,6 +96,7 @@
       }
     }
     confirm = null
+    pendingWhen = when
     void manager.send(draft.key, when)
   }
 
@@ -89,6 +111,10 @@
       }
     }
     void manager.send(draft.key, pendingWhen)
+  }
+
+  function sendPlainAnyway(): void {
+    void manager.send(draft.key, pendingWhen, { confirmPlain: true })
   }
 
   function scheduleCustom(event: SubmitEvent): void {
@@ -282,8 +308,72 @@
       </div>
     </div>
   {/if}
+  {#if draft.prompt === 'key-change' && securityView.state === 'changed'}
+    <div class="composer-confirm key-change" role="alertdialog" aria-label="A recipient key changed">
+      <div class="key-change-text">
+        {#each securityView.changes as change (change.address)}
+          <p>The key for <strong>{change.address}</strong> changed. Check the new fingerprint with them before you use it.</p>
+          <dl class="fingerprints">
+            <dt>Saved</dt>
+            <dd><code>{formatFingerprint(change.pinned)}</code></dd>
+            <dt>New</dt>
+            <dd><code>{formatFingerprint(change.fingerprint)}</code></dd>
+          </dl>
+        {/each}
+      </div>
+      <div class="row-actions">
+        <button type="button" class="secondary-button" onclick={() => manager.dismissPrompt(draft.key)}>Cancel</button>
+        <button type="button" class="primary-button" onclick={() => void manager.confirmKeyChange(draft.key)}>Use the new key</button>
+      </div>
+    </div>
+  {/if}
+  {#if draft.prompt === 'plain-confirm'}
+    <div class="composer-confirm" role="alertdialog" aria-label="Not end-to-end encrypted">
+      <div class="confirm-text">
+        {#each draft.plainWarnings as warning (warning)}
+          <p>{warning}</p>
+        {/each}
+        <p>This message won't be end-to-end encrypted.</p>
+      </div>
+      <div class="row-actions">
+        <button type="button" class="secondary-button" onclick={() => manager.dismissPrompt(draft.key)}>Go back</button>
+        <button type="button" class="primary-button" onclick={sendPlainAnyway}>Send anyway</button>
+      </div>
+    </div>
+  {/if}
   {#if draft.error}
     <p class="form-error composer-error" role="alert">{draft.error}</p>
+  {/if}
+
+  {#if securityText}
+    <div class="composer-security" data-state={securityView.state} aria-live="polite">
+      {#if securityView.state === 'e2ee'}
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="16" height="10" x="4" y="11" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></svg>
+      {:else if securityView.state === 'checking'}
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9" /></svg>
+      {:else if securityView.state === 'changed'}
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 9v4M12 17h.01" /><path d="M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" /></svg>
+      {:else}
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="16" height="10" x="4" y="11" rx="2" /><path d="M8 11V7a4 4 0 0 1 7.8-1.3" /></svg>
+      {/if}
+      {#if securityReasons.length}
+        <button type="button" class="security-toggle" aria-expanded={showWhy} title={securityReasons.join(' ')} onclick={() => (showWhy = !showWhy)}>
+          {securityText}
+        </button>
+      {:else}
+        <span>{securityText}</span>
+      {/if}
+      {#if securityView.state === 'changed' && draft.prompt !== 'key-change'}
+        <button type="button" class="inline-action" onclick={() => manager.reviewKeyChange(draft.key)}>Review</button>
+      {/if}
+    </div>
+    {#if showWhy && securityReasons.length}
+      <ul class="security-reasons">
+        {#each securityReasons as reason (reason)}
+          <li>{reason}</li>
+        {/each}
+      </ul>
+    {/if}
   {/if}
 
   <footer class="composer-foot">

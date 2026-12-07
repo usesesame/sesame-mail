@@ -271,6 +271,22 @@ describe('account menu', () => {
     expect(screen.queryByRole('menu')).toBeNull()
   })
 
+  it('offers Unlock key only while the key is locked', async () => {
+    let unlocks = 0
+    const { props } = menuProps({ onUnlockKey: () => (unlocks += 1) })
+    const view = render(AccountMenu, { props })
+    const trigger = screen.getByRole('button', { name: /Account menu/ })
+    await fireEvent.click(trigger)
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Unlock key' }))
+    expect(unlocks).toBe(1)
+    expect(screen.queryByRole('menu')).toBeNull()
+    view.unmount()
+    render(AccountMenu, { props: { ...props, onLockKey: () => undefined } })
+    await fireEvent.click(screen.getByRole('button', { name: /Account menu/ }))
+    expect(screen.getByRole('menuitem', { name: 'Lock key' })).toBeTruthy()
+    expect(screen.queryByRole('menuitem', { name: 'Unlock key' })).toBeNull()
+  })
+
   it('runs settings, theme and sign out callbacks', async () => {
     const { props, calls } = menuProps()
     render(AccountMenu, { props })

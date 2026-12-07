@@ -9,12 +9,19 @@ export interface JmapSession {
   username: string
   futureRelease: boolean
   maxDelayedSendSeconds: number
+  maxSizeUpload: number
 }
 
 export const MAX_RECIPIENTS = 50
 export const MAX_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024
 export const MAX_ATTACHMENT_NAME_LENGTH = 200
 export const SEND_LATER_LIMIT_SECONDS = 7 * 24 * 60 * 60
+export const MAX_ENCRYPTED_MESSAGE_BYTES = 50 * 1024 * 1024
+export const BCC_COPY_KEYWORD = '$sesame_bcc_copy'
+export const GROUP_MIN_HOLD_SECONDS = 5
+export const ATTACHMENT_SIZE_MESSAGE = 'Attachments can add up to 25 MB.'
+export const GROUP_NEEDS_HOLD_MESSAGE = 'Encrypted mail with Bcc needs a server that can hold mail. Remove Bcc and try again.'
+export const GROUP_MAYBE_SENT_MESSAGE = 'Some recipients may have the message. Check Sent before you send it again.'
 
 export interface OutgoingAttachment {
   blobId: string
@@ -49,10 +56,23 @@ export type SubmissionCancelResult = 'canceled' | 'canceled-in-sent' | 'already-
 
 export interface ScheduledSend {
   submissionId: string
+  mainSubmissionId: string | null
+  submissionIds: string[]
+  submissionRecipients: string[][]
+  copyEmailIds: string[]
   emailId: string
   sendAt: string
   subject: string
   to: string[]
+}
+
+function envelopeRecipients(value: unknown): string[] {
+  const rcpt = (value as { rcptTo?: unknown } | null)?.rcptTo
+  if (!Array.isArray(rcpt)) return []
+  return rcpt.flatMap((entry) => {
+    const email = (entry as { email?: unknown } | null)?.email
+    return typeof email === 'string' && email.length <= 254 ? [email] : []
+  })
 }
 
 const SCHEDULED_MIN_LEAD_MS = 60_000
@@ -105,7 +125,8 @@ interface JmapEmailRecord {
 }
 
 const SAFE_BLOB_ID_PATTERN = /^[A-Za-z0-9._-]{1,256}$/
-const MAX_PGP_BLOB_BYTES = 2 * 1024 * 1024
+const MAX_PGP_BLOB_BYTES = MAX_ENCRYPTED_MESSAGE_BYTES + 1024 * 1024
+const MAX_PGP_ATTACHMENT_BYTES = 2 * 1024 * 1024
 const MAX_BODY_STRUCTURE_NODES = 256
 
 function isSafePathToken(value: string): boolean {
@@ -144,7 +165,7 @@ async function readBoundedBytes(response: Response, maxBytes: number): Promise<U
   return merged
 }
 
-function findPgpMimeBlobId(structure?: JmapBodyPart, attachments?: JmapBodyPart[]): string | null {
+function findPgpMimeBlobId(structure?: JmapBodyPart): string | null {
   const queue: JmapBodyPart[] = []
   if (structure) queue.push(structure)
   let visited = 0
@@ -173,17 +194,22 @@ function findPgpMimeBlobId(structure?: JmapBodyPart, attachments?: JmapBodyPart[
       }
     }
   }
-  if (Array.isArray(attachments)) {
-    const pgpAtt = attachments.find(
-      (att) =>
-        typeof att.blobId === 'string' &&
-        isSafePathToken(att.blobId) &&
-        (typeof att.size !== 'number' || att.size <= MAX_PGP_BLOB_BYTES) &&
-        (att.name?.toLowerCase().endsWith('.asc') || att.type?.toLowerCase() === 'application/pgp-encrypted'),
-    )
-    if (pgpAtt?.blobId) return pgpAtt.blobId
-  }
   return null
+}
+
+const NOT_PGP_MESSAGE_TYPES = new Set(['application/pgp-signature', 'application/pgp-keys'])
+
+function findPgpAttachmentBlobId(attachments?: JmapBodyPart[]): string | null {
+  if (!Array.isArray(attachments)) return null
+  const pgpAtt = attachments.find(
+    (att) =>
+      typeof att.blobId === 'string' &&
+      isSafePathToken(att.blobId) &&
+      (typeof att.size !== 'number' || att.size <= MAX_PGP_ATTACHMENT_BYTES) &&
+      !NOT_PGP_MESSAGE_TYPES.has(att.type?.toLowerCase() ?? '') &&
+      (att.name?.toLowerCase().endsWith('.asc') || att.type?.toLowerCase() === 'application/pgp-encrypted'),
+  )
+  return pgpAtt?.blobId ?? null
 }
 
 const SINGLE_EMAIL_PATTERN = /^[^\s<>,"'\\@;:]+@[^\s<>,"'\\@;:]+\.[^\s<>,"'\\@;:]+$/
@@ -339,7 +365,7 @@ export function cleanIdentityInput(input: { name: string; textSignature: string 
   return { name, textSignature }
 }
 
-function assertValidAddress(raw: string): string {
+export function assertValidAddress(raw: string): string {
   const clean = raw.trim()
   if (hasControlChars(clean) || !SINGLE_EMAIL_PATTERN.test(clean)) {
     throw new Error('Email address is invalid.')
@@ -438,6 +464,82 @@ function assertJmapResponsesOk(responses: Array<[string, Record<string, unknown>
   }
 }
 
+
+function holdParameters(
+  session: JmapSession,
+  input: { holdForSeconds?: number; holdUntil?: Date; now?: Date },
+): { parameters: Record<string, string>; sendAt?: string } {
+  const parameters: Record<string, string> = {}
+  let sendAt: string | undefined
+  if (input.holdUntil || input.holdForSeconds) {
+    if (!session.futureRelease) throw new Error('This mail server cannot hold messages.')
+    const limit = Math.min(SEND_LATER_LIMIT_SECONDS, session.maxDelayedSendSeconds)
+    if (input.holdUntil) {
+      const now = (input.now ?? new Date()).getTime()
+      const at = input.holdUntil.getTime()
+      if (!Number.isFinite(at) || at < now + 60_000 || at > now + limit * 1000) {
+        throw new Error(`Pick a time between one minute and ${describeLimit(limit)} from now.`)
+      }
+      sendAt = new Date(Math.floor(at / 1000) * 1000).toISOString().replace('.000Z', 'Z')
+      parameters.HOLDUNTIL = sendAt
+    } else {
+      const seconds = input.holdForSeconds ?? 0
+      if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 60 || seconds > limit) {
+        throw new Error('The undo delay is invalid.')
+      }
+      parameters.HOLDFOR = String(seconds)
+    }
+  }
+  return { parameters, sendAt }
+}
+
+export class SendCanceledError extends Error {
+  constructor() {
+    super('Sending stopped because your key was locked.')
+    this.name = 'SendCanceledError'
+  }
+}
+
+export interface EncryptedGroupInput {
+  from: string
+  main: { raw: string; rcptTo: string[] }
+  copies: Array<{ raw: string; rcptTo: string }>
+  groupKeyword?: string
+  draftsMailboxId: string
+  sentMailboxId: string
+  replaceId?: string
+  holdForSeconds?: number
+  holdUntil?: Date
+  now?: Date
+  stillCurrent?: () => boolean
+}
+
+export interface EncryptedGroupResult {
+  emailId: string
+  mainSubmissionId: string | null
+  submissionIds: string[]
+  submissionRecipients: string[][]
+  copyEmailIds: string[]
+  sendAt?: string
+}
+
+export type GroupCancelResult = SubmissionCancelResult | 'partly-sent'
+
+export interface GroupCancelOutcome {
+  status: GroupCancelResult
+  notCanceled: string[]
+  mainCanceled: boolean
+}
+
+const GROUP_KEYWORD_PATTERN = /^\$sesame_group_[0-9a-f]{32}$/
+const ORPHAN_COPY_AGE_MS = 60 * 60 * 1000
+
+export function newGroupKeyword(): string {
+  const bytes = new Uint8Array(16)
+  crypto.getRandomValues(bytes)
+  return `$sesame_group_${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`
+}
+
 export class JmapClient {
   private readonly baseUrl: URL
   private readonly accessToken: string
@@ -479,6 +581,7 @@ export class JmapClient {
       username?: unknown
       primaryAccounts?: Record<string, unknown>
       accounts?: Record<string, { accountCapabilities?: Record<string, unknown> }>
+      capabilities?: Record<string, unknown>
     }
     if (typeof data.apiUrl !== 'string' || !data.apiUrl.trim()) {
       throw new Error('JMAP session is missing apiUrl.')
@@ -517,6 +620,8 @@ export class JmapClient {
         ? Object.keys(submission.submissionExtensions as object).map((key) => key.toUpperCase())
         : []
     const maxDelayed = isSafeSize(submission?.maxDelayedSend) ? submission.maxDelayedSend : 0
+    const core = data.capabilities?.['urn:ietf:params:jmap:core'] as { maxSizeUpload?: unknown } | undefined
+    const maxSizeUpload = isSafeSize(core?.maxSizeUpload) && core.maxSizeUpload > 0 ? core.maxSizeUpload : MAX_ENCRYPTED_MESSAGE_BYTES
     this.session = {
       apiUrl: apiParsed.toString(),
       downloadUrl,
@@ -525,23 +630,24 @@ export class JmapClient {
       username: typeof data.username === 'string' ? data.username : '',
       futureRelease: extensions.includes('FUTURERELEASE') && maxDelayed > 0,
       maxDelayedSendSeconds: maxDelayed,
+      maxSizeUpload,
     }
     return this.session
   }
 
-  private async downloadPgpBlob(session: JmapSession, blobId: string): Promise<string | null> {
+  async downloadBlob(blobId: string, limit: number, name = 'blob', type = 'application/octet-stream'): Promise<Uint8Array | null> {
+    const session = await this.discover()
     if (!session.downloadUrl || !isSafePathToken(blobId) || !isSafePathToken(session.accountId)) {
       return null
     }
     const relative = session.downloadUrl
       .replaceAll('{accountId}', encodeURIComponent(session.accountId))
       .replaceAll('{blobId}', encodeURIComponent(blobId))
-      .replaceAll('{name}', 'encrypted.asc')
-      .replaceAll('{type}', encodeURIComponent('application/octet-stream'))
+      .replaceAll('{name}', encodeURIComponent(name))
+      .replaceAll('{type}', encodeURIComponent(type))
     const target = assertSafeEndpoint(new URL(relative, this.baseUrl).toString())
     if (target.origin !== this.baseUrl.origin) return null
-    const fetcher = this.fetchImpl
-    const res = await fetcher(target.toString(), {
+    const res = await this.fetchImpl(target.toString(), {
       method: 'GET',
       headers: { Authorization: `Bearer ${this.accessToken}` },
       credentials: 'omit',
@@ -549,16 +655,15 @@ export class JmapClient {
     })
     if (!res.ok) return null
     const contentLength = Number(res.headers.get('content-length') ?? '')
-    if (Number.isFinite(contentLength) && contentLength > MAX_PGP_BLOB_BYTES) {
-      return null
-    }
-    const buffer = await readBoundedBytes(res, MAX_PGP_BLOB_BYTES)
+    if (Number.isFinite(contentLength) && contentLength > limit) return null
+    return readBoundedBytes(res, limit)
+  }
+
+  async downloadEncrypted(blobId: string, limit = MAX_PGP_BLOB_BYTES): Promise<string | null> {
+    const buffer = await this.downloadBlob(blobId, limit, 'encrypted.asc')
     if (!buffer) return null
     const text = new TextDecoder().decode(buffer).trim()
-    if (
-      text.startsWith('-----BEGIN PGP MESSAGE-----') &&
-      text.endsWith('-----END PGP MESSAGE-----')
-    ) {
+    if (text.startsWith('-----BEGIN PGP MESSAGE-----') && text.endsWith('-----END PGP MESSAGE-----')) {
       return text
     }
     return null
@@ -661,7 +766,9 @@ export class JmapClient {
     const mailboxes = (mailboxResponse?.[1]?.list as JmapMailboxRecord[] | undefined) ?? []
     const { roleById, mailboxIds } = assignMailboxRoles(mailboxes)
 
-    const rawEmails = (emailResponse?.[1]?.list as JmapEmailRecord[] | undefined) ?? []
+    const rawEmails = ((emailResponse?.[1]?.list as JmapEmailRecord[] | undefined) ?? []).filter(
+      (item) => !item.keywords?.[BCC_COPY_KEYWORD],
+    )
     const messages: MailMessage[] = await Promise.all(
       rawEmails.map(async (item) => {
         const boxId = Object.keys(item.mailboxIds ?? {})[0]
@@ -677,17 +784,10 @@ export class JmapClient {
           trimmedText.endsWith('-----END PGP MESSAGE-----')
             ? trimmedText
             : undefined
-        if (!pgpArmor) {
-          const pgpBlobId = findPgpMimeBlobId(item.bodyStructure, item.attachments)
-          if (pgpBlobId) {
-            try {
-              pgpArmor = (await this.downloadPgpBlob(session, pgpBlobId)) ?? undefined
-            } catch {
-              pgpArmor = undefined
-            }
-          }
-        }
-        const hasPgpArmor = Boolean(pgpArmor)
+        const pgpBlobId = pgpArmor ? undefined : findPgpMimeBlobId(item.bodyStructure) ?? undefined
+        const attachedBlobId = pgpArmor || pgpBlobId || item.keywords?.$draft ? null : findPgpAttachmentBlobId(item.attachments)
+        if (attachedBlobId) pgpArmor = (await this.downloadEncrypted(attachedBlobId, MAX_PGP_ATTACHMENT_BYTES).catch(() => null)) ?? undefined
+        const hasPgpArmor = Boolean(pgpArmor || pgpBlobId)
         return {
           id: item.id,
           mailbox,
@@ -708,6 +808,7 @@ export class JmapClient {
           textBody: hasPgpArmor ? '' : textBody,
           htmlBody: hasPgpArmor ? undefined : rawHtml,
           pgpArmor,
+          pgpBlobId,
           security: {
             encrypted: false,
             decrypted: !hasPgpArmor,
@@ -798,12 +899,12 @@ export class JmapClient {
     }
   }
 
-  async uploadBlob(data: Blob, type: string): Promise<{ blobId: string; type: string; size: number }> {
+  async uploadBlob(data: Blob, type: string, limit = MAX_ATTACHMENT_TOTAL_BYTES): Promise<{ blobId: string; type: string; size: number }> {
     const session = await this.discover()
     if (!session.uploadUrl || !isSafePathToken(session.accountId)) {
       throw new Error('Attachments are not available on this mail server.')
     }
-    if (data.size > MAX_ATTACHMENT_TOTAL_BYTES) throw new Error('Attachments can add up to 25 MB.')
+    if (data.size > limit) throw new Error(ATTACHMENT_SIZE_MESSAGE)
     const target = assertSafeEndpoint(
       new URL(session.uploadUrl.replaceAll('{accountId}', encodeURIComponent(session.accountId)), this.baseUrl).toString(),
     )
@@ -864,27 +965,7 @@ export class JmapClient {
     }
     const clean = validateOutgoing(input.message, { requireRecipient: true })
     const session = await this.discover()
-    const parameters: Record<string, string> = {}
-    let sendAt: string | undefined
-    if (input.holdUntil || input.holdForSeconds) {
-      if (!session.futureRelease) throw new Error('This mail server cannot hold messages.')
-      const limit = Math.min(SEND_LATER_LIMIT_SECONDS, session.maxDelayedSendSeconds)
-      if (input.holdUntil) {
-        const now = (input.now ?? new Date()).getTime()
-        const at = input.holdUntil.getTime()
-        if (!Number.isFinite(at) || at < now + 60_000 || at > now + limit * 1000) {
-          throw new Error(`Pick a time between one minute and ${describeLimit(limit)} from now.`)
-        }
-        sendAt = new Date(Math.floor(at / 1000) * 1000).toISOString().replace('.000Z', 'Z')
-        parameters.HOLDUNTIL = sendAt
-      } else {
-        const seconds = input.holdForSeconds ?? 0
-        if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 60 || seconds > limit) {
-          throw new Error('The undo delay is invalid.')
-        }
-        parameters.HOLDFOR = String(seconds)
-      }
-    }
+    const { parameters, sendAt } = holdParameters(session, input)
     const identityId = await this.identityFor(clean.from.email)
     const rcptTo = [...clean.to, ...clean.cc, ...clean.bcc].map((email) => ({ email }))
     const setArgs: Record<string, unknown> = {
@@ -934,6 +1015,270 @@ export class JmapClient {
     return { emailId: draftId, submissionId, sendAt }
   }
 
+  async encryptedMessageLimit(): Promise<number> {
+    const session = await this.discover()
+    return Math.min(session.maxSizeUpload, MAX_ENCRYPTED_MESSAGE_BYTES)
+  }
+
+  private async uploadRaw(raw: Blob, limit: number): Promise<string> {
+    if (raw.size > limit) throw new Error(ATTACHMENT_SIZE_MESSAGE)
+    const uploaded = await this.uploadBlob(raw, 'message/rfc822', limit)
+    return uploaded.blobId
+  }
+
+  async saveSealedDraft(raw: string, draftsMailboxId: string, replaceId?: string): Promise<string> {
+    if (!draftsMailboxId.trim()) throw new Error('Drafts folder is unavailable.')
+    const session = await this.discover()
+    const limit = Math.min(session.maxSizeUpload, MAX_ENCRYPTED_MESSAGE_BYTES)
+    const blobId = await this.uploadRaw(new Blob([raw], { type: 'message/rfc822' }), limit)
+    const responses = await this.call([
+      [
+        'Email/import',
+        {
+          accountId: session.accountId,
+          emails: { d0: { blobId, mailboxIds: { [draftsMailboxId]: true }, keywords: { $draft: true, $seen: true } } },
+        },
+        'i0',
+      ],
+    ])
+    const created = (responses[0]?.[1]?.created as Record<string, { id?: unknown }> | undefined)?.d0
+    if (typeof created?.id !== 'string' || !created.id) throw new Error('The draft could not be saved.')
+    if (replaceId && replaceId !== created.id) await this.destroyEmails([replaceId]).catch(() => undefined)
+    return created.id
+  }
+
+  async sendEncryptedGroup(input: EncryptedGroupInput): Promise<EncryptedGroupResult> {
+    if (!input.draftsMailboxId.trim() || !input.sentMailboxId.trim()) {
+      throw new Error('Drafts or Sent folder is unavailable.')
+    }
+    const from = assertValidAddress(input.from)
+    const mainRcpt = input.main.rcptTo.map(assertValidAddress)
+    const copies = input.copies.map((copy) => ({ raw: copy.raw, rcptTo: assertValidAddress(copy.rcptTo) }))
+    if (mainRcpt.length + copies.length === 0) throw new Error('Add at least one recipient.')
+    if (copies.length && (!input.groupKeyword || !GROUP_KEYWORD_PATTERN.test(input.groupKeyword))) {
+      throw new Error('The message could not be sent.')
+    }
+    const session = await this.discover()
+    const limit = Math.min(session.maxSizeUpload, MAX_ENCRYPTED_MESSAGE_BYTES)
+    const blobs = [input.main.raw, ...copies.map((copy) => copy.raw)].map((raw) => new Blob([raw], { type: 'message/rfc822' }))
+    if (blobs.some((blob) => blob.size > limit)) throw new Error(ATTACHMENT_SIZE_MESSAGE)
+    const grouped = copies.length > 0
+    const holdInput =
+      grouped && !input.holdForSeconds && !input.holdUntil && session.futureRelease
+        ? { ...input, holdForSeconds: Math.min(GROUP_MIN_HOLD_SECONDS, session.maxDelayedSendSeconds) }
+        : input
+    const { parameters, sendAt } = holdParameters(session, holdInput)
+    const held = Object.keys(parameters).length > 0
+    if (grouped && !held) throw new Error(GROUP_NEEDS_HOLD_MESSAGE)
+    const identityId = await this.identityFor(from)
+    const stillCurrent = input.stillCurrent ?? (() => true)
+    const blobIds: string[] = []
+    for (const blob of blobs) {
+      if (!stillCurrent()) throw new SendCanceledError()
+      blobIds.push(await this.uploadRaw(blob, limit))
+    }
+    if (!stillCurrent()) throw new SendCanceledError()
+    const groupKeywords: Record<string, boolean> = grouped && input.groupKeyword ? { [input.groupKeyword]: true } : {}
+    const emails: Record<string, unknown> = {
+      m0: { blobId: blobIds[0], mailboxIds: { [input.draftsMailboxId]: true }, keywords: { $draft: true, $seen: true, ...groupKeywords } },
+    }
+    copies.forEach((_copy, index) => {
+      emails[`c${index}`] = {
+        blobId: blobIds[index + 1],
+        mailboxIds: { [input.draftsMailboxId]: true },
+        keywords: { $draft: true, $seen: true, [BCC_COPY_KEYWORD]: true, ...groupKeywords },
+      }
+    })
+    const mailFrom = held ? { email: from, parameters } : { email: from }
+    const create: Record<string, unknown> = {}
+    const onSuccess: Record<string, unknown> = {}
+    const moveToSent = {
+      [`mailboxIds/${input.draftsMailboxId}`]: null,
+      [`mailboxIds/${input.sentMailboxId}`]: true,
+      'keywords/$draft': null,
+    }
+    if (mainRcpt.length) {
+      create.sm = { identityId, emailId: '#m0', envelope: { mailFrom, rcptTo: mainRcpt.map((email) => ({ email })) } }
+      onSuccess['#sm'] = moveToSent
+    }
+    copies.forEach((copy, index) => {
+      create[`sc${index}`] = { identityId, emailId: `#c${index}`, envelope: { mailFrom, rcptTo: [{ email: copy.rcptTo }] } }
+      onSuccess[`#sc${index}`] = moveToSent
+    })
+    const calls: unknown[][] = [
+      ['Email/import', { accountId: session.accountId, emails }, 'i0'],
+      ['EmailSubmission/set', { accountId: session.accountId, create, onSuccessUpdateEmail: onSuccess }, 'u0'],
+    ]
+    if (!mainRcpt.length) {
+      calls.push(['Email/set', { accountId: session.accountId, update: { '#m0': moveToSent } }, 'm1'])
+    }
+    let responses: Array<[string, Record<string, unknown>, string]>
+    try {
+      responses = await this.callUnchecked(calls)
+    } catch {
+      throw new SendFailedError(GROUP_MAYBE_SENT_MESSAGE, null)
+    }
+    const imported = (responses.find((r) => r[0] === 'Email/import')?.[1]?.created as Record<string, { id?: unknown }> | undefined) ?? {}
+    const submitted =
+      (responses.find((r) => r[0] === 'EmailSubmission/set')?.[1]?.created as Record<string, { id?: unknown }> | undefined) ?? {}
+    const idOf = (entry: { id?: unknown } | undefined): string | null =>
+      typeof entry?.id === 'string' && isSafePathToken(entry.id) ? entry.id : null
+    const emailId = idOf(imported.m0)
+    const copyEmailIds = copies.map((_copy, index) => idOf(imported[`c${index}`]))
+    const submissionIds = Object.keys(create).map((key) => idOf(submitted[key]))
+    const createdEmails = [emailId, ...copyEmailIds].filter((id): id is string => Boolean(id))
+    const createdSubmissions = submissionIds.filter((id): id is string => Boolean(id))
+    const complete = Boolean(emailId) && copyEmailIds.every(Boolean) && submissionIds.every(Boolean)
+    if (!complete) {
+      if (createdSubmissions.length) {
+        const canceled = await this.callUnchecked([
+          [
+            'EmailSubmission/set',
+            { accountId: session.accountId, update: Object.fromEntries(createdSubmissions.map((id) => [id, { undoStatus: 'canceled' }])) },
+            'c0',
+          ],
+        ]).catch(() => null)
+        const updated = (canceled?.find((r) => r[0] === 'EmailSubmission/set')?.[1]?.updated as Record<string, unknown> | undefined) ?? {}
+        if (!createdSubmissions.every((id) => Object.hasOwn(updated, id))) throw new SendFailedError(GROUP_MAYBE_SENT_MESSAGE, null)
+      }
+      if (createdEmails.length) await this.destroyEmails(createdEmails).catch(() => undefined)
+      throw new SendFailedError('The message was not sent.', input.replaceId ?? null)
+    }
+    if (input.replaceId && input.replaceId !== emailId) await this.destroyEmails([input.replaceId]).catch(() => undefined)
+    return {
+      emailId: emailId as string,
+      mainSubmissionId: mainRcpt.length ? createdSubmissions[0] : null,
+      submissionIds: createdSubmissions,
+      submissionRecipients: [...(mainRcpt.length ? [mainRcpt] : []), ...copies.map((copy) => [copy.rcptTo])],
+      copyEmailIds: copyEmailIds as string[],
+      sendAt,
+    }
+  }
+
+  async cancelGroup(input: {
+    submissionIds: string[]
+    mainSubmissionId: string | null
+    emailId: string
+    copyEmailIds: string[]
+    draftsMailboxId: string
+    sentMailboxId: string
+  }): Promise<GroupCancelOutcome> {
+    const session = await this.discover()
+    const ids = input.submissionIds.filter((id) => isSafePathToken(id))
+    let canceled = 0
+    let sent = 0
+    let mainCanceled = input.mainSubmissionId === null
+    const notCanceled: string[] = []
+    if (ids.length) {
+      const responses = await this.callUnchecked([
+        [
+          'EmailSubmission/set',
+          { accountId: session.accountId, update: Object.fromEntries(ids.map((id) => [id, { undoStatus: 'canceled' }])) },
+          'c0',
+        ],
+      ])
+      const payload = responses[0]?.[1] ?? {}
+      const notUpdated = (payload.notUpdated as Record<string, { type?: unknown }> | undefined) ?? {}
+      const updated = (payload.updated as Record<string, unknown> | undefined) ?? {}
+      for (const id of ids) {
+        if (Object.hasOwn(updated, id)) {
+          canceled += 1
+          if (id === input.mainSubmissionId) mainCanceled = true
+          continue
+        }
+        notCanceled.push(id)
+        if (notUpdated[id]?.type === 'cannotUnsend') sent += 1
+      }
+    }
+    if (notCanceled.length && canceled === 0) {
+      if (sent === notCanceled.length) return { status: 'already-sent', notCanceled, mainCanceled: false }
+      throw new Error('The message could not be held back.')
+    }
+    if (notCanceled.length && !mainCanceled) return { status: 'partly-sent', notCanceled, mainCanceled }
+    const copies = input.copyEmailIds.filter((id) => isSafePathToken(id))
+    if (copies.length && !notCanceled.length) await this.destroyEmails(copies).catch(() => undefined)
+    const status = notCanceled.length ? 'partly-sent' : 'canceled'
+    try {
+      await this.call([
+        [
+          'Email/set',
+          {
+            accountId: session.accountId,
+            update: {
+              [input.emailId]: {
+                [`mailboxIds/${input.sentMailboxId}`]: null,
+                [`mailboxIds/${input.draftsMailboxId}`]: true,
+                'keywords/$draft': true,
+              },
+            },
+          },
+          'm0',
+        ],
+      ])
+    } catch {
+      return { status: notCanceled.length ? 'partly-sent' : 'canceled-in-sent', notCanceled, mainCanceled }
+    }
+    return { status, notCanceled, mainCanceled }
+  }
+
+  async cleanupBccCopies(now = new Date()): Promise<void> {
+    const session = await this.discover()
+    const orphanBefore = new Date(now.getTime() - ORPHAN_COPY_AGE_MS).toISOString()
+    const responses = await this.call([
+      [
+        'Email/query',
+        {
+          accountId: session.accountId,
+          filter: { operator: 'AND', conditions: [{ hasKeyword: BCC_COPY_KEYWORD }, { notKeyword: '$draft' }] },
+          limit: 100,
+        },
+        'q0',
+      ],
+      [
+        'Email/query',
+        {
+          accountId: session.accountId,
+          filter: { operator: 'AND', conditions: [{ hasKeyword: BCC_COPY_KEYWORD }, { hasKeyword: '$draft' }, { before: orphanBefore }] },
+          limit: 100,
+        },
+        'o0',
+      ],
+      [
+        'EmailSubmission/query',
+        {
+          accountId: session.accountId,
+          filter: { undoStatus: 'pending' },
+          limit: 100,
+        },
+        'p0',
+      ],
+      [
+        'EmailSubmission/get',
+        {
+          accountId: session.accountId,
+          '#ids': { resultOf: 'p0', name: 'EmailSubmission/query', path: '/ids' },
+          properties: ['id', 'emailId', 'undoStatus'],
+        },
+        'g0',
+      ],
+    ])
+    const idsOf = (callId: string): string[] =>
+      ((responses.find((r) => r[0] === 'Email/query' && r[2] === callId)?.[1]?.ids as unknown[] | undefined) ?? []).filter(
+        (id): id is string => typeof id === 'string' && isSafePathToken(id),
+      )
+    const copies = [...idsOf('q0'), ...idsOf('o0')]
+    if (!copies.length) return
+    const pending = new Set(
+      ((responses.find((r) => r[0] === 'EmailSubmission/get')?.[1]?.list as Array<{ emailId?: unknown }> | undefined) ?? [])
+        .map((item) => item.emailId)
+        .filter((id): id is string => typeof id === 'string'),
+    )
+    const pendingTotal = (responses.find((r) => r[0] === 'EmailSubmission/query')?.[1]?.ids as unknown[] | undefined)?.length ?? 0
+    if (pendingTotal >= 100) return
+    const done = copies.filter((id) => !pending.has(id))
+    if (done.length) await this.destroyEmails(done)
+  }
+
   async scheduledSends(now = new Date()): Promise<ScheduledSend[]> {
     const session = await this.discover()
     const responses = await this.call([
@@ -943,7 +1288,7 @@ export class JmapClient {
         {
           accountId: session.accountId,
           '#ids': { resultOf: 'q0', name: 'EmailSubmission/query', path: '/ids' },
-          properties: ['id', 'emailId', 'sendAt', 'undoStatus'],
+          properties: ['id', 'emailId', 'sendAt', 'undoStatus', 'envelope'],
         },
         's0',
       ],
@@ -952,7 +1297,7 @@ export class JmapClient {
         {
           accountId: session.accountId,
           '#ids': { resultOf: 's0', name: 'EmailSubmission/get', path: '/list/*/emailId' },
-          properties: ['id', 'subject', 'to'],
+          properties: ['id', 'subject', 'to', 'keywords'],
         },
         'e0',
       ],
@@ -961,21 +1306,59 @@ export class JmapClient {
     const emails = (responses.find((r) => r[0] === 'Email/get')?.[1]?.list as JmapEmailRecord[] | undefined) ?? []
     const byId = new Map(emails.filter((item) => typeof item.id === 'string').map((item) => [item.id, item]))
     const earliest = now.getTime() + SCHEDULED_MIN_LEAD_MS
-    const result: ScheduledSend[] = []
+    const groups = new Map<
+      string,
+      { main?: { submissionId: string; emailId: string; email?: JmapEmailRecord }; subs: string[]; recipients: string[][]; copies: string[]; time: number }
+    >()
     for (const item of Array.isArray(submissions) ? submissions : []) {
       const { id, emailId, sendAt, undoStatus } = item
       if (typeof id !== 'string' || !isSafePathToken(id)) continue
       if (typeof emailId !== 'string' || !isSafePathToken(emailId)) continue
       if (undoStatus !== 'pending' || typeof sendAt !== 'string') continue
       const time = Date.parse(sendAt)
-      if (!Number.isFinite(time) || time < earliest) continue
+      if (!Number.isFinite(time)) continue
       const email = byId.get(emailId)
+      const groupKeyword = Object.keys(email?.keywords ?? {}).find((key) => GROUP_KEYWORD_PATTERN.test(key))
+      const key = groupKeyword ?? `email:${emailId}`
+      const group = groups.get(key) ?? { subs: [], recipients: [], copies: [], time }
+      group.subs.push(id)
+      group.recipients.push(envelopeRecipients(item.envelope))
+      group.time = Math.min(group.time, time)
+      if (email?.keywords?.[BCC_COPY_KEYWORD]) group.copies.push(emailId)
+      else group.main = { submissionId: id, emailId, email }
+      groups.set(key, group)
+    }
+    const result: ScheduledSend[] = []
+    for (const [key, group] of groups) {
+      if (group.time < earliest) continue
+      let main = group.main
+      if (!main && key.startsWith('$sesame_group_')) {
+        const found = await this.call([
+          [
+            'Email/query',
+            { accountId: session.accountId, filter: { operator: 'AND', conditions: [{ hasKeyword: key }, { notKeyword: BCC_COPY_KEYWORD }] }, limit: 1 },
+            'q1',
+          ],
+          [
+            'Email/get',
+            { accountId: session.accountId, '#ids': { resultOf: 'q1', name: 'Email/query', path: '/ids' }, properties: ['id', 'subject', 'to'] },
+            'g1',
+          ],
+        ])
+        const email = (found.find((r) => r[0] === 'Email/get')?.[1]?.list as JmapEmailRecord[] | undefined)?.[0]
+        if (email && typeof email.id === 'string' && isSafePathToken(email.id)) main = { submissionId: group.subs[0], emailId: email.id, email }
+      }
+      if (!main) continue
       result.push({
-        submissionId: id,
-        emailId,
-        sendAt: new Date(time).toISOString(),
-        subject: typeof email?.subject === 'string' ? email.subject : '',
-        to: mapAddresses(email?.to).map((entry) => entry.email),
+        submissionId: main.submissionId,
+        mainSubmissionId: group.main?.submissionId ?? null,
+        submissionIds: group.subs,
+        submissionRecipients: group.recipients,
+        copyEmailIds: group.copies,
+        emailId: main.emailId,
+        sendAt: new Date(group.time).toISOString(),
+        subject: typeof main.email?.subject === 'string' ? main.email.subject : '',
+        to: mapAddresses(main.email?.to).map((entry) => entry.email),
       })
     }
     return result.sort((a, b) => a.sendAt.localeCompare(b.sendAt))

@@ -9,7 +9,7 @@
   import StorageView from './lib/components/StorageView.svelte'
   import Toast from './lib/components/Toast.svelte'
   import { collectContacts } from './lib/contacts'
-  import { DraftManager, formatSendTime } from './lib/drafts.svelte'
+  import { DraftManager, formatSendTime, partlyCanceledMessage } from './lib/drafts.svelte'
   import { NoticeCenter } from './lib/notices.svelte'
   import { slidingSelection } from './lib/slidingSelection'
   import { AccountApiError, MailAccountApi, type ServerMailPreferences } from './lib/accountApi'
@@ -23,7 +23,7 @@
     createDemoScheduled,
     createDemoStorage,
   } from './lib/demoData'
-  import { exportMessageToEml, exportMessagesToMbox, safeExportFilename } from './lib/export'
+  import { collectEncryptedArmor, exportMessageToEml, exportMessagesToMbox, leftOutMessage, safeExportFilename } from './lib/export'
   import {
     JmapClient,
     cleanIdentityInput,
@@ -57,11 +57,18 @@
     type ThemePreference,
   } from './lib/preferences'
   import {
-    decryptArmoredMessage,
     formatFingerprint,
     generateLocalKeyPair,
     unlockPrivateKey,
   } from './lib/pgp'
+  import { keepDecrypted, lockMessages, openSealedDraftMessage, sameEncryptedSource, readEncryptedMessage, type E2eeContext, type OpenedMessage } from './lib/e2ee'
+  import { formatPinMark, parsePinMark, type PinMarks, type PinStoreState } from './lib/keyPins'
+  import { KeySession, MAILBOX_NOT_READY_MESSAGE, type PinCarryStore } from './lib/keySession'
+  import type { MimeBody } from './lib/mime'
+  import { FileVault } from './lib/fileVault'
+  import { IdleLock } from './lib/idleLock'
+  import { lookupWkdKey } from './lib/wkd'
+  import { DEMO_CHANGED_ADDRESS, createDemoEncryption, createDemoPinApi, demoWkdLookup } from './lib/demoData'
   import { sanitizeEmailHtml } from './lib/sanitize'
   import { SessionGuard } from './lib/sessionGuard'
   import { navigateTo } from './lib/navigate'
@@ -215,8 +222,15 @@
   let newPasswordLabel = $state('')
   let keyPassphrase = $state('')
   let privateKeyInput = $state('')
+  let unlockKeyEl = $state<HTMLTextAreaElement | null>(null)
   let unlockPassphrase = $state('')
-  let unlockedPrivateKey = $state<OpenPGP.PrivateKey | null>(null)
+  let unlockedPrivateKey = $state.raw<OpenPGP.PrivateKey | null>(null)
+  let e2eeContext = $state.raw<E2eeContext | null>(null)
+  let pinState = $state<PinStoreState | 'none'>('none')
+  let pinCarry = $state(false)
+  let pinCopyHeld = $state(false)
+  let confirmPinReset = $state(false)
+  const decryptedFiles = new FileVault()
   let keyFingerprint = $state(
     isDemoMode ? '9D4A 2B11 C80E 7742 5F10 A2C9 6E33 1B88 4F8A 91C2' : '',
   )
@@ -237,7 +251,7 @@
   const searchIndex = new LocalSearchIndex()
   const guard = new SessionGuard()
   const notices = new NoticeCenter()
-  const drafts = new DraftManager({
+  const drafts: DraftManager = new DraftManager({
     client: () => jmapClient,
     mailboxIds: () => mailboxIds,
     displayName: () => displayName,
@@ -261,9 +275,139 @@
       },
     },
     afterSend: () => refreshLiveMessages(true),
+    e2ee: {
+      context: () => keySession.context,
+      isCurrent: (gen) => keySession.isCurrent(gen),
+      canSubmit: (gen) => keySession.canSubmit(gen),
+    },
   })
 
+  const pinMarks: PinMarks = {
+    read(account) {
+      try {
+        return parsePinMark(window.localStorage.getItem(`sesame-mail:pin-seq:${account}`))
+      } catch {
+        return parsePinMark(null)
+      }
+    },
+    write(account, mark) {
+      try {
+        window.localStorage.setItem(`sesame-mail:pin-seq:${account}`, formatPinMark(mark))
+      } catch {
+        return
+      }
+    },
+  }
+  const pinCarries: PinCarryStore = {
+    read: (account) => window.localStorage.getItem(`sesame-mail:pin-carry:${account}`),
+    write: (account, sealed) => window.localStorage.setItem(`sesame-mail:pin-carry:${account}`, sealed),
+    clear: (account) => window.localStorage.removeItem(`sesame-mail:pin-carry:${account}`),
+  }
+  const demoPinApi = isDemoMode ? createDemoPinApi() : null
+  const keySession: KeySession = new KeySession({
+    pinApi: () => accountApi ?? demoPinApi,
+    marks: pinMarks,
+    carries: pinCarries,
+    published: fetchPublishedFingerprint,
+    lookup: (address, signal) => {
+      const baseUrl = runtime.accountApiUrl
+      return isDemoMode || !baseUrl ? demoWkdLookup(address) : lookupWkdKey(baseUrl, address, { signal })
+    },
+    ownAddresses,
+    drafts,
+    clearDecrypted,
+    changed: syncKeySession,
+    preview: isDemoMode,
+  })
+
+  async function fetchPublishedFingerprint(): Promise<string | null> {
+    const api = accountApi
+    if (!api) throw new Error(MAILBOX_NOT_READY_MESSAGE)
+    const gen = guard.snapshot()
+    const fingerprint = (await api.getMailbox()).pgpFingerprint ?? null
+    if (fingerprint && guard.isCurrent(gen) && api === accountApi) {
+      keyFingerprint = formatFingerprint(fingerprint)
+      keyPublished = true
+    }
+    return fingerprint
+  }
+
+  function syncKeySession(): void {
+    const open = keySession.phase === 'open'
+    unlockedPrivateKey = open ? keySession.key : null
+    e2eeContext = open ? keySession.context : null
+    pinState = keySession.pinState
+    pinCarry = keySession.carryPending
+    pinCopyHeld = keySession.holdsCopy
+    confirmPinReset = false
+    drafts.refreshAll()
+  }
+
+  async function activateKey(unlocked: OpenPGP.PrivateKey, account: string): Promise<'open' | 'superseded' | 'failed'> {
+    const gen = guard.snapshot()
+    try {
+      return await keySession.activate(unlocked, { account })
+    } catch (err) {
+      if (!guard.isCurrent(gen)) return 'superseded'
+      notices.showError(err instanceof Error ? err.message : 'Your key could not be unlocked.')
+      return 'failed'
+    }
+  }
+
+  async function retryPins(): Promise<void> {
+    const gen = guard.snapshot()
+    try {
+      await keySession.retry()
+    } catch (err) {
+      if (guard.isCurrent(gen)) notices.showError(err instanceof Error ? err.message : 'Saved keys could not be moved.')
+    }
+  }
+
+  async function startPinsOver(): Promise<void> {
+    confirmPinReset = false
+    const gen = guard.snapshot()
+    try {
+      await keySession.startOver()
+    } catch (err) {
+      if (guard.isCurrent(gen)) notices.showError(err instanceof Error ? err.message : 'Saved keys could not be reset.')
+    }
+  }
+
+  async function useServerPins(): Promise<void> {
+    const gen = guard.snapshot()
+    try {
+      await keySession.acceptServerCopy()
+    } catch (err) {
+      if (guard.isCurrent(gen)) notices.showError(err instanceof Error ? err.message : 'Saved keys could not be loaded.')
+    }
+  }
+
+  function clearDecrypted(): void {
+    decryptedFiles.clear()
+    messages = lockMessages(messages)
+  }
+
+  async function lockKey(): Promise<void> {
+    if (!(await keySession.lock())) return
+    showSecurityDetail = false
+    notices.show('Key locked.')
+  }
+
+  const NEW_KEY_NOT_UNLOCKED_MESSAGE = "Your new key is published but couldn't be unlocked here. Unlock it in Settings with the backup that downloaded."
   const resolvedTheme = $derived(resolveTheme(preferences.theme, prefersDark))
+  const pinNote = $derived(
+    pinState === 'rollback'
+      ? confirmPinReset
+        ? 'Keys saved after the server copy will be lost, and the next key for those people will be trusted without asking.'
+        : 'The saved keys on the server are older than the last copy this browser saw, so end-to-end encryption is off.'
+      : pinState === 'unreadable' && pinCarry
+        ? "Saved keys from your previous key haven't moved to this key yet, so end-to-end encryption is off."
+        : pinState === 'unreadable'
+        ? confirmPinReset
+          ? 'Your saved keys will be lost, and the next key for each person will be trusted without asking.'
+          : "Saved keys can't be read with this key, so end-to-end encryption is off."
+        : 'Saved keys could not be loaded, so end-to-end encryption is off.',
+  )
   const storageText = $derived(formatStorage(usedBytes, quotaBytes))
 
   $effect(() => {
@@ -385,6 +529,12 @@
     if (!navOpen) return
     navOpen = false
     navToggleEl?.focus()
+  }
+
+  async function openUnlock(): Promise<void> {
+    openSettings('encryption')
+    await tick()
+    unlockKeyEl?.focus()
   }
 
   async function openSettingsFromMenu(): Promise<void> {
@@ -547,7 +697,7 @@
   )
 
   const sanitizedBody = $derived.by(() => {
-    if (!selectedMessage?.htmlBody || selectedMessage.pgpArmor) return null
+    if (!selectedMessage?.htmlBody || !selectedMessage.security.decrypted) return null
     return sanitizeEmailHtml(selectedMessage.htmlBody)
   })
 
@@ -739,31 +889,37 @@
     }
     claimBusy = true
     claimError = ''
+    const api = accountApi
+    const gen = guard.snapshot()
     let mailboxActivated = false
     let keyNotice = ''
     try {
-      const activated = await accountApi.activateMailbox(localPart)
+      const activated = await api.activateMailbox(localPart)
+      if (!guard.isCurrent(gen)) return
       mailboxActivated = true
       if (passphrase.length >= 12) {
         try {
           const pair = await generateLocalKeyPair('Sesame Mail', activated.primaryAddress, passphrase)
           const unlocked = await unlockPrivateKey(pair.privateKeyArmored, passphrase)
+          if (!guard.isCurrent(gen)) return
           downloadFile(pair.privateKeyArmored, 'sesame-mail-private-key.asc', 'application/pgp-keys')
-          unlockedPrivateKey = unlocked
+          await api.registerPublicKey(pair.publicKeyArmored)
+          if (!guard.isCurrent(gen)) return
           keyFingerprint = formatFingerprint(pair.fingerprint)
-          keyPublished = false
-          await accountApi.registerPublicKey(pair.publicKeyArmored)
           keyPublished = true
+          void activateKey(unlocked, activated.primaryAddress)
         } catch (keyErr) {
+          if (!guard.isCurrent(gen)) return
           keyNotice =
             keyErr instanceof Error
               ? `Mailbox created, but OpenPGP key setup did not finish: ${keyErr.message}`
-              : 'Mailbox created, but OpenPGP key setup did not finish. Publish your key in Settings under Encryption.'
+              : 'Mailbox created, but OpenPGP key setup did not finish. Create a key in Settings under Encryption.'
         }
       }
       await hydrateLiveWorkspace(session)
       if (keyNotice) notices.showError(keyNotice)
     } catch (err) {
+      if (!guard.isCurrent(gen)) return
       if (mailboxActivated) {
         needsMailboxActivation = false
         notices.showError(err instanceof Error ? err.message : 'Mailbox created, but sync is pending.')
@@ -810,7 +966,7 @@
     cancelingScheduled = []
     scheduledLoadSeq += 1
     selectedId = ''
-    unlockedPrivateKey = null
+    keySession.close()
     keyFingerprint = ''
     keyPublished = false
     claimPassphrase = ''
@@ -842,9 +998,14 @@
 
   function selectMessage(msg: MailMessage): void {
     if (msg.mailbox === 'drafts') {
-      drafts.openExisting(msg)
+      if (msg.pgpArmor || msg.pgpBlobId) void openSealedDraft(msg)
+      else drafts.openExisting(msg)
       return
     }
+    showMessage(msg)
+  }
+
+  function showMessage(msg: MailMessage): void {
     selectedId = msg.id
     messageOpen = true
     showSecurityDetail = false
@@ -1046,22 +1207,37 @@
   async function handleGenerateKey(event: SubmitEvent): Promise<void> {
     event.preventDefault()
     const gen = guard.snapshot()
+    const account = isDemoMode ? DEMO_ACCOUNT_ADDRESS : accountAddress
+    if (!account) {
+      notices.showError(MAILBOX_NOT_READY_MESSAGE)
+      return
+    }
     try {
-      const targetEmail = accountAddress || DEMO_ACCOUNT_ADDRESS
-      const pair = await generateLocalKeyPair('Sesame Mail', targetEmail, keyPassphrase)
+      const pair = await generateLocalKeyPair('Sesame Mail', account, keyPassphrase)
       const unlocked = await unlockPrivateKey(pair.privateKeyArmored, keyPassphrase)
       if (!guard.isCurrent(gen)) return
-      unlockedPrivateKey = unlocked
       downloadFile(pair.privateKeyArmored, 'sesame-mail-private-key.asc', 'application/pgp-keys')
-      keyFingerprint = formatFingerprint(pair.fingerprint)
-      keyPublished = false
       keyPassphrase = ''
-      if (accountApi) {
-        await accountApi.registerPublicKey(pair.publicKeyArmored)
+      const api = accountApi
+      if (api) {
+        await keySession.stageSwitch(unlocked)
         if (!guard.isCurrent(gen)) return
+        await api.registerPublicKey(pair.publicKeyArmored)
+        if (!guard.isCurrent(gen)) return
+        keyFingerprint = formatFingerprint(pair.fingerprint)
         keyPublished = true
-        notices.show('Your key is ready. The private key backup has downloaded and the public key is published.')
+        const result = await activateKey(unlocked, account)
+        if (!guard.isCurrent(gen)) return
+        if (result === 'failed') {
+          await keySession.lock()
+          await keySession.stageSwitch(unlocked)
+          if (guard.isCurrent(gen)) notices.showError(NEW_KEY_NOT_UNLOCKED_MESSAGE)
+          return
+        }
+        if (result === 'open') notices.show('Your key is ready. The private key backup has downloaded and the public key is published.')
       } else {
+        keyFingerprint = formatFingerprint(pair.fingerprint)
+        void activateKey(unlocked, account)
         notices.show('Keypair generated and private key backup downloaded locally (preview only).')
       }
     } catch (err) {
@@ -1076,47 +1252,119 @@
     try {
       const unlocked = await unlockPrivateKey(privateKeyInput, unlockPassphrase)
       if (!guard.isCurrent(gen)) return
-      unlockedPrivateKey = unlocked
+      if ((await activateKey(unlocked, isDemoMode ? DEMO_ACCOUNT_ADDRESS : accountAddress)) !== 'open') return
+      if (!guard.isCurrent(gen)) return
       privateKeyInput = ''
       unlockPassphrase = ''
-      notices.show('Private key unlocked in memory for this session.')
+      notices.show('Your key is unlocked. It locks after 15 minutes without use.')
     } catch (err) {
       if (!guard.isCurrent(gen)) return
       notices.showError(err instanceof Error ? err.message : 'Unable to unlock private key.')
     }
   }
 
-  async function decryptSelectedMessage(): Promise<void> {
-    if (!selectedMessage?.pgpArmor || !unlockedPrivateKey) {
-      notices.showError('Unlock your OpenPGP private key in Settings under Encryption first.')
-      return
+  function ownAddresses(): Set<string> {
+    return new Set([accountAddress, ...fromOptions].filter(Boolean).map((item) => item.toLowerCase()))
+  }
+
+  async function downloadArmor(message: MailMessage): Promise<{ context: E2eeContext; armored: string } | null> {
+    const context = e2eeContext
+    if (!context) {
+      notices.showError('Unlock your key in Settings under Encryption first.')
+      return null
     }
+    const armored = message.pgpArmor ?? (message.pgpBlobId && jmapClient ? await jmapClient.downloadEncrypted(message.pgpBlobId) : null)
+    if (e2eeContext?.gen !== context.gen) return null
+    if (!armored) {
+      notices.showError('The encrypted message could not be downloaded.')
+      return null
+    }
+    return { context, armored }
+  }
+
+  async function openEncrypted(message: MailMessage): Promise<{ opened: OpenedMessage; body: MimeBody } | null> {
+    const found = await downloadArmor(message)
+    if (!found) return null
+    const { context, armored } = found
+    return readEncryptedMessage(context, armored, message.from.email, ownAddresses(), () => e2eeContext?.gen === context.gen)
+  }
+
+  async function decryptSelectedMessage(): Promise<void> {
+    const message = selectedMessage
+    if (!message || !(message.pgpArmor || message.pgpBlobId)) return
     const gen = guard.snapshot()
-    const targetId = selectedMessage.id
+    const keyGen = e2eeContext?.gen
+    const targetId = message.id
     try {
-      const decrypted = await decryptArmoredMessage(selectedMessage.pgpArmor, unlockedPrivateKey)
-      if (!guard.isCurrent(gen)) return
+      const read = await openEncrypted(message)
+      if (!read || !guard.isCurrent(gen) || e2eeContext?.gen !== keyGen) return
+      const current = messages.find((item) => item.id === targetId)
+      if (!current || !sameEncryptedSource(current, message)) return
+      const { opened, body } = read
+      decryptedFiles.dropPrefix(`${targetId}:`)
+      const files = body.attachments.map((att, index) => {
+        const id = `${targetId}:${index}`
+        decryptedFiles.set(id, att.bytes)
+        return { id, name: att.name, type: att.type, size: att.bytes.byteLength }
+      })
       messages = messages.map((item) =>
         item.id === targetId
           ? {
               ...item,
-              textBody: decrypted.plaintext,
-              preview: decrypted.plaintext.slice(0, 120),
+              textBody: body.text,
+              htmlBody: body.html || undefined,
+              preview: body.text.slice(0, 120),
+              decryptedAttachments: files.length ? files : undefined,
               security: {
-                encrypted: decrypted.encrypted,
+                encrypted: true,
                 decrypted: true,
-                signed: decrypted.signed,
-                verified: decrypted.verified,
-                keyFingerprint: decrypted.keyFingerprint,
+                signed: opened.signed,
+                verified: opened.verified,
+                keyFingerprint: opened.fingerprint ? formatFingerprint(opened.fingerprint) : undefined,
+                keyChanged: opened.sender?.status === 'changed',
               },
             }
           : item,
       )
-      notices.show('Message decrypted locally.')
     } catch (err) {
       if (!guard.isCurrent(gen)) return
-      notices.showError(err instanceof Error ? err.message : 'Decryption failed.')
+      notices.showError(err instanceof Error && /key|decrypt/i.test(err.message) ? 'This message could not be decrypted with your key.' : 'Decryption failed.')
     }
+  }
+
+  async function openSealedDraft(message: MailMessage): Promise<void> {
+    const gen = guard.snapshot()
+    const keyGen = e2eeContext?.gen
+    try {
+      const found = await downloadArmor(message)
+      if (!found || !guard.isCurrent(gen)) return
+      const { context, armored } = found
+      const result = await openSealedDraftMessage(context, armored, () => e2eeContext?.gen === context.gen)
+      if (!result || !guard.isCurrent(gen) || e2eeContext?.gen !== keyGen) return
+      if (result.kind === 'draft') {
+        drafts.openSealed(message, result.draft)
+        return
+      }
+      if (result.kind === 'own-message') {
+        showMessage(message)
+        notices.show("This message can't be edited. Copy its text into a new message to send it again.")
+        return
+      }
+      notices.showError("This draft isn't signed by your key, so it wasn't opened.")
+    } catch {
+      if (guard.isCurrent(gen)) notices.showError('This draft could not be decrypted with your key.')
+    }
+  }
+
+  function saveDecryptedFile(id: string, name: string, type: string): void {
+    const data = decryptedFiles.get(id)
+    if (!data) return
+    const url = URL.createObjectURL(new Blob([data as BlobPart], { type: type || 'application/octet-stream' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = name
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
   async function handleSaveIdentity(event: SubmitEvent): Promise<void> {
@@ -1164,17 +1412,31 @@
     }
   }
 
-  function exportSelectedEml(): void {
-    if (!selectedMessage) return
-    downloadFile(
-      exportMessageToEml(selectedMessage),
-      safeExportFilename(selectedMessage.subject, 'eml'),
-      'message/rfc822',
-    )
+  function encryptedArmor(list: MailMessage[]): ReturnType<typeof collectEncryptedArmor> {
+    const client = jmapClient
+    return collectEncryptedArmor(list, (blobId) => (client ? client.downloadEncrypted(blobId) : Promise.resolve(null)))
   }
 
-  function exportAllMbox(): void {
-    downloadFile(exportMessagesToMbox(messages), 'sesame-mail.mbox', 'application/mbox')
+  async function exportSelectedEml(): Promise<void> {
+    const message = selectedMessage
+    if (!message) return
+    const gen = guard.snapshot()
+    const { armor, missing } = await encryptedArmor([message])
+    if (!guard.isCurrent(gen)) return
+    if (missing.size) {
+      notices.showError("Couldn't download the encrypted message.")
+      return
+    }
+    downloadFile(exportMessageToEml(message, armor), safeExportFilename(message.subject, 'eml'), 'message/rfc822')
+  }
+
+  async function exportAllMbox(): Promise<void> {
+    const list = messages
+    const gen = guard.snapshot()
+    const { armor, missing } = await encryptedArmor(list)
+    if (!guard.isCurrent(gen)) return
+    downloadFile(exportMessagesToMbox(list.filter((item) => !missing.has(item.id)), armor), 'sesame-mail.mbox', 'application/mbox')
+    if (missing.size) notices.showError(leftOutMessage(missing.size))
   }
 
   async function refreshLiveMessages(quiet = false): Promise<void> {
@@ -1184,7 +1446,11 @@
       const refreshed = await jmapClient.fetchMessages()
       if (!guard.isCurrent(gen)) return
       mailboxIds = refreshed.mailboxIds
-      messages = refreshed.messages
+      const known = new Map(messages.map((item) => [item.id, item]))
+      messages = refreshed.messages.map((item) => {
+        return e2eeContext ? keepDecrypted(known.get(item.id), item) : item
+      })
+      void jmapClient.cleanupBccCopies().catch(() => undefined)
       if (!messages.some((m) => m.id === selectedId)) {
         selectedId = refreshed.messages[0]?.id ?? ''
       }
@@ -1219,16 +1485,21 @@
     const gen = guard.snapshot()
     cancelingScheduled = [...cancelingScheduled, item.submissionId]
     try {
-      const outcome = await client.cancelSubmission({
-        submissionId: item.submissionId,
+      const outcome = await client.cancelGroup({
+        submissionIds: item.submissionIds,
+        mainSubmissionId: item.mainSubmissionId,
         emailId: item.emailId,
+        copyEmailIds: item.copyEmailIds,
         draftsMailboxId: mailboxIds.drafts,
         sentMailboxId: mailboxIds.sent,
       })
       if (!guard.isCurrent(gen)) return
       scheduled = scheduled.filter((entry) => entry.submissionId !== item.submissionId)
-      if (outcome === 'already-sent') notices.show('Already sent.')
-      else if (outcome === 'canceled-in-sent') notices.show('Canceled. The message is in Sent.')
+      if (outcome.status === 'already-sent') notices.show('Already sent.')
+      else if (outcome.status === 'partly-sent') {
+        notices.showError(partlyCanceledMessage(outcome.notCanceled.flatMap((id) => item.submissionRecipients[item.submissionIds.indexOf(id)] ?? [])))
+      }
+      else if (outcome.status === 'canceled-in-sent') notices.show('Canceled. The message is in Sent.')
       else notices.show('Moved to Drafts.')
       await refreshLiveMessages(true)
     } catch (err) {
@@ -1272,6 +1543,15 @@
       }
     }
     window.addEventListener('keydown', onKeyDown)
+    const idleLock = new IdleLock({ isActive: () => keySession.phase !== 'locked', onLock: () => void lockKey() })
+    const stopIdleLock = idleLock.start(window)
+    if (isDemoMode) {
+      void createDemoEncryption().then(async (demo) => {
+        messages = [demo.message, ...messages]
+        await activateKey(demo.ownKey, DEMO_ACCOUNT_ADDRESS)
+        await keySession.context?.pins.pin(DEMO_CHANGED_ADDRESS, demo.oldChangedFingerprint, undefined)
+      }).catch(() => undefined)
+    }
     const darkQuery =
       typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null
     function onSchemeChange(event: MediaQueryListEvent): void {
@@ -1312,6 +1592,7 @@
     return () => {
       window.removeEventListener('beforeunload', onBeforeUnload)
       window.removeEventListener('keydown', onKeyDown)
+      stopIdleLock()
       darkQuery?.removeEventListener('change', onSchemeChange)
       wideQuery?.removeEventListener('change', onWidthChange)
     }
@@ -1450,6 +1731,8 @@
       onThemeChange={setTheme}
       onOpenSettings={() => void openSettingsFromMenu()}
       onSignOut={session ? signOut : undefined}
+      onLockKey={unlockedPrivateKey ? () => void lockKey() : undefined}
+      onUnlockKey={!unlockedPrivateKey && keyFingerprint && (keyPublished || isDemoMode) ? () => void openUnlock() : undefined}
     />
   {/snippet}
 
@@ -1840,26 +2123,37 @@
               </div>
 
               {#if showSecurityDetail && selectedMessage.security.encrypted && selectedMessage.security.decrypted}
-                <div class="inset-panel security-detail">
-                  <span>
-                    {selectedMessage.security.verified ? 'Encrypted and signed' : 'Encrypted message'}
+                <div class="inset-panel security-detail" data-verified={selectedMessage.security.verified}>
+                  <span class="security-line">
+                    {#if selectedMessage.security.verified}
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 5 5 9-10" /></svg>
+                      Body encrypted and signed by {selectedMessage.from.email}
+                    {:else if selectedMessage.security.keyChanged}
+                      Encrypted. The sender's key changed, so the signature is not checked.
+                    {:else if selectedMessage.security.signed}
+                      Encrypted. The signature could not be checked.
+                    {:else}
+                      Encrypted. Not signed.
+                    {/if}
                   </span>
-                  {#if selectedMessage.security.keyFingerprint}
+                  {#if selectedMessage.security.verified && selectedMessage.security.keyFingerprint}
                     <code>{selectedMessage.security.keyFingerprint}</code>
                   {/if}
                 </div>
               {/if}
 
-              {#if selectedMessage.pgpArmor && !selectedMessage.security.decrypted}
+              {#if (selectedMessage.pgpArmor || selectedMessage.pgpBlobId) && !selectedMessage.security.decrypted}
                 <div class="inset-panel image-notice">
                   <span>This message is encrypted.</span>
-                  <button
-                    type="button"
-                    class="inline-action"
-                    onclick={() => void decryptSelectedMessage()}
-                  >
-                    Decrypt
-                  </button>
+                  {#if unlockedPrivateKey}
+                    <button
+                      type="button"
+                      class="inline-action"
+                      onclick={() => void decryptSelectedMessage()}
+                    >
+                      Decrypt
+                    </button>
+                  {/if}
                 </div>
               {/if}
 
@@ -1898,8 +2192,13 @@
               {/if}
 
               <div class="reading-body">
-                {#if selectedMessage.pgpArmor && !selectedMessage.security.decrypted}
-                  <p>Unlock your private key in Settings under Encryption to decrypt this message.</p>
+                {#if (selectedMessage.pgpArmor || selectedMessage.pgpBlobId) && !selectedMessage.security.decrypted}
+                  {#if !unlockedPrivateKey}
+                    <p>
+                      Unlock your key in <button type="button" class="text-link" onclick={() => void openUnlock()}>Settings under Encryption</button> to read
+                      this message.
+                    </p>
+                  {/if}
                 {:else if sanitizedBody}
                   <SanitizedNodes
                     nodes={sanitizedBody.nodes}
@@ -1911,6 +2210,18 @@
                   {/each}
                 {/if}
               </div>
+
+              {#if selectedMessage.decryptedAttachments?.length}
+                <ul class="decrypted-files" aria-label="Attachments">
+                  {#each selectedMessage.decryptedAttachments as file (file.id)}
+                    <li>
+                      <span class="decrypted-file-name">{file.name}</span>
+                      <span class="decrypted-file-size">{formatBytes(file.size)}</span>
+                      <button type="button" class="inline-action" onclick={() => saveDecryptedFile(file.id, file.name, file.type)}>Save</button>
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
 
               {#if inlineDraft}
                 <div class="inline-reply">
@@ -2246,6 +2557,15 @@
                     </p>
                   </div>
                 </div>
+                {#if keyPublished}
+                  <div class="list-row">
+                    <p class="row-note">
+                      {unlockedPrivateKey || pinCopyHeld
+                        ? "Mail sent to your current key won't open with a new key."
+                        : "Unlock your current key first so your saved keys move to a new key. Mail sent to your current key won't open with it."}
+                    </p>
+                  </div>
+                {/if}
                 <form class="inline-form" onsubmit={(e) => void handleGenerateKey(e)}>
                   <input
                     type="password"
@@ -2260,33 +2580,72 @@
                 </form>
               </div>
 
-              <h3 class="section-label">Unlock your key on this device</h3>
+              <h3 class="section-label">{unlockedPrivateKey ? 'Your key on this device' : 'Unlock your key on this device'}</h3>
               <div class="surface-list">
-                <div class="list-row">
-                  <p class="row-note">
-                    {unlockedPrivateKey ? 'Your key is unlocked until you close this tab.' : 'Your key is locked. Paste your private key to read encrypted mail.'}
-                  </p>
-                </div>
-                <form class="inline-form" onsubmit={(e) => void handleUnlockPrivateKey(e)}>
-                  <textarea
-                    bind:value={privateKeyInput}
-                    rows={3}
-                    placeholder="Paste armored private key"
-                    aria-label="Armored private key"
-                    autocomplete="off"
-                    spellcheck="false"
-                    required
-                  ></textarea>
-                  <input
-                    type="password"
-                    bind:value={unlockPassphrase}
-                    placeholder="Key passphrase"
-                    aria-label="Unlock passphrase"
-                    autocomplete="off"
-                    required
-                  />
-                  <button type="submit" class="secondary-button">Unlock</button>
-                </form>
+                {#if unlockedPrivateKey}
+                  <div class="list-row">
+                    <div>
+                      <div class="row-title">Unlocked</div>
+                      <p class="row-note">It locks after 15 minutes without use.</p>
+                    </div>
+                    <div class="row-actions">
+                      <button type="button" class="secondary-button" onclick={() => void lockKey()}>Lock key</button>
+                    </div>
+                  </div>
+                  {#if pinState === 'error' || pinState === 'rollback' || pinState === 'unreadable'}
+                    <div class="list-row">
+                      <div>
+                        <div class="row-title">Saved keys</div>
+                        <p class="row-note">{pinNote}</p>
+                      </div>
+                      <div class="row-actions">
+                        {#if pinState === 'error' || pinCarry}
+                          <button type="button" class="secondary-button" onclick={() => void retryPins()}>Try again</button>
+                        {:else if !confirmPinReset}
+                          <button type="button" class="secondary-button" onclick={() => (confirmPinReset = true)}>
+                            {pinState === 'rollback' ? 'Use the server copy' : 'Start a new list'}
+                          </button>
+                        {:else}
+                          <button type="button" class="secondary-button" onclick={() => (confirmPinReset = false)}>Cancel</button>
+                          <button
+                            type="button"
+                            class="primary-button"
+                            onclick={() => {
+                              confirmPinReset = false
+                              if (pinState === 'rollback') void useServerPins()
+                              else void startPinsOver()
+                            }}>{pinState === 'rollback' ? 'Use it' : 'Start over'}</button
+                          >
+                        {/if}
+                      </div>
+                    </div>
+                  {/if}
+                {:else}
+                  <div class="list-row">
+                    <p class="row-note">Your key is locked. Paste your private key to read and send encrypted mail.</p>
+                  </div>
+                  <form class="inline-form" onsubmit={(e) => void handleUnlockPrivateKey(e)}>
+                    <textarea
+                      bind:this={unlockKeyEl}
+                      bind:value={privateKeyInput}
+                      rows={3}
+                      placeholder="Paste armored private key"
+                      aria-label="Armored private key"
+                      autocomplete="off"
+                      spellcheck="false"
+                      required
+                    ></textarea>
+                    <input
+                      type="password"
+                      bind:value={unlockPassphrase}
+                      placeholder="Key passphrase"
+                      aria-label="Unlock passphrase"
+                      autocomplete="off"
+                      required
+                    />
+                    <button type="submit" class="secondary-button">Unlock</button>
+                  </form>
+                {/if}
               </div>
             {:else if settingsSection === 'apps'}
               <h2 class="settings-title">Mail apps</h2>

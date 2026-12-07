@@ -43,9 +43,43 @@ function formatMboxCtime(raw: string): string {
   return `${days[d.getUTCDay()]} ${months[d.getUTCMonth()]} ${dom} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())} ${d.getUTCFullYear()}`
 }
 
-export function exportMessageToEml(msg: MailMessage): string {
+export type ArmorLookup = ReadonlyMap<string, string>
+
+export interface CollectedArmor {
+  armor: ArmorLookup
+  missing: ReadonlySet<string>
+}
+
+export async function collectEncryptedArmor(
+  messages: MailMessage[],
+  download: (blobId: string) => Promise<string | null>,
+): Promise<CollectedArmor> {
+  const armor = new Map<string, string>()
+  const missing = new Set<string>()
+  for (const message of messages) {
+    if (message.pgpArmor || !message.pgpBlobId) continue
+    const armored = await download(message.pgpBlobId).catch(() => null)
+    if (armored) armor.set(message.id, armored)
+    else missing.add(message.id)
+  }
+  return { armor, missing }
+}
+
+export function leftOutMessage(count: number): string {
+  return count === 1
+    ? "1 encrypted message couldn't be downloaded, so it was left out."
+    : `${count} encrypted messages couldn't be downloaded, so they were left out.`
+}
+
+function exportBody(msg: MailMessage, armor?: ArmorLookup): string {
+  if (msg.pgpArmor) return msg.pgpArmor
+  if (msg.pgpBlobId) return armor?.get(msg.id) ?? ''
+  return msg.textBody
+}
+
+export function exportMessageToEml(msg: MailMessage, armor?: ArmorLookup): string {
   const toHeader = msg.to.map((r) => formatAddress(r.name, r.email)).join(', ')
-  const body = (msg.pgpArmor ?? msg.textBody).replace(/\r\n|\r|\n/g, '\r\n')
+  const body = exportBody(msg, armor).replace(/\r\n|\r|\n/g, '\r\n')
   const headers = [
     `From: ${formatAddress(msg.from.name, msg.from.email)}`,
     `To: ${toHeader}`,
@@ -58,11 +92,11 @@ export function exportMessageToEml(msg: MailMessage): string {
   return `${headers.join('\r\n')}\r\n\r\n${body}\r\n`
 }
 
-export function exportMessagesToMbox(messages: MailMessage[]): string {
+export function exportMessagesToMbox(messages: MailMessage[], armor?: ArmorLookup): string {
   const chunks: string[] = []
   for (const msg of messages) {
     const sender = sanitizeAddressEmail(msg.from.email) || 'MAILER-DAEMON'
-    const raw = exportMessageToEml(msg)
+    const raw = exportMessageToEml(msg, armor)
     const escaped = raw
       .split(/\r\n|\r|\n/)
       .map((line) => (/^>*From /.test(line) ? `>${line}` : line))

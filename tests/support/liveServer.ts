@@ -27,6 +27,7 @@ export class FakeServer {
   canceled: string[] = []
   scheduled: Array<{ id: string; emailId: string; sendAt: string; subject: string; to: string }> = []
   holdCancel = false
+  messages: Array<Record<string, unknown>> = []
   heldCancels: Array<() => void> = []
   private nextId = 1
 
@@ -114,8 +115,8 @@ export class FakeServer {
             },
             'm0',
           ],
-          ['Email/query', { ids: [] }, 'q0'],
-          ['Email/get', { list: [] }, 'e0'],
+          ['Email/query', { ids: this.messages.map((item) => item.id) }, 'q0'],
+          ['Email/get', { list: this.messages }, 'e0'],
         ],
       })
     }
