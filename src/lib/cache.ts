@@ -33,6 +33,7 @@ export interface CacheDb {
   read(names: string[]): Promise<Map<string, SealedRecord>>
   commit(puts: Map<string, SealedRecord>, deletes: string[]): Promise<void>
   clearRecords(): Promise<void>
+  clearMail(): Promise<void>
   close(): void
 }
 
@@ -161,6 +162,10 @@ function stripBody(message: MailMessage): MailMessage {
   delete meta.pgpArmor
   delete meta.decryptedAttachments
   return meta
+}
+
+function lockedMetadata(message: MailMessage): MailMessage {
+  return { ...stripBody(message), preview: 'Encrypted message', security: { encrypted: false, decrypted: false, signed: false, verified: false } }
 }
 
 function bodyOf(message: MailMessage): BodyRecord | null {
@@ -298,14 +303,12 @@ export class MailCache implements SyncPersistence {
     const bodyDeletes = new Set<string>()
     for (const message of input.upserts) {
       const index = segmentOf(message.id)
+      touched.add(index)
       if (holdsDecryptedText(message)) {
-        if (this.segments[index].has(message.id)) continue
-        this.segments[index].set(message.id, { ...stripBody(message), preview: '', security: { encrypted: false, decrypted: false, signed: false, verified: false } })
-        touched.add(index)
+        this.segments[index].set(message.id, lockedMetadata(message))
         continue
       }
       this.segments[index].set(message.id, stripBody(message))
-      touched.add(index)
       const body = bodyOf(message)
       if (body) {
         bodyPuts.set(message.id, body)
@@ -365,6 +368,25 @@ export class MailCache implements SyncPersistence {
 
   setMailboxesBaseline(mailboxes: JmapMailboxRecord[]): void {
     this.snapshotMailboxes = mailboxes
+  }
+
+  reload(): Promise<SyncSnapshot | null> {
+    const run = this.chain.then(async () => {
+      this.requireKeys()
+      for (const segment of this.segments) segment.clear()
+      this.bodyIndex.clear()
+      const snapshot = await load(this, this.db, this.segments, this.bodyIndex)
+      this.requireKeys()
+      if (!snapshot) {
+        for (const segment of this.segments) segment.clear()
+        this.bodyIndex.clear()
+        await this.db.clearMail()
+      }
+      this.setMailboxesBaseline(snapshot?.mailboxes ?? [])
+      return snapshot
+    })
+    this.chain = run.catch(() => undefined)
+    return run
   }
 
   private evict(): string[] {
@@ -453,7 +475,6 @@ async function prepare(db: CacheDb, input: OpenCacheInput): Promise<MailCache> {
   if (fresh) return cache
   const snapshot = await load(cache, db, segments, bodyIndex)
   if (!snapshot) {
-    await db.clearRecords()
     for (const segment of segments) segment.clear()
     bodyIndex.clear()
     return new MailCache({ db, keys, segments, bodyIndex, snapshot: null, budget: input.budget ?? BODY_BUDGET_BYTES })
@@ -591,6 +612,11 @@ function indexedDbCache(db: IDBDatabase): CacheDb {
       const tx = db.transaction([RECORDS, META], 'readwrite')
       tx.objectStore(RECORDS).clear()
       tx.objectStore(META).clear()
+      await done(tx)
+    },
+    async clearMail() {
+      const tx = db.transaction(RECORDS, 'readwrite')
+      tx.objectStore(RECORDS).clear()
       await done(tx)
     },
     close() {

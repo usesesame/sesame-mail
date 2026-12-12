@@ -610,6 +610,10 @@ export class JmapClient {
     this.fetchImpl = fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
   }
 
+  get accountId(): string | null {
+    return this.session?.accountId ?? null
+  }
+
   async discover(): Promise<JmapSession> {
     if (this.session) return this.session
     const fetcher = this.fetchImpl

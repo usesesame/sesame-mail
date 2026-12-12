@@ -112,6 +112,9 @@ describe('state change filter', () => {
     expect(stateChangeTouchesMail('{"@type":"Other","changed":{"b":{"Email":"x"}}}')).toBe(false)
     expect(stateChangeTouchesMail('{"@type":"StateChange","changed":{"b":{"Email":7}}}')).toBe(false)
     expect(stateChangeTouchesMail('{"@type":"StateChange","changed":"x"}')).toBe(false)
+    expect(stateChangeTouchesMail('{"@type":"StateChange","changed":{"other":{"Email":"x"}}}', 'b')).toBe(false)
+    expect(stateChangeTouchesMail('{"@type":"StateChange","changed":{"other":{"Email":"x"},"b":{"Email":"y"}}}', 'b')).toBe(true)
+    expect(stateChangeTouchesMail('{"@type":"StateChange","changed":{"__proto__":{"Email":"x"}}}', '__proto__')).toBe(true)
   })
 })
 

@@ -58,6 +58,7 @@ export class MailWorkspace {
       onChange: () => this.scheduleDelta(),
       onAuthFailure: () => this.sessionEnded(gen),
       onStatus: this.options.onPushStatus,
+      accountId: () => client.accountId,
       visible: this.options.visible,
       timers: this.options.timers,
     })
@@ -125,7 +126,13 @@ export class MailWorkspace {
       name,
       () => {
         if (cacheGen !== this.cacheGeneration || !cache.isOpen || this.sync !== sync) return
-        void sync.attachPersistence(cache, cache.snapshot).catch(() => undefined)
+        void cache
+          .reload()
+          .then((snapshot) => {
+            if (cacheGen !== this.cacheGeneration || !cache.isOpen || this.sync !== sync) return
+            return sync.attachPersistence(cache, snapshot)
+          })
+          .catch(() => undefined)
       },
       this.options.locks,
     )
@@ -197,7 +204,7 @@ export class MailWorkspace {
     const sync = this.sync
     if (!sync) return
     while (this.sync === sync && (await this.quietBool(() => sync.backfillStep()))) onProgress?.()
-    const missing = this.store.ids_().filter((id) => !this.store.getBase(id)?.bodyLoaded)
+    const missing = this.store.messageIds().filter((id) => !this.store.getBase(id)?.bodyLoaded)
     for (let start = 0; start < missing.length && this.sync === sync; start += 100) {
       await this.quiet(() => sync.loadBodies(missing.slice(start, start + 100)))
       onProgress?.()

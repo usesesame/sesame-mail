@@ -171,10 +171,61 @@ describe('mail sync', () => {
     expect(store.get(id)!.unread).toBe(false)
     expect(store.unreadCount('in')).toBe(0)
     expect(await saving).toEqual([])
+    expect(store.unreadCount('in')).toBe(0)
     expect(model.emails.get(id)!.keywords.$seen).toBe(true)
     await sync.delta()
     expect(store.get(id)!.unread).toBe(false)
     expect(store.unreadCount('in')).toBe(0)
+  })
+
+  it('keeps the lowered count when the body loads while the read mark is saving', async () => {
+    const { model, store, sync } = setup()
+    const id = model.deliver({ minutes: 1 })
+    await sync.start()
+    let release!: () => void
+    model.hook = async (method) => {
+      if (method !== 'Email/set') return
+      model.hook = null
+      await new Promise<void>((resolve) => (release = resolve))
+    }
+    const saving = sync.markSeen([id], true)
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+    await sync.loadBodies([id])
+    expect(store.get(id)!.bodyLoaded).toBe(true)
+    release()
+    expect(await saving).toEqual([])
+    expect(store.get(id)!.unread).toBe(false)
+    expect(store.get(id)!.bodyLoaded).toBe(true)
+    expect(store.unreadCount('in')).toBe(0)
+    await sync.delta()
+    expect(store.unreadCount('in')).toBe(0)
+  })
+
+  it('settles the count when a sync already saw a read mark whose reply came late', async () => {
+    const model = new JmapModel()
+    let hold: Promise<void> | null = null
+    let release!: () => void
+    const original = model.fetch
+    model.fetch = async (input, init) => {
+      const response = await original(input, init)
+      if (typeof init?.body === 'string' && init.body.includes('"Email/set"') && !hold) {
+        hold = new Promise<void>((resolve) => (release = resolve))
+        await hold
+      }
+      return response
+    }
+    const { store, sync } = setup({ model })
+    const id = model.deliver({ minutes: 1 })
+    model.deliver({ minutes: 2 })
+    await sync.start()
+    expect(store.unreadCount('in')).toBe(2)
+    const saving = sync.markSeen([id], true)
+    await vi.waitFor(() => expect(hold).not.toBeNull())
+    await sync.delta()
+    release()
+    expect(await saving).toEqual([])
+    await sync.delta()
+    expect(store.unreadCount('in')).toBe(1)
   })
 
   it('restores the row when saving $seen fails', async () => {
@@ -288,6 +339,11 @@ describe('mail sync', () => {
     expect(store.has('unasked')).toBe(false)
     expect(store.folders.some((folder) => folder.id === 'bad id!')).toBe(false)
     expect(store.folders.every((folder) => !/[‮]/.test(folder.name))).toBe(true)
+    model.deliver({ minutes: 2 })
+    await strict.delta()
+    expect(store.size).toBe(2)
+    expect(store.has('unasked')).toBe(false)
+    expect(store.has('../evil')).toBe(false)
     sync.stop()
   })
 

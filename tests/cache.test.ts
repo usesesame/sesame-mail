@@ -142,9 +142,34 @@ describe('encrypted mail cache', () => {
     expect(await rawDump(factory, await cacheName(ORIGIN, ACCOUNT))).not.toContain('Decrypted secret')
     const again = await open(factory)
     const stored = again!.snapshot!.messages[0]
-    expect(stored.preview).toBe('')
+    expect(stored.preview).toBe('Encrypted message')
     expect(stored.security.decrypted).toBe(false)
     expect(await again!.readBodies([stored])).toEqual(new Map())
+    again!.close()
+  })
+
+  it('saves later moves and read marks of a decrypted message with the state that carries them', async () => {
+    const factory = new IDBFactory()
+    const cache = await open(factory)
+    const decrypted = (overrides: Partial<MailMessage>) =>
+      message('m3', {
+        textBody: 'Decrypted secret words',
+        preview: 'Decrypted secret words',
+        bodyLoaded: true,
+        security: { encrypted: true, decrypted: true, signed: false, verified: false },
+        ...overrides,
+      })
+    await cache!.write({ upserts: [decrypted({})], removals: [], mailboxes, states, pages })
+    const later = { email: 'email-state-2', mailbox: 'mailbox-state-2' }
+    await cache!.write({ upserts: [decrypted({ mailboxIds: ['b'], unread: false, keywords: ['$flagged'] })], removals: [], mailboxes, states: later, pages })
+    cache!.close()
+    expect(await rawDump(factory, await cacheName(ORIGIN, ACCOUNT))).not.toContain('Decrypted secret')
+    const again = await open(factory)
+    expect(again!.snapshot!.states).toEqual(later)
+    const stored = again!.snapshot!.messages[0]
+    expect(stored.mailboxIds).toEqual(['b'])
+    expect(stored.unread).toBe(false)
+    expect(stored.preview).toBe('Encrypted message')
     again!.close()
   })
 
@@ -236,7 +261,19 @@ describe('encrypted mail cache', () => {
       db.close()
       const again = await open(factory)
       expect(again!.snapshot).toBeNull()
+      const kept = await openIndexedDb(await cacheName(ORIGIN, ACCOUNT), factory)
+      expect((await kept.read([recordName])).size).toBe(1)
+      kept.close()
+      expect(await again!.reload()).toBeNull()
       again!.close()
+      const cleared = await openIndexedDb(await cacheName(ORIGIN, ACCOUNT), factory)
+      expect((await cleared.read([recordName])).size).toBe(0)
+      expect(await cleared.readHeader()).not.toBeNull()
+      cleared.close()
+      const reopened = await open(factory)
+      await reopened!.write({ upserts: [message('m3')], removals: [], mailboxes, states, pages })
+      reopened!.close()
+      expect((await open(factory))!.snapshot!.messages.map((item) => item.id)).toEqual(['m3'])
     }
   })
 

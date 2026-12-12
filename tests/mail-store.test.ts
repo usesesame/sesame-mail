@@ -57,4 +57,95 @@ describe('mail store', () => {
     expect(store.get('b')!.mailbox).toBe('inbox')
     expect(store.inFolder(store.get('b')!, 'pr')).toBe(false)
   })
+
+  it('treats a folder named Spam with no role as Junk and other role-less folders as custom', () => {
+    const store = new MailStore()
+    store.setMailboxes([
+      { id: 'in', name: 'Inbox', role: 'inbox', parentId: null, sortOrder: 0, totalEmails: 0, unreadEmails: 0 },
+      { id: 'sp', name: 'Spam', role: null, parentId: null, sortOrder: 0, totalEmails: 0, unreadEmails: 0 },
+      { id: 'rc', name: 'Receipts', role: null, parentId: null, sortOrder: 0, totalEmails: 0, unreadEmails: 0 },
+    ])
+    store.upsert([message({ id: 'a', mailboxIds: ['sp'] }), message({ id: 'b', mailboxIds: ['rc'] })])
+    expect(store.ids.junk).toBe('sp')
+    expect(store.get('a')!.mailbox).toBe('junk')
+    expect(store.get('b')!.mailbox).toBe('folder')
+  })
+
+  function countedStore(): MailStore {
+    const store = new MailStore()
+    store.setMailboxes([
+      { id: 'in', name: 'Inbox', role: 'inbox', parentId: null, sortOrder: 0, totalEmails: 2, unreadEmails: 1 },
+      { id: 'tr', name: 'Deleted Items', role: 'trash', parentId: null, sortOrder: 0, totalEmails: 1, unreadEmails: 0 },
+    ])
+    store.upsert([message({ id: 'a', mailboxIds: ['in'], unread: true }), message({ id: 'b', mailboxIds: ['in'], unread: false }), message({ id: 'c', mailboxIds: ['tr'], unread: false })])
+    return store
+  }
+
+  it('keeps folder counts right after a local move until the server counts arrive', () => {
+    const store = countedStore()
+    store.moveLocal('a', 'tr')
+    expect([store.totalCount('in'), store.unreadCount('in')]).toEqual([1, 0])
+    expect([store.totalCount('tr'), store.unreadCount('tr')]).toEqual([2, 1])
+    store.moveLocal('a', 'tr')
+    expect([store.totalCount('tr'), store.unreadCount('tr')]).toEqual([2, 1])
+  })
+
+  it('keeps folder counts right after a local delete and a saved read mark', () => {
+    const store = countedStore()
+    const before = store.countMark()
+    store.removeLocal(['c'])
+    expect(store.totalCount('tr')).toBe(0)
+    store.setPending(['a'], '$seen', true)
+    store.settlePending(['a'], '$seen', true)
+    expect(store.unreadCount('in')).toBe(0)
+    store.setPending(['a'], '$seen', false)
+    store.settlePending(['a'], '$seen', false)
+    expect(store.unreadCount('in')).toBe(0)
+    const stale = [
+      { id: 'in', name: 'Inbox', role: 'inbox', parentId: null, sortOrder: 0, totalEmails: 2, unreadEmails: 1 },
+      { id: 'tr', name: 'Deleted Items', role: 'trash', parentId: null, sortOrder: 0, totalEmails: 1, unreadEmails: 0 },
+    ]
+    store.setMailboxes(stale, before)
+    expect([store.totalCount('tr'), store.unreadCount('in')]).toEqual([0, 0])
+    store.setMailboxes(stale)
+    expect([store.totalCount('tr'), store.unreadCount('in')]).toEqual([0, 0])
+    store.setMailboxes(
+      [
+        { id: 'in', name: 'Inbox', role: 'inbox', parentId: null, sortOrder: 0, totalEmails: 2, unreadEmails: 0 },
+        { id: 'tr', name: 'Deleted Items', role: 'trash', parentId: null, sortOrder: 0, totalEmails: 0, unreadEmails: 0 },
+      ],
+      store.countMark(),
+    )
+    expect([store.totalCount('tr'), store.unreadCount('in')]).toEqual([0, 0])
+    store.setMailboxes(stale)
+    expect([store.totalCount('tr'), store.unreadCount('in')]).toEqual([1, 1])
+  })
+
+  it('counts a read mark that is saving from the state before it, even after a newer copy arrives', () => {
+    const store = countedStore()
+    store.setPending(['a'], '$seen', true)
+    store.upsert([message({ id: 'a', mailboxIds: ['in'], unread: false })])
+    expect(store.unreadCount('in')).toBe(0)
+  })
+
+  it('drops corrections that unchanged server counts already hold', () => {
+    const store = countedStore()
+    store.moveLocal('a', 'tr')
+    const mark = store.countMark()
+    store.removeLocal(['b'])
+    store.acceptCounts(mark)
+    expect([store.totalCount('in'), store.totalCount('tr')]).toEqual([1, 1])
+  })
+
+  it('applies a saved read mark when only a body or a decrypt landed while it was saving', () => {
+    const store = countedStore()
+    store.setPending(['a'], '$seen', true)
+    store.addBodies([message({ id: 'a', mailboxIds: ['in'], unread: true, bodyLoaded: true, textBody: 'Body' })])
+    expect(store.unreadCount('in')).toBe(0)
+    store.patch('a', (item) => ({ ...item, preview: 'Opened' }))
+    store.settlePending(['a'], '$seen', true)
+    expect(store.get('a')!.unread).toBe(false)
+    expect(store.get('a')!.textBody).toBe('Body')
+    expect(store.unreadCount('in')).toBe(0)
+  })
 })

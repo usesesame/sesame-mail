@@ -279,7 +279,7 @@
         store.replace(placedLocally(message))
       },
       remove(id) {
-        store.remove([id])
+        store.removeLocal([id])
       },
       addSent(message) {
         store.replace(placedLocally(message))
@@ -2613,7 +2613,7 @@
                 {guard}
                 onMove={(id, target) => moveMessage(id, store.ids[target], store.get(id)?.mailboxIds?.[0])}
                 onEmptied={(ids) => {
-                  if (ids) store.remove(messages.filter((m) => ids.includes(m.id) || m.mailbox === 'trash').map((m) => m.id))
+                  if (ids) store.removeLocal(messages.filter((m) => ids.includes(m.id) || m.mailbox === 'trash').map((m) => m.id))
                   else void refreshLiveMessages()
                 }}
               />

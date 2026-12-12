@@ -36,6 +36,18 @@ export function mergeMetadata(previous: MailMessage | undefined, next: MailMessa
   }
 }
 
+export function pickBody(message: MailMessage): Partial<MailMessage> {
+  return {
+    textBody: message.textBody,
+    htmlBody: message.htmlBody,
+    preview: message.preview,
+    pgpArmor: message.pgpArmor,
+    pgpBlobId: message.pgpBlobId,
+    attachments: message.attachments,
+    security: message.security,
+  }
+}
+
 export class MailStore {
   private base = new Map<string, MailMessage>()
   private overrides = new Map<string, Map<string, boolean>>()
@@ -43,6 +55,8 @@ export class MailStore {
   private sorted: MailMessage[] | null = null
   private listeners = new Set<Listener>()
   private records: JmapMailboxRecord[] = []
+  private corrections: Array<{ seq: number; folderId: string; total: number; unread: number }> = []
+  private localSeq = 0
   private localCounts: boolean
   folders: MailFolder[] = []
   ids: Record<SystemRole, string> = emptySystemIds()
@@ -81,7 +95,7 @@ export class MailStore {
     return this.base.get(id)
   }
 
-  ids_(): string[] {
+  messageIds(): string[] {
     return [...this.base.keys()]
   }
 
@@ -105,8 +119,36 @@ export class MailStore {
     return this.sorted
   }
 
-  setMailboxes(records: JmapMailboxRecord[]): void {
+  private addCorrection(folderId: string, total: number, unread: number): void {
+    if (this.localCounts || (total === 0 && unread === 0)) return
+    this.corrections.push({ seq: this.localSeq, folderId, total, unread })
+  }
+
+  private corrected(folderId: string, field: 'total' | 'unread'): number {
+    let sum = 0
+    for (const correction of this.corrections) if (correction.folderId === folderId) sum += correction[field]
+    return sum
+  }
+
+  private setLocal(id: string, next: MailMessage): void {
+    const previous = this.base.get(id)
+    this.base.set(id, next)
+    if (previous && this.pendingBase.get(id) === previous) this.pendingBase.set(id, next)
+  }
+
+  countMark(): number {
+    return this.localSeq
+  }
+
+  acceptCounts(mark: number): void {
+    const before = this.corrections.length
+    this.corrections = this.corrections.filter((correction) => correction.seq > mark)
+    if (this.corrections.length !== before) this.emit({ upserted: [], removed: [], folders: true })
+  }
+
+  setMailboxes(records: JmapMailboxRecord[], mark?: number): void {
     this.records = records
+    if (mark !== undefined) this.corrections = this.corrections.filter((correction) => correction.seq > mark)
     const built = buildFolders(records)
     this.folders = built.folders
     this.ids = built.ids
@@ -136,6 +178,23 @@ export class MailStore {
     this.emit({ upserted: messages.map((message) => message.id), removed: [], folders: false })
   }
 
+  addBodies(messages: MailMessage[]): MailMessage[] {
+    const added: string[] = []
+    const changed: MailMessage[] = []
+    for (const next of messages) {
+      const current = this.base.get(next.id)
+      if (!current || current.bodyLoaded) continue
+      if (!sameContent(current, next)) {
+        changed.push(next)
+        continue
+      }
+      this.setLocal(next.id, { ...current, ...pickBody(next), bodyLoaded: true })
+      added.push(next.id)
+    }
+    if (added.length) this.emit({ upserted: added, removed: [], folders: false })
+    return changed
+  }
+
   replace(message: MailMessage): void {
     this.base.set(message.id, message)
     this.emit({ upserted: [message.id], removed: [], folders: false })
@@ -144,7 +203,7 @@ export class MailStore {
   patch(id: string, update: (message: MailMessage) => MailMessage): boolean {
     const current = this.base.get(id)
     if (!current) return false
-    this.base.set(id, update(current))
+    this.setLocal(id, update(current))
     this.emit({ upserted: [id], removed: [], folders: false })
     return true
   }
@@ -154,7 +213,7 @@ export class MailStore {
     for (const [id, message] of this.base) {
       const next = update(message)
       if (next !== message) {
-        this.base.set(id, next)
+        this.setLocal(id, next)
         upserted.push(id)
       }
     }
@@ -175,6 +234,7 @@ export class MailStore {
     this.base.clear()
     this.overrides.clear()
     this.pendingBase.clear()
+    this.corrections = []
     this.records = []
     this.folders = []
     this.ids = emptySystemIds()
@@ -182,12 +242,27 @@ export class MailStore {
     this.emit({ upserted: [], removed, folders: true })
   }
 
+  removeLocal(ids: string[]): void {
+    this.localSeq += 1
+    for (const id of ids) {
+      const current = this.get(id)
+      if (!current) continue
+      for (const box of current.mailboxIds ?? []) this.addCorrection(box, -1, current.unread ? -1 : 0)
+    }
+    this.remove(ids)
+  }
+
   moveLocal(id: string, targetFolderId: string, fromFolderId?: string): void {
     const current = this.base.get(id)
     if (!current) return
-    const kept = (current.mailboxIds ?? []).filter((box) => box !== fromFolderId && box !== targetFolderId)
+    this.localSeq += 1
+    const before = current.mailboxIds ?? []
+    const kept = before.filter((box) => box !== fromFolderId && box !== targetFolderId)
     const mailboxIds = fromFolderId ? [...kept, targetFolderId] : [targetFolderId]
-    this.base.set(id, { ...current, mailboxIds, mailbox: placeOf(mailboxIds, this.placeById) })
+    const unread = this.withOverrides(current).unread ? 1 : 0
+    for (const box of before) if (!mailboxIds.includes(box)) this.addCorrection(box, -1, -unread)
+    for (const box of mailboxIds) if (!before.includes(box)) this.addCorrection(box, 1, unread)
+    this.setLocal(id, { ...current, mailboxIds, mailbox: placeOf(mailboxIds, this.placeById) })
     this.emit({ upserted: [id], removed: [], folders: false })
   }
 
@@ -203,6 +278,7 @@ export class MailStore {
   }
 
   settlePending(ids: string[], keyword: string, applied: boolean): void {
+    this.localSeq += 1
     for (const id of ids) {
       const pending = this.overrides.get(id)
       if (!pending || !pending.has(keyword)) continue
@@ -218,7 +294,11 @@ export class MailStore {
         const keywords = new Set(current.keywords ?? [])
         if (on) keywords.add(keyword)
         else keywords.delete(keyword)
-        this.base.set(id, { ...current, keywords: [...keywords], unread: keyword === '$seen' ? !on : current.unread })
+        const unread = keyword === '$seen' ? !on : current.unread
+        if (unread !== current.unread) {
+          for (const box of current.mailboxIds ?? []) this.addCorrection(box, 0, unread ? 1 : -1)
+        }
+        this.base.set(id, { ...current, keywords: [...keywords], unread })
       }
     }
     this.emit({ upserted: ids, removed: [], folders: false })
@@ -236,10 +316,10 @@ export class MailStore {
       for (const message of this.base.values()) if (this.inFolder(message, folderId) && this.withOverrides(message).unread) total += 1
       return total
     }
-    let count = folder.unreadEmails
+    let count = folder.unreadEmails + this.corrected(folderId, 'unread')
     for (const [id, pending] of this.overrides) {
       if (!pending.has('$seen')) continue
-      const message = this.base.get(id)
+      const message = this.pendingBase.get(id) ?? this.base.get(id)
       if (!message || !this.inFolder(message, folderId)) continue
       const readNow = pending.get('$seen') === true
       if (readNow && message.unread) count -= 1
@@ -256,7 +336,7 @@ export class MailStore {
       for (const message of this.base.values()) if (this.inFolder(message, folderId)) total += 1
       return total
     }
-    return folder.totalEmails
+    return Math.max(0, folder.totalEmails + this.corrected(folderId, 'total'))
   }
 
   roleFolder(role: SystemRole): string {

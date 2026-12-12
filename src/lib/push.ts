@@ -13,6 +13,7 @@ export interface PushOptions {
   onChange(): void
   onAuthFailure(): void
   onStatus?(status: PushStatus): void
+  accountId?(): string | null
   visible?(): boolean
   timers?: PushTimers
 }
@@ -87,7 +88,7 @@ export class EventStreamParser {
   }
 }
 
-export function stateChangeTouchesMail(data: string): boolean {
+export function stateChangeTouchesMail(data: string, accountId?: string | null): boolean {
   if (data.length > MAX_EVENT_BYTES) return false
   let parsed: unknown
   try {
@@ -98,7 +99,9 @@ export function stateChangeTouchesMail(data: string): boolean {
   if (!parsed || typeof parsed !== 'object') return false
   const record = parsed as { '@type'?: unknown; changed?: unknown }
   if (record['@type'] !== 'StateChange' || !record.changed || typeof record.changed !== 'object') return false
-  for (const types of Object.values(record.changed as Record<string, unknown>)) {
+  const changed = record.changed as Record<string, unknown>
+  const accounts = accountId ? (Object.hasOwn(changed, accountId) ? [changed[accountId]] : []) : Object.values(changed)
+  for (const types of accounts) {
     if (!types || typeof types !== 'object') continue
     for (const [type, state] of Object.entries(types as Record<string, unknown>)) {
       if (WATCHED_TYPES.has(type) && typeof state === 'string') return true
@@ -220,7 +223,7 @@ export class PushChannel {
         if (done) break
         this.armStall(gen)
         for (const event of parser.push(decoder.decode(value, { stream: true }))) {
-          if (event.event === 'state' && stateChangeTouchesMail(event.data)) this.options.onChange()
+          if (event.event === 'state' && stateChangeTouchesMail(event.data, this.options.accountId?.())) this.options.onChange()
         }
         if (Date.now() - openedAt >= HEALTHY_MS) this.failures = 0
       }

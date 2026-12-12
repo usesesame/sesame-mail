@@ -99,6 +99,33 @@ describe('mail workspace', () => {
     expect(names).not.toContain(await cacheName(ORIGIN, 'ada@mail.example.test'))
   })
 
+  it('writes nothing to the cache after a sign out that lands during a sync', async () => {
+    const factory = new IDBFactory()
+    const { model, workspace, client } = make({ factory })
+    model.deliver({ minutes: 1 })
+    await workspace.start(client, 'ada@mail.example.test')
+    await workspace.openCache(ada)
+    await vi.waitFor(async () => expect((await cachedIds(factory, 'ada@mail.example.test', ada)).length).toBe(1))
+    let release!: () => void
+    let held = false
+    model.hook = async (method) => {
+      if (method !== 'Email/get' || held) return
+      held = true
+      await new Promise<void>((resolve) => {
+        release = resolve
+      })
+    }
+    model.deliver({ minutes: 2 })
+    const refreshing = workspace.refresh().catch(() => undefined)
+    await vi.waitFor(() => expect(held).toBe(true))
+    await workspace.signOut()
+    release()
+    await refreshing
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const names = (await factory.databases()).map((entry) => entry.name)
+    expect(names).not.toContain(await cacheName(ORIGIN, 'ada@mail.example.test'))
+  })
+
   it('reports an ended session once and stops background work', async () => {
     const factory = new IDBFactory()
     const onSessionEnded = vi.fn()
@@ -143,7 +170,16 @@ describe('mail workspace', () => {
     const attachB = vi.spyOn(tabB.workspace.sync!, 'attachPersistence')
     await vi.waitFor(async () => expect(await cachedIds(factory, 'ada@mail.example.test', ada)).toEqual(['shared1']))
     expect(attachB).not.toHaveBeenCalled()
+    model.deliver({ id: 'shared2', minutes: 2 })
+    await tabA.workspace.refresh()
+    await tabA.workspace.loadBodies(['shared2'])
+    expect(tabA.store.get('shared2')?.bodyLoaded).toBe(true)
+    await vi.waitFor(async () => expect(await cachedIds(factory, 'ada@mail.example.test', ada)).toEqual(['shared1', 'shared2']))
     tabA.workspace.stop()
     await vi.waitFor(() => expect(attachB).toHaveBeenCalledTimes(1))
+    const [persistence, snapshot] = attachB.mock.calls[0]
+    const cache = persistence as unknown as { hasBody(id: string): boolean }
+    expect(snapshot?.messages.map((message) => message.id).sort()).toEqual(['shared1', 'shared2'])
+    expect(cache.hasBody('shared2')).toBe(true)
   })
 })

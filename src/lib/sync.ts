@@ -135,9 +135,10 @@ export class MailSync {
 
   start(): Promise<void> {
     return this.enqueue(async () => {
+      const mark = this.store.countMark()
       const boxes = await this.client.getMailboxes()
       this.guard()
-      this.store.setMailboxes(boxes.list)
+      this.store.setMailboxes(boxes.list, mark)
       this.states.mailbox = boxes.state
       const first = this.store.ids.inbox || this.store.folders[0]?.id
       if (!first) {
@@ -216,25 +217,29 @@ export class MailSync {
   }
 
   private async syncMailboxes(): Promise<void> {
+    const mark = this.store.countMark()
     if (this.states.mailbox) {
       try {
         const result = await this.client.mailboxChanges(this.states.mailbox, MAX_CHANGES_PER_CALL)
         this.guard()
-        if (result.newState === this.states.mailbox && !result.hasMoreChanges) return
+        if (result.newState === this.states.mailbox && !result.hasMoreChanges) {
+          this.store.acceptCounts(mark)
+          return
+        }
       } catch (err) {
         if (!(err instanceof JmapMethodError)) throw err
       }
     }
     const boxes = await this.client.getMailboxes()
     this.guard()
-    this.store.setMailboxes(boxes.list)
+    this.store.setMailboxes(boxes.list, mark)
     this.states.mailbox = boxes.state
   }
 
   private async resyncEmails(): Promise<void> {
     const state = await this.client.emailState()
     this.guard()
-    const known = this.store.ids_()
+    const known = this.store.messageIds()
     if (known.length) {
       const batch = await this.client.getEmails(known)
       this.guard()
@@ -318,7 +323,7 @@ export class MailSync {
             const current = this.store.getBase(id)
             if (current && !current.bodyLoaded) filled.push({ ...current, ...body, bodyLoaded: true })
           }
-          this.store.upsert(filled)
+          this.store.addBodies(filled)
           wanted = wanted.filter((id) => !this.store.getBase(id)?.bodyLoaded)
           if (!wanted.length) return
         }
@@ -327,7 +332,7 @@ export class MailSync {
       this.guard()
       const messages = await this.client.mapRecords(batch.records, this.store.placeById, true)
       this.guard()
-      this.store.upsert(messages.filter((message) => !this.store.getBase(message.id)?.bodyLoaded))
+      this.store.upsert(this.store.addBodies(messages))
       await this.flush()
     })
   }
@@ -356,12 +361,14 @@ export class MailSync {
       if (cached) {
         if (!this.store.folders.length && cached.mailboxes.length) this.store.setMailboxes(cached.mailboxes)
         const fresh: MailMessage[] = []
+        const bodies: MailMessage[] = []
         for (const message of cached.messages) {
           const existing = this.store.getBase(message.id)
           if (!existing) fresh.push(message)
-          else if (!existing.bodyLoaded && message.bodyLoaded) fresh.push({ ...existing, ...pickBody(message), bodyLoaded: true })
+          else if (!existing.bodyLoaded && message.bodyLoaded) bodies.push(message)
         }
         this.store.upsert(fresh)
+        this.store.addBodies(bodies)
         for (const [folderId, page] of Object.entries(cached.pages)) {
           const current = this.pages[folderId]
           if (!current || page.complete || (!current.complete && page.oldest && this.isOlder(page.oldest, current.oldest))) this.pages[folderId] = page
@@ -370,7 +377,7 @@ export class MailSync {
       const gen = ++this.persistenceGen
       this.persistence = persistence
       this.lastWritten = ''
-      this.dirty = new Set(this.store.ids_())
+      this.dirty = new Set(this.store.messageIds())
       this.removedDirty = new Set()
       this.mailboxesDirty = true
       if (cached?.states.email) await this.runDelta(cached.states.email)
@@ -417,18 +424,6 @@ export class MailSync {
       for (const id of removals) this.removedDirty.add(id)
       if (mailboxes) this.mailboxesDirty = true
     }
-  }
-}
-
-function pickBody(message: MailMessage): Partial<MailMessage> {
-  return {
-    textBody: message.textBody,
-    htmlBody: message.htmlBody,
-    preview: message.preview,
-    pgpArmor: message.pgpArmor,
-    pgpBlobId: message.pgpBlobId,
-    attachments: message.attachments,
-    security: message.security,
   }
 }
 
