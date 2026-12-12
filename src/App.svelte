@@ -776,7 +776,7 @@
   }
 
   const parsedSearch = $derived(parseQuery(searchQuery))
-  const searching = $derived(!parsedSearch.empty)
+  const searching = $derived(!parsedSearch.empty || parsedSearch.impossible)
   const folderScoped = $derived(activeView === 'folder' && !searching)
 
   const searchOutcome = $derived.by(() => {
@@ -1412,7 +1412,8 @@
   }
 
   function allIn(ids: string[], box: string | undefined): boolean {
-    return Boolean(box) && ids.length > 0 && ids.every((id) => Boolean(box && store.get(id)?.mailboxIds?.includes(box)))
+    if (!box || !ids.length) return false
+    return ids.every((id) => Boolean(store.get(id)?.mailboxIds?.includes(box)))
   }
 
   function inTrashScope(ids: string[]): boolean {

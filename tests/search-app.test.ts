@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
 import { ACCOUNT_API, ADDRESS, FakeServer, endLiveSession, json, startLiveSession } from './support/liveServer'
@@ -116,13 +116,30 @@ describe('search', () => {
     await fireEvent.input(search, { target: { value: 'ferry in:trash' } })
     await waitFor(() => expect(row('t1')).toBeTruthy(), { timeout: 15_000 })
     await fireEvent.click(check('t1'))
-    expect(screen.getByRole('button', { name: 'Delete selected forever' })).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete selected forever' }))
+    const forever = await screen.findByRole('dialog', { name: 'Delete forever' })
+    await fireEvent.click(within(forever).getByRole('button', { name: 'Cancel' }))
     await fireEvent.click(screen.getByRole('button', { name: 'Clear selection' }))
+    await fireEvent.click(row('t1')!)
+    const pane = document.querySelector('.reading-pane') as HTMLElement
+    await waitFor(() => expect(within(pane).getByRole('button', { name: 'Delete forever' })).toBeTruthy())
     await fireEvent.input(search, { target: { value: 'ferry in:junk' } })
     await waitFor(() => expect(row('j1')).toBeTruthy())
     await fireEvent.click(check('j1'))
     expect(screen.getByRole('button', { name: 'Selected are not spam' })).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: 'Clear selection' }))
+    await fireEvent.click(row('j1')!)
+    await fireEvent.click(within(pane).getByRole('button', { name: 'More actions' }))
+    expect(within(pane).getByRole('menuitem', { name: 'Not spam' })).toBeTruthy()
   }, 30_000)
+
+  it('shows an empty Search view for a query of only symbols', async () => {
+    server.messages = [mail('i1', 'mb-in', 2, { subject: 'Inbox note' })]
+    await signIn('i1')
+    await fireEvent.input(screen.getByRole('searchbox', { name: 'Search mail' }), { target: { value: '\u{1F389} -&' } })
+    await waitFor(() => expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Search'))
+    expect(row('i1')).toBeNull()
+  })
 
   it('says when a date is wrong, when older mail is still loading and when encrypted mail needs the key', async () => {
     server.messages = [
