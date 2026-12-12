@@ -78,7 +78,7 @@
   import { sanitizeEmailHtml } from './lib/sanitize'
   import { SessionGuard } from './lib/sessionGuard'
   import { navigateTo } from './lib/navigate'
-  import { LocalSearchIndex } from './lib/search'
+  import { MailSearchIndex, folderMatcher, messageMatches, parseQuery } from './lib/search'
   import { MailStore } from './lib/mailStore'
   import { MailWorkspace } from './lib/workspace'
   import { MailActions, WakeTimer, type MoveResult } from './lib/actions'
@@ -204,11 +204,13 @@
   let newAppPasswordSecret = $state('')
   let newAppPasswordLabel = $state('')
   const store = new MailStore({ localCounts: isDemoMode })
+  const searchIndex = new MailSearchIndex()
   let messages = $state.raw<MailMessage[]>([])
   let folders = $state.raw<MailFolder[]>([])
   let storeVersion = $state(0)
   let sessionExpired = $state(false)
-  store.subscribe(() => {
+  store.subscribe((change) => {
+    searchIndex.apply(change, (id) => store.get(id))
     messages = store.list()
     folders = store.folders
     storeVersion += 1
@@ -291,7 +293,6 @@
   let jmapClient = $state.raw<JmapClient | null>(null)
   let accountApi: MailAccountApi | null = null
 
-  const searchIndex = new LocalSearchIndex()
   const guard = new SessionGuard()
   const notices = new NoticeCenter()
   const drafts: DraftManager = new DraftManager({
@@ -774,22 +775,41 @@
     return unread > 0 ? { value: unread, label: `${unread} unread`, strong: folder.role === 'inbox' } : null
   }
 
+  const parsedSearch = $derived(parseQuery(searchQuery))
+  const searching = $derived(!parsedSearch.empty)
+  const folderScoped = $derived(activeView === 'folder' && !searching)
+
+  const searchOutcome = $derived.by(() => {
+    void storeVersion
+    if (!searching) return null
+    const query = parsedSearch
+    const inFolders = folderMatcher(query, folders, [store.ids.trash, store.ids.junk])
+    return searchIndex.search(query, (id) => {
+      const message = store.get(id)
+      return Boolean(message && inFolders(message) && messageMatches(query, message))
+    })
+  })
+
+  const searchNote = $derived.by(() => {
+    void storeVersion
+    if (parsedSearch.error) return parsedSearch.error
+    const notes: string[] = []
+    if (!workspace.everyFolderLoaded()) notes.push('Older mail is still loading.')
+    if (searchOutcome?.unreadableBodies) notes.push(unlockedPrivateKey ? 'Encrypted mail is searched inside after you open it.' : 'Unlock your key to search inside encrypted mail.')
+    return notes.join(' ')
+  })
+
   const filteredMessages = $derived.by(() => {
     void storeVersion
+    if (searchOutcome) return messages.filter((m) => searchOutcome.ids.has(m.id))
     const view: NavView = isMailView(activeView) ? activeView : 'folder'
     const cutoff = view === 'folder' ? workspace.cutoff(currentFolderId) : Number.NEGATIVE_INFINITY
-    searchIndex.indexAll(messages)
-    const matchIds = searchIndex.search(searchQuery)
-    return messages.filter((m) => {
-      if (!inView(m, view, cutoff)) return false
-      if (matchIds && !matchIds.has(m.id)) return false
-      return true
-    })
+    return messages.filter((m) => inView(m, view, cutoff))
   })
 
   const folderHasMore = $derived.by(() => {
     void storeVersion
-    return activeView === 'folder' && !searchQuery.trim() && !workspace.folderComplete(currentFolderId)
+    return activeView === 'folder' && !searching && !workspace.folderComplete(currentFolderId)
   })
 
   const storageRatio = $derived(quotaBytes > 0 ? Math.min(1, usedBytes / quotaBytes) : 0)
@@ -808,7 +828,7 @@
 
   const listRows = $derived.by((): ListRow[] => {
     void storeVersion
-    if (activeView === 'folder' && !searchQuery.trim() && currentFolder?.role !== 'drafts') {
+    if (activeView === 'folder' && !searching && currentFolder?.role !== 'drafts') {
       const shown = new Set(filteredMessages.map((message) => message.id))
       return conversationRows(messages, currentFolderId, { trash: store.ids.trash, junk: store.ids.junk })
         .filter((row) => shown.has(row.latest.id))
@@ -1227,12 +1247,12 @@
   }
 
   function inCurrentFolder(ids: string[]): string[] {
-    if (activeView !== 'folder') return ids
+    if (!folderScoped) return ids
     return ids.filter((id) => store.get(id)?.mailboxIds?.includes(currentFolderId))
   }
 
   function moveFrom(): string | undefined {
-    return activeView === 'folder' ? currentFolderId : undefined
+    return folderScoped ? currentFolderId : undefined
   }
 
   function checkedRows(): ListRow[] {
@@ -1330,7 +1350,7 @@
 
   function remove(ids: string[]): Promise<void> | void {
     if (!ids.length) return
-    if (activeView === 'folder' && currentFolderId === store.ids.trash) {
+    if (folderScoped && currentFolderId === store.ids.trash) {
       mailDialog = { kind: 'forever', ids, busy: false }
       return
     }
@@ -1391,7 +1411,7 @@
   }
 
   function isJunkView(): boolean {
-    return activeView === 'folder' && Boolean(store.ids.junk) && currentFolderId === store.ids.junk
+    return folderScoped && Boolean(store.ids.junk) && currentFolderId === store.ids.junk
   }
 
   function snoozeLabel(at: Date): string {
@@ -1400,7 +1420,7 @@
 
   function openSnooze(ids: string[]): void {
     if (!ids.length) return
-    const from = activeView === 'folder' ? currentFolderId : (store.get(ids[0])?.mailboxIds?.[0] ?? '')
+    const from = folderScoped ? currentFolderId : (store.get(ids[0])?.mailboxIds?.[0] ?? '')
     mailDialog = { kind: 'snooze', ids, from, at: '', error: '', busy: false }
   }
 
@@ -2578,9 +2598,9 @@
 
     <main class="workspace" inert={navOpen}>
       <header class="view-header" class:narrow={activeView === 'settings'}>
-        <h1 bind:this={viewHeadingEl} tabindex="-1">{viewTitle(activeView)}</h1>
+        <h1 bind:this={viewHeadingEl} tabindex="-1">{searching && isMailView(activeView) ? 'Search' : viewTitle(activeView)}</h1>
         <div class="header-actions">
-          {#if activeView === 'folder' && currentFolder?.role === 'folder'}
+          {#if folderScoped && currentFolder?.role === 'folder'}
             <button type="button" class="secondary-button" onclick={() => openFolderDialog('rename', currentFolder)}>Rename</button>
             <button type="button" class="secondary-button" onclick={() => openDeleteFolder(currentFolder)}>Delete folder</button>
           {/if}
@@ -2617,9 +2637,12 @@
               />
               <kbd>/</kbd>
             </label>
+            {#if searching && searchNote}
+              <p class="search-note" role="status">{searchNote}</p>
+            {/if}
 
             {#if checked.size > 0}
-              {@const inTrash = activeView === 'folder' && currentFolderId === store.ids.trash}
+              {@const inTrash = folderScoped && currentFolderId === store.ids.trash}
               <div class="bulk-bar" role="toolbar" aria-label="Selected conversations">
                 <span class="bulk-count">{checked.size} selected</span>
                 <button type="button" class="icon-button" title="Clear selection" aria-label="Clear selection" onclick={() => (checked = new Set())}>
@@ -2754,8 +2777,8 @@
                   <button
                     type="button"
                     class="icon-button"
-                    title={activeView === 'folder' && currentFolderId === store.ids.trash ? 'Delete forever' : 'Move to trash'}
-                    aria-label={activeView === 'folder' && currentFolderId === store.ids.trash ? 'Delete forever' : 'Move to trash'}
+                    title={folderScoped && currentFolderId === store.ids.trash ? 'Delete forever' : 'Move to trash'}
+                    aria-label={folderScoped && currentFolderId === store.ids.trash ? 'Delete forever' : 'Move to trash'}
                     onclick={() => void remove(openIds('folder'))}
                   >
                     {@render actionIcon('trash')}
