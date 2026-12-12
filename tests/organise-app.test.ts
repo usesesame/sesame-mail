@@ -211,6 +211,38 @@ describe('message actions', () => {
     const wake = keywordsOf('n1').find((keyword) => keyword.startsWith('wake_'))!
     expect(Number(wake.slice(5)) * 1000).toBeGreaterThan(Date.now())
   })
+
+  it('wakes snoozed mail when its time comes, with no change on the server', async () => {
+    server.mailboxes!.push({ id: 'mb-snz', name: 'Snoozed', role: 'snoozed' })
+    const soon = Math.ceil(Date.now() / 1000) + 1
+    server.messages = [mail('n1', 'mb-in', 2), mail('w2', 'mb-snz', 1, { keywords: { $seen: true, [`wake_${soon}`]: true } })]
+    await signIn('n1')
+    expect(boxesOf('w2')).toEqual(['mb-snz'])
+    await waitFor(() => expect(boxesOf('w2')).toEqual(['mb-in']), { timeout: 5000 })
+    expect(keywordsOf('w2')).toEqual(['$seen'])
+  }, 10_000)
+
+  it('wakes snoozed mail that lies past the first page of the Snoozed folder', async () => {
+    server.mailboxes!.push({ id: 'mb-snz', name: 'Snoozed', role: 'snoozed' })
+    const later = Math.floor(Date.now() / 1000) + 86_400
+    const past = Math.floor(Date.now() / 1000) - 60
+    const waiting = Array.from({ length: 120 }, (_, index) => mail(`s${index}`, 'mb-snz', 30 + index, { keywords: { $seen: true, [`wake_${later}`]: true } }))
+    server.messages = [mail('n1', 'mb-in', 200), ...waiting, mail('old', 'mb-snz', 0, { keywords: { $seen: true, [`wake_${past}`]: true } })]
+    await signIn('n1')
+    await waitFor(() => expect(boxesOf('old')).toEqual(['mb-in']))
+    expect(boxesOf('s0')).toEqual(['mb-snz'])
+  })
+  it('leaves Junk, Snoozed, Sent and Drafts out of Move to, since those need their own action', async () => {
+    server.mailboxes!.push({ id: 'mb-snz', name: 'Snoozed', role: 'snoozed' })
+    server.messages = [mail('v1', 'mb-in', 1)]
+    await signIn('v1')
+    await fireEvent.click(row('v1')!)
+    await openMore('Move to folder')
+    const dialog = await screen.findByRole('dialog', { name: 'Move to' })
+    const names = within(dialog).getAllByRole('button').map((button) => button.textContent?.trim()).filter((name) => name && name !== 'Close')
+    expect(names.length).toBeGreaterThan(0)
+    expect(names.some((name) => /junk|spam|snoozed|sent|drafts/i.test(name!))).toBe(false)
+  })
 })
 
 describe('folders', () => {

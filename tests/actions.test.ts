@@ -1,9 +1,9 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { MailActions } from '../src/lib/actions'
+import { MailActions, WAKE_GRACE_MS, WAKE_RETRY_MS, WakeTimer, type WakeClock } from '../src/lib/actions'
 import { JmapClient } from '../src/lib/jmap'
 import { MailStore } from '../src/lib/mailStore'
-import { wakeKeyword } from '../src/lib/organise'
+import { nextWakeTime, wakeKeyword } from '../src/lib/organise'
 import { MailSync } from '../src/lib/sync'
 import { JmapModel } from './support/jmapModel'
 
@@ -111,6 +111,23 @@ describe('mail actions', () => {
     expect(store.get('e1')!.keywords).toEqual(['$notjunk'])
   })
 
+  it('puts the keywords back as they were when a spam report or a snooze is undone', async () => {
+    const { model, actions, store } = await setup((m) => {
+      m.deliver({ id: 'e1', minutes: 1, keywords: { $seen: true, $notjunk: true } })
+      m.deliver({ id: 'e2', minutes: 2, keywords: { $seen: true } })
+    })
+    const reported = await actions.junk(['e1'], true)
+    await actions.undoMove(reported)
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ in: true })
+    expect(model.emails.get('e1')!.keywords).toEqual({ $seen: true, $notjunk: true })
+    expect([...(store.get('e1')!.keywords ?? [])].sort()).toEqual(['$notjunk', '$seen'])
+    const snoozed = await actions.snooze(['e2'], new Date(Date.now() + 60_000), 'in')
+    await actions.undoMove(snoozed)
+    expect(model.emails.get('e2')!.mailboxIds).toEqual({ in: true })
+    expect(model.emails.get('e2')!.keywords).toEqual({ $seen: true })
+    expect(store.get('e2')!.keywords).toEqual(['$seen'])
+  })
+
   it('snoozes into Snoozed and wakes into Inbox only after the time, ignoring malformed times', async () => {
     const { model, actions, store, sync } = await setup((m) => {
       m.deliver({ id: 'e1', minutes: 1 })
@@ -133,6 +150,24 @@ describe('mail actions', () => {
     expect(model.emails.get('e1')!.keywords).toEqual({})
     expect(model.emails.get('e2')!.mailboxIds).toEqual({ [snoozed]: true })
     await expect(actions.snooze(['e2'], new Date(Date.now() - 1000), snoozed)).rejects.toThrow(/future/)
+  })
+
+  it('snoozes mail from another folder out of custom folders but keeps its Sent and Archive copies', async () => {
+    let projects = ''
+    const { model, actions, store } = await setup((m) => {
+      projects = m.addMailbox('Projects')
+      m.deliver({ id: 'e1', minutes: 1 })
+      m.deliver({ id: 'e2', minutes: 2, mailbox: projects })
+      m.deliver({ id: 'e3', minutes: 3, mailbox: 'se' })
+    })
+    const until = new Date(Date.now() + 60_000)
+    await actions.snooze(['e1', 'e2', 'e3'], until, 'in')
+    const snoozed = store.ids.snoozed
+    expect(model.emails.get('e2')!.mailboxIds).toEqual({ [snoozed]: true })
+    expect(model.emails.get('e3')!.mailboxIds).toEqual({ se: true, [snoozed]: true })
+    expect((await actions.wakeDue(until.getTime() + 1)).sort()).toEqual(['e1', 'e2', 'e3'])
+    expect(model.emails.get('e2')!.mailboxIds).toEqual({ in: true })
+    expect(model.emails.get('e3')!.mailboxIds).toEqual({ se: true, in: true })
   })
 
   it('refuses bad folder names before any request and protects system folders', async () => {
@@ -222,5 +257,94 @@ describe('mail actions without a server', () => {
     await expect(actions.move(['d1'], 'ar', 'in')).rejects.toThrow('Mail is not connected.')
     await expect(actions.setKeyword(['d1'], '$seen', true)).rejects.toThrow('Mail is not connected.')
     expect(store.get('d1')!.unread).toBe(true)
+  })
+})
+
+class FakeClock implements WakeClock {
+  time = 1_000_000
+  timers: Array<{ at: number; handler: () => void; id: number }> = []
+  private nextId = 1
+
+  now(): number {
+    return this.time
+  }
+
+  setTimeout(handler: () => void, ms: number): unknown {
+    const id = this.nextId++
+    this.timers.push({ at: this.time + ms, handler, id })
+    return id
+  }
+
+  clearTimeout(handle: unknown): void {
+    this.timers = this.timers.filter((timer) => timer.id !== handle)
+  }
+
+  async advance(ms: number): Promise<void> {
+    this.time += ms
+    for (;;) {
+      const due = this.timers.filter((timer) => timer.at <= this.time).sort((a, b) => a.at - b.at)[0]
+      if (!due) break
+      this.timers = this.timers.filter((timer) => timer !== due)
+      due.handler()
+      for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    }
+  }
+}
+
+describe('wake timer', () => {
+  it('finds the earliest wake time among snoozed mail only', () => {
+    const snoozed = (id: string, at: number, box = 'sn') => ({ id, mailboxIds: [box], keywords: [wakeKeyword(new Date(at))] }) as never
+    const base = Date.UTC(2026, 11, 13, 8)
+    expect(nextWakeTime([snoozed('a', base + 9_000_000), snoozed('b', base + 5_000_000), snoozed('c', base, 'in')], 'sn')).toBe(base + 5_000_000)
+    expect(nextWakeTime([snoozed('a', base)], '')).toBeNull()
+  })
+
+  it('wakes at the earliest time with no sync, then arms for the next one', async () => {
+    const clock = new FakeClock()
+    const times = [clock.time + 60_000, clock.time + 120_000]
+    const woke: number[] = []
+    const timer = new WakeTimer(() => times[0] ?? null, async () => {
+      woke.push(clock.now())
+      times.shift()
+    }, clock)
+    timer.arm()
+    await clock.advance(60_000)
+    expect(woke).toEqual([])
+    await clock.advance(WAKE_GRACE_MS)
+    expect(woke).toEqual([1_000_000 + 60_000 + WAKE_GRACE_MS])
+    await clock.advance(60_000)
+    expect(woke).toHaveLength(2)
+    expect(clock.timers).toHaveLength(0)
+  })
+
+  it('does not arm again when stopped while a wake is running', async () => {
+    const clock = new FakeClock()
+    let release: () => void = () => undefined
+    const timer = new WakeTimer(() => clock.time + 1000, () => new Promise<void>((resolve) => (release = resolve)), clock)
+    timer.arm()
+    await clock.advance(1000 + WAKE_GRACE_MS)
+    timer.stop()
+    release()
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    expect(clock.timers).toHaveLength(0)
+  })
+
+  it('retries a wake that did not happen after a pause, and stops on sign out', async () => {
+    const clock = new FakeClock()
+    let calls = 0
+    const timer = new WakeTimer(() => clock.time - 1000, async () => {
+      calls += 1
+      throw new Error('offline')
+    }, clock)
+    timer.arm()
+    await clock.advance(WAKE_RETRY_MS - 1)
+    expect(calls).toBe(0)
+    await clock.advance(1)
+    expect(calls).toBe(1)
+    expect(clock.timers).toHaveLength(1)
+    timer.stop()
+    expect(clock.timers).toHaveLength(0)
+    await clock.advance(WAKE_RETRY_MS * 3)
+    expect(calls).toBe(1)
   })
 })

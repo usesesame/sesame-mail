@@ -81,8 +81,8 @@
   import { LocalSearchIndex } from './lib/search'
   import { MailStore } from './lib/mailStore'
   import { MailWorkspace } from './lib/workspace'
-  import { MailActions, type MoveResult } from './lib/actions'
-  import { conversationRows, rangeIds, replyAllRecipients, shortcutFor, snoozeChoices, wakeTime, type ConversationRow, type Shortcut } from './lib/organise'
+  import { MailActions, WakeTimer, type MoveResult } from './lib/actions'
+  import { MAX_FOLDER_NAME, conversationRows, rangeIds, replyAllRecipients, shortcutFor, snoozeChoices, wakeTime, type ConversationRow, type Shortcut } from './lib/organise'
   import Dialog from './lib/components/Dialog.svelte'
   import type {
     FolderRole,
@@ -226,9 +226,10 @@
       const snoozed = store.ids.snoozed
       if (!snoozed) return
       void workspace
-        .openFolder(snoozed)
+        .loadFolderMail(snoozed)
         .then(() => actions.wakeDue())
         .catch(() => undefined)
+        .finally(() => wakeTimer.arm())
     },
   })
   const actions = new MailActions({
@@ -238,6 +239,7 @@
     refresh: () => workspace.refresh(),
     local: isDemoMode,
   })
+  const wakeTimer = new WakeTimer(() => actions.nextWake(), () => actions.wakeDue())
   let checked = $state.raw<Set<string>>(new Set())
   let checkAnchor = ''
   let mailDialog = $state<MailDialog | null>(null)
@@ -1112,6 +1114,7 @@
     domains = []
     appPasswords = []
     cacheKey = null
+    wakeTimer.stop()
     void workspace.signOut()
     sessionExpired = false
     scheduled = []
@@ -1417,6 +1420,7 @@
       mailDialog = null
       leaveMessage(result.moved, openId)
       settleMove(result, `Snoozed until ${snoozeLabel(at)}`)
+      wakeTimer.arm()
     } catch (err) {
       if (!guard.isCurrent(gen)) return
       current.busy = false
@@ -1429,7 +1433,7 @@
   }
 
   function moveTargets(): MailFolder[] {
-    return folders.filter((folder) => folder.id !== currentFolderId && folder.role !== 'drafts' && folder.role !== 'sent' && folder.role !== 'snoozed')
+    return folders.filter((folder) => folder.id !== currentFolderId && folder.role !== 'drafts' && folder.role !== 'sent' && folder.role !== 'snoozed' && folder.role !== 'junk')
   }
 
   function openFolderDialog(mode: 'create' | 'rename', folder?: MailFolder): void {
@@ -2151,6 +2155,7 @@
       darkQuery?.removeEventListener('change', onSchemeChange)
       wideQuery?.removeEventListener('change', onWidthChange)
       document.removeEventListener('visibilitychange', onVisibility)
+      wakeTimer.stop()
       workspace.stop()
     }
   })
@@ -3501,7 +3506,7 @@
       <form class="compose-form" onsubmit={(event) => void saveFolder(event)}>
         <label class="field">
           Name
-          <input type="text" maxlength="200" bind:value={mailDialog.name} oninput={() => { if (mailDialog?.kind === 'folder') mailDialog.error = '' }} autocomplete="off" />
+          <input type="text" maxlength={MAX_FOLDER_NAME} bind:value={mailDialog.name} oninput={() => { if (mailDialog?.kind === 'folder') mailDialog.error = '' }} autocomplete="off" />
         </label>
         {#if mailDialog.error}<p class="form-error" role="alert">{mailDialog.error}</p>{/if}
         <div class="modal-actions">

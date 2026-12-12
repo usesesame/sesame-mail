@@ -175,6 +175,16 @@ export class MailWorkspace {
     this.options.afterSync?.()
   }
 
+  async loadFolderMail(folderId: string, max = 2000): Promise<void> {
+    const sync = this.sync
+    const client = this.client
+    if (!sync || !client) return
+    await this.quiet(async () => {
+      const { ids } = await client.emailIdsIn(folderId, max)
+      await sync.loadMessages(ids)
+    })
+  }
+
   async loadThread(threadId: string): Promise<string[]> {
     const sync = this.sync
     const client = this.client

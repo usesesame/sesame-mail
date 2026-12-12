@@ -49,6 +49,17 @@ export function dueToWake(messages: Iterable<MailMessage>, snoozedId: string, no
   return due
 }
 
+export function nextWakeTime(messages: Iterable<MailMessage>, snoozedId: string): number | null {
+  if (!snoozedId) return null
+  let earliest: number | null = null
+  for (const message of messages) {
+    if (!message.mailboxIds?.includes(snoozedId)) continue
+    const at = wakeTime(message.keywords)
+    if (at !== null && (earliest === null || at < earliest)) earliest = at
+  }
+  return earliest
+}
+
 export function rangeIds(order: readonly string[], anchor: string, target: string): string[] {
   const from = order.indexOf(anchor)
   const to = order.indexOf(target)
@@ -158,7 +169,8 @@ export function isTypingTarget(target: EventTarget | null): boolean {
   if (!target || typeof (target as Element).closest !== 'function') return false
   const element = target as HTMLElement
   if (element.isContentEditable) return true
-  return Boolean(element.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], dialog, [role="dialog"]'))
+  if (element.matches('input.row-check')) return false
+  return Boolean(element.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], dialog, [role="dialog"], [role="alertdialog"], [data-composer]'))
 }
 
 export type Shortcut =

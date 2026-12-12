@@ -135,7 +135,7 @@ export class FakeServer {
       const folder = (args.filter as { inMailbox?: string } | undefined)?.inMailbox ?? ''
       const inFolder = this.messages.filter((item) => (item.mailboxIds as Record<string, boolean> | undefined)?.[folder])
       const ids = inFolder.map((item) => String(item.id))
-      const start = typeof args.anchor === 'string' ? ids.indexOf(args.anchor) + 1 : 0
+      const start = typeof args.anchor === 'string' ? ids.indexOf(args.anchor) + 1 : typeof args.position === 'number' ? args.position : 0
       const page = ids.slice(start, start + Number(args.limit ?? 100))
       return json({
         methodResponses: [
