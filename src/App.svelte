@@ -38,6 +38,7 @@
     buildEndSessionUrl,
     completeAuthorizationCallback,
     discoverOidcEndpoints,
+    MAIL_OIDC_SCOPE,
     type OidcConfig,
     type OidcEndpoints,
     type OidcSession,
@@ -68,6 +69,7 @@
   import { FileVault } from './lib/fileVault'
   import { IdleLock } from './lib/idleLock'
   import { lookupWkdKey } from './lib/wkd'
+  import { readRuntimeConfig } from './lib/runtimeConfig'
   import { DEMO_CHANGED_ADDRESS, createDemoEncryption, createDemoPinApi, demoWkdLookup } from './lib/demoData'
   import { sanitizeEmailHtml } from './lib/sanitize'
   import { SessionGuard } from './lib/sessionGuard'
@@ -104,26 +106,6 @@
     { id: 'trash', label: 'Trash' },
   ]
 
-  interface RuntimeConfig {
-    oidcIssuer: string
-    oidcClientId: string
-    jmapUrl: string
-    accountApiUrl: string
-    accountOrigin: string
-    mailDomain: string
-  }
-
-  function readRuntimeConfig(): RuntimeConfig {
-    return {
-      oidcIssuer: (import.meta.env.VITE_SESAME_OIDC_ISSUER ?? '').trim(),
-      oidcClientId: (import.meta.env.VITE_SESAME_OIDC_CLIENT_ID ?? 'sesame-mail').trim(),
-      jmapUrl: (import.meta.env.VITE_SESAME_JMAP_URL ?? '').trim(),
-      accountApiUrl: (import.meta.env.VITE_SESAME_ACCOUNT_API_URL ?? '').trim(),
-      accountOrigin: (import.meta.env.VITE_SESAME_ACCOUNT_ORIGIN ?? '').trim(),
-      mailDomain: (import.meta.env.VITE_SESAME_MAIL_DOMAIN ?? 'mail.sesame.test').trim(),
-    }
-  }
-
   function resolveRegisterUrl(origin: string): string {
     if (!origin) return ''
     try {
@@ -151,7 +133,7 @@
     return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
   }
 
-  const runtime = readRuntimeConfig()
+  const runtime = readRuntimeConfig(import.meta.env)
   const hasAnyLiveEnv = Boolean(runtime.oidcIssuer || runtime.jmapUrl || runtime.accountApiUrl)
   const isLiveConfigured = Boolean(runtime.oidcIssuer && runtime.jmapUrl && runtime.accountApiUrl)
   const isPartialConfig = hasAnyLiveEnv && !isLiveConfigured
@@ -776,7 +758,7 @@
       issuer: runtime.oidcIssuer,
       clientId: runtime.oidcClientId,
       redirectUri: `${window.location.origin}/callback`,
-      scope: 'openid email products',
+      scope: MAIL_OIDC_SCOPE,
     }
   }
 

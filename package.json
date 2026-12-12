@@ -12,7 +12,9 @@
     "check": "svelte-check --tsconfig ./tsconfig.json && node ./node_modules/@typescript/native/bin/tsc --noEmit",
     "design:tokens:check": "node scripts/design-tokens-contract.mjs",
     "test": "vitest run",
-    "ci": "npm run design:tokens:check && npm run lint && npm run check && npm run test && npm run build"
+    "ci": "npm run design:tokens:check && npm run build:contract && npm run lint && npm run check && npm run test && npm run build:demo",
+    "build:demo": "vite build --mode demo --config vite.config.ts && node scripts/build-security-headers.mjs",
+    "build:contract": "node --test scripts/build-env.test.mjs"
   },
   "dependencies": {
     "openpgp": "^6.3.0",

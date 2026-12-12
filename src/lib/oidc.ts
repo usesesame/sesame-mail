@@ -1,3 +1,5 @@
+export const MAIL_OIDC_SCOPE = 'openid email'
+
 const STATE_KEY = 'sesame-mail.oidc.state'
 const VERIFIER_KEY = 'sesame-mail.oidc.verifier'
 const NONCE_KEY = 'sesame-mail.oidc.nonce'
