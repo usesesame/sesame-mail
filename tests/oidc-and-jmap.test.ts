@@ -6,8 +6,10 @@ import {
   buildAuthorizationRequest,
   completeAuthorizationCallback,
   discoverOidcEndpoints,
+  MAIL_OIDC_SCOPE,
   sha256Base64Url,
 } from '../src/lib/oidc'
+import { readRuntimeConfig } from '../src/lib/runtimeConfig'
 
 class MemoryStorage implements Storage {
   private map = new Map<string, string>()
@@ -30,6 +32,35 @@ class MemoryStorage implements Storage {
     this.map.set(key, value)
   }
 }
+
+describe('Sesame account sign-in scope', () => {
+  it('asks only for scopes the Sesame account server issues and no product entitlements', () => {
+    const issued = ['openid', 'email', 'offline_access', 'sesame:products']
+    const requested = MAIL_OIDC_SCOPE.split(' ')
+    expect(requested.every((scope) => issued.includes(scope))).toBe(true)
+    expect(requested).toEqual(['openid', 'email'])
+  })
+})
+
+describe('Build settings', () => {
+  it('uses the default client id and mail domain when a container build leaves them empty', () => {
+    const config = readRuntimeConfig({
+      VITE_SESAME_OIDC_ISSUER: ' https://account.example.test ',
+      VITE_SESAME_OIDC_CLIENT_ID: '',
+      VITE_SESAME_MAIL_DOMAIN: '   ',
+    })
+    expect(config.oidcIssuer).toBe('https://account.example.test')
+    expect(config.oidcClientId).toBe('sesame-mail')
+    expect(config.mailDomain).toBe('mail.sesame.test')
+    expect(config.jmapUrl).toBe('')
+  })
+
+  it('keeps configured values', () => {
+    const config = readRuntimeConfig({ VITE_SESAME_OIDC_CLIENT_ID: 'mail-web', VITE_SESAME_MAIL_DOMAIN: 'mail.example.test' })
+    expect(config.oidcClientId).toBe('mail-web')
+    expect(config.mailDomain).toBe('mail.example.test')
+  })
+})
 
 describe('OIDC PKCE security', () => {
   const config = {

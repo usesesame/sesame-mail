@@ -216,6 +216,26 @@ describe('scheduled mail', () => {
   })
 })
 
+describe('sign in', () => {
+  beforeEach(() => {
+    navigation.urls = []
+    window.sessionStorage.clear()
+    window.history.replaceState({}, '', '/')
+  })
+
+  it('asks the account server for its own client id and scopes when the build left the client id empty', async () => {
+    vi.stubEnv('VITE_SESAME_OIDC_CLIENT_ID', '')
+    render(App)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Sign in with Sesame' }))
+    await waitFor(() => expect(navigation.urls).toHaveLength(1))
+    const target = new URL(navigation.urls[0])
+    expect(`${target.origin}${target.pathname}`).toBe(`${ISSUER}/oauth/authorize`)
+    expect(target.searchParams.get('client_id')).toBe('sesame-mail')
+    expect(target.searchParams.get('scope')).toBe('openid email')
+    expect(target.searchParams.get('redirect_uri')).toBe(`${window.location.origin}/callback`)
+  })
+})
+
 describe('sign out', () => {
   beforeEach(() => {
     navigation.urls = []
