@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
 import { tick } from 'svelte'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
@@ -96,7 +96,7 @@ describe('settings controls', () => {
     await fireEvent.click(within(document.querySelector('.message-list') as HTMLElement).getByText('Birch Books'))
     expect(layout.classList.contains('message-open')).toBe(true)
     await fireEvent.click(within(document.querySelector('.reading-pane') as HTMLElement).getByRole('button', { name: 'Archive' }))
-    expect(layout.classList.contains('message-open')).toBe(false)
+    await waitFor(() => expect(layout.classList.contains('message-open')).toBe(false))
   })
 })
 
@@ -297,8 +297,7 @@ describe('second review fixes', () => {
     const archive = within(document.querySelector('.reading-pane') as HTMLElement).getByRole('button', { name: 'Archive' })
     archive.focus()
     await fireEvent.click(archive)
-    await settle()
-    expect((document.activeElement as HTMLElement).classList.contains('message-row')).toBe(true)
+    await waitFor(() => expect((document.activeElement as HTMLElement).classList.contains('message-row')).toBe(true))
   })
 
   it('closes an open menu with Enter or Space on the trigger', async () => {

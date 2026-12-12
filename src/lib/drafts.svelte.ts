@@ -1,4 +1,5 @@
 import {
+  buildForwardQuote,
   buildReplyQuote,
   plainTextToHtml,
   serializeComposerHtml,
@@ -34,6 +35,13 @@ import type { SessionGuard } from './sessionGuard'
 import type { MailMessage, MailboxRole } from './types'
 
 export const AUTOSAVE_DELAY_MS = 1500
+export const MAX_FORWARD_ATTACHMENTS = 50
+
+export interface ForwardFile {
+  name: string
+  type: string
+  bytes: Uint8Array
+}
 
 export interface DraftAttachment {
   key: string
@@ -269,10 +277,16 @@ export class DraftManager {
     return this.add(this.base(patch))
   }
 
-  openReply(message: MailMessage, from: string): ComposeDraft {
+  openReply(message: MailMessage, from: string, recipients?: { to: string[]; cc: string[] }): ComposeDraft {
     const existing = this.visible.find((draft) => draft.replyToId === message.id)
     if (existing) {
       existing.state = 'open'
+      if (recipients && !existing.to.length && !existing.cc.length) {
+        existing.to = [...recipients.to]
+        existing.cc = [...recipients.cc]
+        existing.showCc = existing.showCc || recipients.cc.length > 0
+        this.update(existing.key, {})
+      }
       return existing
     }
     const subject = /^re:/i.test(message.subject) ? message.subject : `Re: ${message.subject}`
@@ -282,7 +296,9 @@ export class DraftManager {
     return this.add(
       this.base({
         from,
-        to: [message.from.email],
+        to: recipients ? [...recipients.to] : [message.from.email],
+        cc: recipients ? [...recipients.cc] : [],
+        showCc: Boolean(recipients?.cc.length),
         subject,
         quote: readable ? buildReplyQuote(message) : null,
         quotesEncrypted: encrypted && readable,
@@ -291,6 +307,47 @@ export class DraftManager {
         replyToId: message.id,
         host: 'inline',
         expanded: false,
+      }),
+    )
+  }
+
+  openForward(message: MailMessage, from: string, files: ForwardFile[] = []): ComposeDraft {
+    const subject = /^fwd?:/i.test(message.subject) ? message.subject : `Fwd: ${message.subject}`
+    const encrypted = Boolean(message.pgpArmor || message.pgpBlobId || message.security.encrypted)
+    const readable = !encrypted || message.security.decrypted
+    const attachments: DraftAttachment[] = []
+    let total = 0
+    let skipped = 0
+    const take = (size: number): boolean => {
+      if (attachments.length >= MAX_FORWARD_ATTACHMENTS || total + size > MAX_ATTACHMENT_TOTAL_BYTES) {
+        skipped += 1
+        return false
+      }
+      total += size
+      return true
+    }
+    if (encrypted) {
+      for (const file of readable ? files : []) {
+        if (!take(file.bytes.byteLength)) continue
+        const key = randomKey()
+        this.bytes.set(key, file.bytes)
+        attachments.push({ key, name: cleanAttachmentName(file.name), type: cleanMimeType(file.type), size: file.bytes.byteLength, local: true, status: 'ready' })
+      }
+    } else {
+      for (const att of message.attachments ?? []) {
+        if (!att.blobId || !take(att.size)) continue
+        attachments.push({ key: randomKey(), name: cleanAttachmentName(att.name), type: cleanMimeType(att.type ?? ''), size: att.size, blobId: att.blobId, status: 'ready' })
+      }
+    }
+    if (skipped) this.deps.notices.showError(ATTACHMENT_SIZE_MESSAGE)
+    return this.add(
+      this.base({
+        from,
+        subject,
+        quote: readable ? buildForwardQuote(message) : null,
+        quotesEncrypted: encrypted && readable,
+        attachments,
+        references: message.messageId?.length ? [...(message.references ?? []), ...message.messageId] : undefined,
       }),
     )
   }

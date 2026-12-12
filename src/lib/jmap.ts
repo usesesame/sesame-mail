@@ -85,6 +85,13 @@ export interface OutgoingAttachment {
   size: number
 }
 
+export interface EmailPatch {
+  mailboxIds?: string[]
+  addMailboxes?: string[]
+  removeMailboxes?: string[]
+  keywords?: Record<string, boolean>
+}
+
 export interface OutgoingMessage {
   from: MailAddress
   to: string[]
@@ -889,7 +896,7 @@ export class JmapClient {
       messageId: cleanMessageIds(item.messageId ?? undefined),
       inReplyTo: cleanMessageIds(item.inReplyTo ?? undefined),
       references: cleanMessageIds(item.references ?? undefined),
-      attachments: isDraft ? draftAttachments(item.attachments) : undefined,
+      attachments: isDraft || !(hasPgpArmor || findPgpAttachmentBlobId(item.attachments)) ? draftAttachments(item.attachments) : undefined,
       sizeBytes: isSafeSize(item.size) ? item.size : undefined,
       receivedAt,
       subject: typeof item.subject === 'string' ? item.subject : '(No subject)',
@@ -1039,6 +1046,102 @@ export class JmapClient {
       for (const id of chunk) (Object.hasOwn(done, id) ? updated : failed).push(id)
     }
     return { updated, failed }
+  }
+
+  async patchEmails(patches: Map<string, EmailPatch>): Promise<{ updated: string[]; failed: string[] }> {
+    const session = await this.discover()
+    const entries: Array<[string, Record<string, unknown>]> = []
+    for (const [id, patch] of patches) {
+      if (!isSafePathToken(id)) continue
+      const update: Record<string, unknown> = {}
+      if (patch.mailboxIds) {
+        const boxes = patch.mailboxIds.filter((box) => isSafePathToken(box))
+        if (!boxes.length) continue
+        update.mailboxIds = Object.fromEntries(boxes.map((box) => [box, true]))
+      }
+      for (const box of patch.removeMailboxes ?? []) if (isSafePathToken(box)) update[`mailboxIds/${box}`] = null
+      for (const box of patch.addMailboxes ?? []) if (isSafePathToken(box)) update[`mailboxIds/${box}`] = true
+      for (const [keyword, on] of Object.entries(patch.keywords ?? {})) {
+        if (!KEYWORD_PATTERN.test(keyword)) throw new Error('This change cannot be saved.')
+        update[`keywords/${keyword}`] = on ? true : null
+      }
+      if (Object.keys(update).length) entries.push([id, update])
+    }
+    const updated: string[] = []
+    const failed: string[] = []
+    for (let start = 0; start < entries.length; start += session.maxObjectsInSet) {
+      const chunk = entries.slice(start, start + session.maxObjectsInSet)
+      const responses = await this.callUnchecked([['Email/set', { accountId: session.accountId, update: Object.fromEntries(chunk) }, 'p0']])
+      const done = (responses[0]?.[1]?.updated as Record<string, unknown> | undefined) ?? {}
+      for (const [id] of chunk) (Object.hasOwn(done, id) ? updated : failed).push(id)
+    }
+    return { updated, failed }
+  }
+
+  async destroyEmailsBatched(ids: string[]): Promise<{ destroyed: string[]; failed: string[] }> {
+    const session = await this.discover()
+    const clean = [...new Set(ids.filter((id) => isSafePathToken(id)))]
+    const destroyed: string[] = []
+    const failed: string[] = []
+    for (let start = 0; start < clean.length; start += session.maxObjectsInSet) {
+      const chunk = clean.slice(start, start + session.maxObjectsInSet)
+      const responses = await this.callUnchecked([['Email/set', { accountId: session.accountId, destroy: chunk }, 'd0']])
+      const done = new Set((responses[0]?.[1]?.destroyed as unknown[] | undefined)?.filter((id): id is string => typeof id === 'string') ?? [])
+      for (const id of chunk) (done.has(id) ? destroyed : failed).push(id)
+    }
+    return { destroyed, failed }
+  }
+
+  async createMailbox(input: { name: string; parentId?: string | null; role?: 'archive' | 'snoozed' }): Promise<string> {
+    const session = await this.discover()
+    const name = input.name.trim()
+    if (!name || hasUnsafeTextChars(name)) throw new Error('That folder name cannot be used.')
+    const create: Record<string, unknown> = { name, parentId: input.parentId && isSafePathToken(input.parentId) ? input.parentId : null }
+    if (input.role) create.role = input.role
+    const responses = await this.callUnchecked([['Mailbox/set', { accountId: session.accountId, create: { f0: create } }, 'b0']])
+    const created = (responses[0]?.[1]?.created as Record<string, { id?: unknown }> | undefined)?.f0?.id
+    if (typeof created !== 'string' || !isSafePathToken(created)) throw new Error('The folder could not be created.')
+    return created
+  }
+
+  async renameMailbox(id: string, name: string): Promise<void> {
+    const session = await this.discover()
+    const clean = name.trim()
+    if (!isSafePathToken(id) || !clean || hasUnsafeTextChars(clean)) throw new Error('That folder name cannot be used.')
+    const responses = await this.callUnchecked([['Mailbox/set', { accountId: session.accountId, update: { [id]: { name: clean } } }, 'b0']])
+    if (!Object.hasOwn((responses[0]?.[1]?.updated as Record<string, unknown> | undefined) ?? {}, id)) throw new Error('The folder could not be renamed.')
+  }
+
+  async destroyMailbox(id: string): Promise<void> {
+    const session = await this.discover()
+    if (!isSafePathToken(id)) throw new Error('The folder could not be deleted.')
+    const responses = await this.callUnchecked([['Mailbox/set', { accountId: session.accountId, destroy: [id], onDestroyRemoveEmails: false }, 'b0']])
+    const destroyed = (responses[0]?.[1]?.destroyed as unknown[] | undefined) ?? []
+    if (!destroyed.includes(id)) throw new Error('The folder could not be deleted.')
+  }
+
+  async emailIdsIn(mailboxId: string, max = 10_000): Promise<{ ids: string[]; complete: boolean }> {
+    if (!isSafePathToken(mailboxId)) return { ids: [], complete: true }
+    const session = await this.discover()
+    const ids: string[] = []
+    const page = Math.min(500, session.maxObjectsInGet)
+    for (;;) {
+      const responses = await this.call([['Email/query', { accountId: session.accountId, filter: { inMailbox: mailboxId }, position: ids.length, limit: page }, 'q0']])
+      const found = ((responses[0]?.[1]?.ids as unknown[] | undefined) ?? []).filter((id): id is string => typeof id === 'string' && isSafePathToken(id))
+      ids.push(...found)
+      if (found.length < page) return { ids: [...new Set(ids)], complete: true }
+      if (ids.length >= max) return { ids: [...new Set(ids)].slice(0, max), complete: false }
+    }
+  }
+
+  async threadEmailIds(threadId: string): Promise<string[]> {
+    if (!isSafePathToken(threadId)) return []
+    const session = await this.discover()
+    const responses = await this.call([['Thread/get', { accountId: session.accountId, ids: [threadId] }, 't0']])
+    const list = (responses[0]?.[1]?.list as Array<{ id?: unknown; emailIds?: unknown }> | undefined) ?? []
+    const thread = list.find((item) => item?.id === threadId)
+    const ids = Array.isArray(thread?.emailIds) ? thread.emailIds : []
+    return ids.filter((id): id is string => typeof id === 'string' && isSafePathToken(id)).slice(0, session.maxObjectsInGet)
   }
 
   async moveToMailbox(messageId: string, targetMailboxId: string): Promise<void> {

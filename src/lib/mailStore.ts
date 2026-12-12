@@ -266,15 +266,34 @@ export class MailStore {
   moveLocal(id: string, targetFolderId: string, fromFolderId?: string): void {
     const current = this.base.get(id)
     if (!current) return
+    const kept = (current.mailboxIds ?? []).filter((box) => box !== fromFolderId && box !== targetFolderId)
+    this.placeLocal([id], () => (fromFolderId ? [...kept, targetFolderId] : [targetFolderId]))
+  }
+
+  placeLocal(ids: string[], next: (message: MailMessage) => string[], keywords?: Record<string, boolean>): void {
     this.localSeq += 1
-    const before = current.mailboxIds ?? []
-    const kept = before.filter((box) => box !== fromFolderId && box !== targetFolderId)
-    const mailboxIds = fromFolderId ? [...kept, targetFolderId] : [targetFolderId]
-    const unread = this.withOverrides(current).unread ? 1 : 0
-    for (const box of before) if (!mailboxIds.includes(box)) this.addCorrection(box, -1, -unread)
-    for (const box of mailboxIds) if (!before.includes(box)) this.addCorrection(box, 1, unread)
-    this.setLocal(id, { ...current, mailboxIds, mailbox: placeOf(mailboxIds, this.placeById) })
-    this.emit({ upserted: [id], removed: [], folders: false })
+    const changed: string[] = []
+    for (const id of ids) {
+      const current = this.base.get(id)
+      if (!current) continue
+      const before = current.mailboxIds ?? []
+      const mailboxIds = [...new Set(next(current))]
+      const unread = this.withOverrides(current).unread ? 1 : 0
+      for (const box of before) if (!mailboxIds.includes(box)) this.addCorrection(box, -1, -unread)
+      for (const box of mailboxIds) if (!before.includes(box)) this.addCorrection(box, 1, unread)
+      let nextKeywords = current.keywords
+      if (keywords) {
+        const set = new Set(current.keywords ?? [])
+        for (const [keyword, on] of Object.entries(keywords)) {
+          if (on) set.add(keyword)
+          else set.delete(keyword)
+        }
+        nextKeywords = [...set]
+      }
+      this.setLocal(id, { ...current, mailboxIds, keywords: nextKeywords, mailbox: placeOf(mailboxIds, this.placeById) })
+      changed.push(id)
+    }
+    if (changed.length) this.emit({ upserted: changed, removed: [], folders: false })
   }
 
   setPending(ids: string[], keyword: string, on: boolean): void {

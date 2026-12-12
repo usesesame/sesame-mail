@@ -29,7 +29,7 @@ afterEach(() => {
   for (const workspace of running.splice(0)) workspace.stop()
 })
 
-function make(options: { factory: IDBFactory; model?: JmapModel; locks?: LockManager; onSessionEnded?: () => void }) {
+function make(options: { factory: IDBFactory; model?: JmapModel; locks?: LockManager; onSessionEnded?: () => void; afterSync?: () => void }) {
   const model = options.model ?? new JmapModel()
   const store = new MailStore()
   const workspace = new MailWorkspace({
@@ -39,6 +39,7 @@ function make(options: { factory: IDBFactory; model?: JmapModel; locks?: LockMan
     factory: options.factory,
     locks: options.locks,
     timers: inertTimers,
+    afterSync: options.afterSync,
   })
   running.push(workspace)
   const client = new JmapClient(ORIGIN, 'fictional-token', model.fetch)
@@ -137,6 +138,30 @@ describe('mail workspace', () => {
     }
     expect(await workspace.markSeen([id], true)).toEqual([])
     await vi.waitFor(() => expect(methods).toContain('Mailbox/changes'), { timeout: 2000 })
+  })
+
+  it('loads every message of a conversation, including ones outside the open folder', async () => {
+    const factory = new IDBFactory()
+    const { model, workspace, client } = make({ factory })
+    const first = model.deliver({ minutes: 1, threadId: 'tplans' })
+    const filed = model.deliver({ minutes: 2, threadId: 'tplans', mailbox: model.addMailbox('Archive', 'archive') })
+    model.deliver({ minutes: 3, threadId: 'tother' })
+    await workspace.start(client, 'ada@mail.example.test')
+    expect(workspace.store.has(filed)).toBe(false)
+    expect((await workspace.loadThread('tplans')).sort()).toEqual([first, filed].sort())
+    expect(workspace.store.has(filed)).toBe(true)
+    workspace.stop()
+    expect(await workspace.loadThread('tplans')).toEqual([])
+  })
+
+  it('runs the after sync step after each refresh', async () => {
+    const factory = new IDBFactory()
+    const afterSync = vi.fn()
+    const { workspace, client } = make({ factory, afterSync })
+    await workspace.start(client, 'ada@mail.example.test')
+    const before = afterSync.mock.calls.length
+    await workspace.refresh()
+    expect(afterSync.mock.calls.length).toBe(before + 1)
   })
 
   it('reports an ended session once and stops background work', async () => {

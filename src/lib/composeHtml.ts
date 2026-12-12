@@ -157,6 +157,26 @@ export function buildReplyQuote(message: MailMessage): ComposedBody {
   }
 }
 
+export function buildForwardQuote(message: MailMessage): ComposedBody {
+  const source = message.htmlBody && !message.pgpArmor && !message.pgpBlobId ? serializeComposerHtml(message.htmlBody) : null
+  const originalText = source?.text ?? message.textBody.trim()
+  const when = new Date(message.receivedAt)
+  const date = Number.isNaN(when.getTime()) ? message.receivedAt : when.toUTCString()
+  const sender = message.from.name ? `${message.from.name} <${message.from.email}>` : message.from.email
+  const lines = [
+    'Forwarded message',
+    `From: ${sender}`,
+    `Date: ${date}`,
+    `Subject: ${message.subject}`,
+    `To: ${message.to.map((item) => item.email).join(', ')}`,
+  ]
+  const quotedHtml = source?.html ?? plainTextToHtml(originalText)
+  return {
+    html: `<p>${lines.map((line) => escapeHtml(line)).join('<br>')}</p><blockquote>${quotedHtml}</blockquote>`,
+    text: `${lines.join('\n')}\n\n${originalText}`,
+  }
+}
+
 const ATTACHMENT_HINT = /\b(attached|attachment|attachments|attaching|enclosed)\b/i
 
 export function mentionsAttachment(text: string): boolean {

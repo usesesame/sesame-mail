@@ -263,6 +263,19 @@ export class MailSync {
     this.states.email = state
   }
 
+  loadMessages(ids: string[]): Promise<void> {
+    return this.enqueue(async () => {
+      const missing = [...new Set(ids)].filter((id) => !this.store.has(id))
+      if (!missing.length) return
+      const batch = await this.client.getEmails(missing)
+      this.guard()
+      const messages = await this.client.mapRecords(batch.records, this.store.placeById, false)
+      this.guard()
+      this.store.upsert(messages)
+      await this.flush()
+    })
+  }
+
   ensureFolder(folderId: string): Promise<void> {
     if (this.pages[folderId]) return Promise.resolve()
     return this.loadMore(folderId).then(() => undefined)
@@ -337,20 +350,25 @@ export class MailSync {
     })
   }
 
-  async markSeen(ids: string[], seen: boolean): Promise<string[]> {
+  markSeen(ids: string[], seen: boolean): Promise<string[]> {
+    return this.markKeyword(ids, '$seen', seen)
+  }
+
+  async markKeyword(ids: string[], keyword: string, on: boolean): Promise<string[]> {
     const targets = ids.filter((id) => {
       const message = this.store.get(id)
-      return message && message.unread === seen
+      if (!message) return false
+      return keyword === '$seen' ? message.unread === on : (message.keywords ?? []).includes(keyword) !== on
     })
     if (!targets.length) return []
-    this.store.setPending(targets, '$seen', seen)
+    this.store.setPending(targets, keyword, on)
     try {
-      const { updated, failed } = await this.client.setKeyword(targets, '$seen', seen)
-      this.store.settlePending(updated, '$seen', true)
-      this.store.settlePending(failed, '$seen', false)
+      const { updated, failed } = await this.client.setKeyword(targets, keyword, on)
+      this.store.settlePending(updated, keyword, true)
+      this.store.settlePending(failed, keyword, false)
       return failed
     } catch (err) {
-      this.store.settlePending(targets, '$seen', false)
+      this.store.settlePending(targets, keyword, false)
       if (isAuthFailure(err)) this.failAuth()
       throw err
     }

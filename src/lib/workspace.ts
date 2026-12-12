@@ -18,6 +18,7 @@ export interface WorkspaceOptions {
   locks?: LockManager
   timers?: PushTimers
   pageSize?: number
+  afterSync?(): void
 }
 
 export class MailWorkspace {
@@ -27,6 +28,7 @@ export class MailWorkspace {
   private cache: MailCache | null = null
   private writer: WriterLock | null = null
   private account = ''
+  private client: JmapClient | null = null
   private generation = 0
   private cacheGeneration = 0
   private deltaTimer: ReturnType<typeof setTimeout> | null = null
@@ -48,6 +50,7 @@ export class MailWorkspace {
     const gen = ++this.generation
     this.ended = false
     this.account = account
+    this.client = client
     this.store.clear()
     const sync = new MailSync({ client, store: this.store, pageSize: this.options.pageSize, onAuthFailure: () => this.sessionEnded(gen) })
     this.sync = sync
@@ -65,6 +68,7 @@ export class MailWorkspace {
     this.push = push
     push.start()
     this.scheduleBackfill()
+    this.options.afterSync?.()
   }
 
   stop(): void {
@@ -74,6 +78,7 @@ export class MailWorkspace {
     this.push = null
     this.sync?.stop()
     this.sync = null
+    this.client = null
     if (this.deltaTimer) clearTimeout(this.deltaTimer)
     if (this.backfillTimer) clearTimeout(this.backfillTimer)
     this.deltaTimer = null
@@ -152,7 +157,10 @@ export class MailWorkspace {
     if (this.deltaTimer || !this.sync) return
     this.deltaTimer = setTimeout(() => {
       this.deltaTimer = null
-      void this.sync?.delta().catch(() => undefined)
+      void this.sync
+        ?.delta()
+        .then(() => this.options.afterSync?.())
+        .catch(() => undefined)
     }, DELTA_DEBOUNCE_MS)
   }
 
@@ -164,6 +172,19 @@ export class MailWorkspace {
       if (err instanceof SyncStoppedError) return
       throw err
     }
+    this.options.afterSync?.()
+  }
+
+  async loadThread(threadId: string): Promise<string[]> {
+    const sync = this.sync
+    const client = this.client
+    if (!sync || !client) return []
+    let ids: string[] = []
+    await this.quiet(async () => {
+      ids = await client.threadEmailIds(threadId)
+      await sync.loadMessages(ids)
+    })
+    return ids
   }
 
   async openFolder(folderId: string): Promise<void> {
@@ -182,10 +203,14 @@ export class MailWorkspace {
     await this.quiet(() => this.sync?.loadBodies(ids))
   }
 
-  async markSeen(ids: string[], seen: boolean): Promise<string[]> {
+  markSeen(ids: string[], seen: boolean): Promise<string[]> {
+    return this.markKeyword(ids, '$seen', seen)
+  }
+
+  async markKeyword(ids: string[], keyword: string, on: boolean): Promise<string[]> {
     if (!this.sync) return []
     try {
-      const failed = await this.sync.markSeen(ids, seen)
+      const failed = await this.sync.markKeyword(ids, keyword, on)
       this.scheduleDelta()
       return failed
     } catch (err) {
