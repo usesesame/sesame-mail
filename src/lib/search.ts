@@ -3,6 +3,7 @@ import type { MailMessage } from './types'
 
 export const MAX_QUERY_CHARS = 500
 export const MAX_TERMS = 32
+export const MAX_WORDS = 64
 export const DATE_ERROR = 'Use dates like 2026-12-31.'
 
 export type SearchField = 'text' | 'from' | 'to' | 'subject'
@@ -107,7 +108,9 @@ export function parseQuery(input: string): ParsedQuery {
       parsed.empty = false
       continue
     } else if (operator === 'in') {
-      parsed.folders.push({ value: fold(value).trim(), negate })
+      const folder = fold(value).trim()
+      if (!folder) continue
+      parsed.folders.push({ value: folder, negate })
       parsed.empty = false
       continue
     } else if (operator === 'before' || operator === 'after') {
@@ -127,18 +130,14 @@ export function parseQuery(input: string): ParsedQuery {
     }
     pushTerm(parsed, field, value, negate, phrase)
   }
+  if (parsed.empty && !parsed.error && query.trim()) parsed.impossible = true
   return parsed
 }
 
 function pushTerm(parsed: ParsedQuery, field: SearchField, value: string, negate: boolean, phrase: boolean): void {
-  const parts = words(value)
-  if (!parts.length) {
-    if (!negate && value.trim()) {
-      parsed.impossible = true
-      parsed.empty = false
-    }
-    return
-  }
+  const used = parsed.terms.reduce((total, term) => total + term.words.length, 0)
+  const parts = words(value).slice(0, Math.max(0, MAX_WORDS - used))
+  if (!parts.length) return
   parsed.terms.push({ field, words: parts, phrase: phrase && parts.length > 1, negate })
   parsed.empty = false
 }
@@ -223,8 +222,14 @@ export class MailSearchIndex {
 
   apply(change: StoreChange, lookup: (id: string) => MailMessage | undefined): void {
     this.lookup = lookup
-    for (const id of change.removed) this.pending.add(id)
-    for (const id of change.upserted) this.pending.add(id)
+    for (const id of change.removed) {
+      this.remove(id)
+      this.pending.delete(id)
+    }
+    for (const id of change.upserted) {
+      this.remove(id)
+      this.pending.add(id)
+    }
   }
 
   private flush(): void {
@@ -320,4 +325,3 @@ export function messageMatches(query: ParsedQuery, message: MailMessage): boolea
   if (query.after !== null && !(time >= query.after)) return false
   return true
 }
-

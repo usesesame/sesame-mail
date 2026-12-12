@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { DATE_ERROR, MAX_QUERY_CHARS, MAX_TERMS, MailSearchIndex, folderMatcher, fold, messageMatches, parseQuery, type ParsedQuery } from '../src/lib/search'
+import { DATE_ERROR, MAX_QUERY_CHARS, MAX_TERMS, MAX_WORDS, MailSearchIndex, folderMatcher, fold, messageMatches, parseQuery, type ParsedQuery } from '../src/lib/search'
 import type { MailMessage } from '../src/lib/types'
 
 function message(id: string, overrides: Partial<MailMessage> = {}): MailMessage {
@@ -97,6 +97,26 @@ describe('search operators', () => {
   })
 })
 
+describe('punctuation and symbols', () => {
+  it('ignores tokens with no letters or digits next to real words', () => {
+    const mail = [message('a', { subject: 'Tom & Jerry invoice weekly' }), message('b', { subject: 'Other' })]
+    expect(run(mail, 'tom & jerry')).toEqual(['a'])
+    expect(run(mail, '"tom & jerry"')).toEqual(['a'])
+    expect(run(mail, 'invoice - weekly')).toEqual(['a'])
+    expect(run(mail, 'invoice 🎉')).toEqual(['a'])
+    expect(run(mail, '& 🎉 -')).toEqual([])
+    expect(parseQuery('& 🎉').impossible).toBe(true)
+    expect(run(mail, 'in:"" tom')).toEqual(['a'])
+    expect(parseQuery('in:""').folders).toEqual([])
+  })
+
+  it('caps the words in a long phrase', () => {
+    const phrase = `"${Array.from({ length: 240 }, (_, i) => String.fromCharCode(97 + (i % 26))).join(' ')}"`
+    const parsed = parseQuery(phrase)
+    expect(parsed.terms.reduce((total, term) => total + term.words.length, 0)).toBe(MAX_WORDS)
+  })
+})
+
 describe('text folding', () => {
   it('finds accented and full-width text with plain letters and the other way round', () => {
     const mail = [message('z', { subject: 'Žalia šviesa', preview: 'ＡＢＣ ｄｅｆ' }), message('y', { subject: 'Café menu' })]
@@ -145,10 +165,28 @@ describe('index upkeep', () => {
     expect(looked).toEqual([])
     const query = parseQuery('ferry')
     expect([...index.search(query, () => true).ids]).toEqual(['m3'])
-    expect(looked.sort()).toEqual(['m3', 'm4'])
+    expect(looked).toEqual(['m3'])
     expect(index.search(parseQuery('subject:"subject 4"'), () => true).ids.has('m4')).toBe(false)
     expect(index.search(parseQuery('subject:"subject 3"'), () => true).ids.has('m3')).toBe(false)
     expect(index.size).toBe(49)
+  })
+
+  it('drops decrypted words as soon as the store locks or removes a message', () => {
+    const index = new MailSearchIndex()
+    const opened = message('s', { textBody: 'zebrasecretword', security: { encrypted: true, decrypted: true, signed: false, verified: false } })
+    const other = message('t', { textBody: 'quietotherword' })
+    const all = new Map([['s', opened], ['t', other]])
+    index.update(opened)
+    index.update(other)
+    const postings = (index as unknown as { postings: Map<string, Set<string>> }).postings
+    expect(postings.has('zebrasecretword')).toBe(true)
+    all.set('s', { ...opened, textBody: '', security: { encrypted: false, decrypted: false, signed: false, verified: false } })
+    index.apply({ upserted: ['s'], removed: [], folders: false }, (id) => all.get(id))
+    expect(postings.has('zebrasecretword')).toBe(false)
+    all.delete('t')
+    index.apply({ upserted: [], removed: ['t'], folders: false }, (id) => all.get(id))
+    expect(postings.has('quietotherword')).toBe(false)
+    expect([...index.search(parseQuery('weekly'), () => true).ids]).toEqual(['s'])
   })
 
   it('answers within the budget at 50,000 messages', () => {

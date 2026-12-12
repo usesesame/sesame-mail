@@ -101,6 +101,29 @@ describe('search', () => {
     expect(row('s1')).toBeTruthy()
   })
 
+  it('says a date is wrong when the date is the whole query', async () => {
+    server.messages = [mail('d1', 'mb-in', 1, { subject: 'Dated note' })]
+    await signIn('d1')
+    const search = screen.getByRole('searchbox', { name: 'Search mail' })
+    await fireEvent.input(search, { target: { value: 'before:2026-13-45' } })
+    await waitFor(() => expect(document.querySelector('.search-note')?.textContent).toBe('Use dates like 2026-12-31.'))
+  })
+
+  it('offers Delete forever and Not spam for results that are in Trash or Junk', async () => {
+    server.messages = [mail('t1', 'mb-trash', 1, { subject: 'Binned ferry' }), mail('j1', 'mb-junk', 1, { subject: 'Junk ferry' }), mail('i1', 'mb-in', 2, { subject: 'Inbox note' })]
+    await signIn('i1')
+    const search = screen.getByRole('searchbox', { name: 'Search mail' })
+    await fireEvent.input(search, { target: { value: 'ferry in:trash' } })
+    await waitFor(() => expect(row('t1')).toBeTruthy(), { timeout: 15_000 })
+    await fireEvent.click(check('t1'))
+    expect(screen.getByRole('button', { name: 'Delete selected forever' })).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: 'Clear selection' }))
+    await fireEvent.input(search, { target: { value: 'ferry in:junk' } })
+    await waitFor(() => expect(row('j1')).toBeTruthy())
+    await fireEvent.click(check('j1'))
+    expect(screen.getByRole('button', { name: 'Selected are not spam' })).toBeTruthy()
+  }, 30_000)
+
   it('says when a date is wrong, when older mail is still loading and when encrypted mail needs the key', async () => {
     server.messages = [
       mail('e1', 'mb-in', 2, {

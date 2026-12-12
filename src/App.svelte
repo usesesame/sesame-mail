@@ -793,6 +793,7 @@
   const searchNote = $derived.by(() => {
     void storeVersion
     if (parsedSearch.error) return parsedSearch.error
+    if (!searching) return ''
     const notes: string[] = []
     if (!workspace.everyFolderLoaded()) notes.push('Older mail is still loading.')
     if (searchOutcome?.unreadableBodies) notes.push(unlockedPrivateKey ? 'Encrypted mail is searched inside after you open it.' : 'Unlock your key to search inside encrypted mail.')
@@ -1350,7 +1351,7 @@
 
   function remove(ids: string[]): Promise<void> | void {
     if (!ids.length) return
-    if (folderScoped && currentFolderId === store.ids.trash) {
+    if (inTrashScope(ids)) {
       mailDialog = { kind: 'forever', ids, busy: false }
       return
     }
@@ -1410,8 +1411,16 @@
     leaveMessage(ids, openId)
   }
 
-  function isJunkView(): boolean {
-    return folderScoped && Boolean(store.ids.junk) && currentFolderId === store.ids.junk
+  function allIn(ids: string[], box: string | undefined): boolean {
+    return Boolean(box) && ids.length > 0 && ids.every((id) => Boolean(box && store.get(id)?.mailboxIds?.includes(box)))
+  }
+
+  function inTrashScope(ids: string[]): boolean {
+    return folderScoped ? Boolean(store.ids.trash) && currentFolderId === store.ids.trash : allIn(ids, store.ids.trash)
+  }
+
+  function isJunkView(ids: string[]): boolean {
+    return folderScoped ? Boolean(store.ids.junk) && currentFolderId === store.ids.junk : allIn(ids, store.ids.junk)
   }
 
   function snoozeLabel(at: Date): string {
@@ -1574,7 +1583,7 @@
     const allIds = bulk ? checkedIds('all') : openIds('all')
     if (shortcut === 'archive') return void archive(folderIds)
     if (shortcut === 'delete') return void remove(folderIds)
-    if (shortcut === 'spam') return void reportJunk(folderIds, !isJunkView())
+    if (shortcut === 'spam') return void reportJunk(folderIds, !isJunkView(folderIds))
     if (shortcut === 'star') {
       const on = !allIds.every((id) => store.get(id)?.keywords?.includes('$flagged'))
       return void setFlag(allIds, '$flagged', on)
@@ -2637,12 +2646,13 @@
               />
               <kbd>/</kbd>
             </label>
-            {#if searching && searchNote}
+            {#if searchNote}
               <p class="search-note" role="status">{searchNote}</p>
             {/if}
 
             {#if checked.size > 0}
-              {@const inTrash = folderScoped && currentFolderId === store.ids.trash}
+              {@const inTrash = inTrashScope(checkedIds('folder'))}
+              {@const inJunk = isJunkView(checkedIds('folder'))}
               <div class="bulk-bar" role="toolbar" aria-label="Selected conversations">
                 <span class="bulk-count">{checked.size} selected</span>
                 <button type="button" class="icon-button" title="Clear selection" aria-label="Clear selection" onclick={() => (checked = new Set())}>
@@ -2667,8 +2677,8 @@
                   <button type="button" class="icon-button" title="Move to folder" aria-label="Move selected to folder" onclick={() => openMoveDialog(checkedIds('folder'))}>
                     {@render actionIcon('move')}
                   </button>
-                  <button type="button" class="icon-button" title={isJunkView() ? 'Not spam' : 'Report spam'} aria-label={isJunkView() ? 'Selected are not spam' : 'Report selected as spam'} onclick={() => void reportJunk(checkedIds('folder'), !isJunkView())}>
-                    {@render actionIcon(isJunkView() ? 'inbox' : 'spam')}
+                  <button type="button" class="icon-button" title={inJunk ? 'Not spam' : 'Report spam'} aria-label={inJunk ? 'Selected are not spam' : 'Report selected as spam'} onclick={() => void reportJunk(checkedIds('folder'), !inJunk)}>
+                    {@render actionIcon(inJunk ? 'inbox' : 'spam')}
                   </button>
                   <button type="button" class="icon-button" title="Snooze" aria-label="Snooze selected" onclick={() => openSnooze(checkedIds('folder'))}>
                     {@render actionIcon('snooze')}
@@ -2777,8 +2787,8 @@
                   <button
                     type="button"
                     class="icon-button"
-                    title={folderScoped && currentFolderId === store.ids.trash ? 'Delete forever' : 'Move to trash'}
-                    aria-label={folderScoped && currentFolderId === store.ids.trash ? 'Delete forever' : 'Move to trash'}
+                    title={inTrashScope(openIds('folder')) ? 'Delete forever' : 'Move to trash'}
+                    aria-label={inTrashScope(openIds('folder')) ? 'Delete forever' : 'Move to trash'}
                     onclick={() => void remove(openIds('folder'))}
                   >
                     {@render actionIcon('trash')}
@@ -2811,7 +2821,7 @@
                         <button type="button" role="menuitem" onclick={() => { moreOpen = false; markUnread([selectedMessage.id]) }}>Mark as unread</button>
                         <button type="button" role="menuitem" onclick={() => { moreOpen = false; openMoveDialog(openIds('folder')) }}>Move to folder</button>
                         <button type="button" role="menuitem" onclick={() => { moreOpen = false; openSnooze(openIds('folder')) }}>Snooze</button>
-                        {#if isJunkView()}
+                        {#if isJunkView(openIds('folder'))}
                           <button type="button" role="menuitem" onclick={() => { moreOpen = false; void reportJunk(openIds('folder'), false) }}>Not spam</button>
                         {:else}
                           <button type="button" role="menuitem" onclick={() => { moreOpen = false; void reportJunk(openIds('folder'), true) }}>Report spam</button>
