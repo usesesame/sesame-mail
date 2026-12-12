@@ -10,6 +10,7 @@ function parseOrigin(raw) {
   try {
     const parsed = new URL(raw)
     if (parsed.protocol === 'https:') return parsed.origin
+    if (parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)) return parsed.origin
   } catch {
     return null
   }
@@ -30,15 +31,21 @@ const imageOrigins = new Set(["'self'"])
 const proxyOrigin = parseOrigin(process.env.VITE_SESAME_IMAGE_PROXY_ORIGIN)
 if (proxyOrigin) imageOrigins.add(proxyOrigin)
 
-const headers = [
-  '/*',
-  `  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src ${[...imageOrigins].join(' ')}; connect-src ${[...connectOrigins].join(' ')}; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'`,
-  '  Cross-Origin-Opener-Policy: same-origin',
-  '  Referrer-Policy: no-referrer',
-  '  X-Content-Type-Options: nosniff',
-  '  X-Frame-Options: DENY',
-  '  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()',
-  '',
-].join('\n')
+const headerLines = [
+  `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src ${[...imageOrigins].join(' ')}; connect-src ${[...connectOrigins].join(' ')}; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'`,
+  'Cross-Origin-Opener-Policy: same-origin',
+  'Referrer-Policy: no-referrer',
+  'X-Content-Type-Options: nosniff',
+  'X-Frame-Options: DENY',
+  'Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()',
+]
 
-writeFileSync(join(distDir, '_headers'), headers, 'utf8')
+writeFileSync(join(distDir, '_headers'), ['/*', ...headerLines.map((line) => `  ${line}`), ''].join('\n'), 'utf8')
+
+const nginxDirectives = headerLines.map((line) => {
+  const separator = line.indexOf(':')
+  const name = line.slice(0, separator)
+  const value = line.slice(separator + 1).trim()
+  return `add_header ${name} "${value.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}" always;`
+})
+writeFileSync(join(distDir, 'security-headers.conf'), `${nginxDirectives.join('\n')}\n`, 'utf8')

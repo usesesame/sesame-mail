@@ -1,0 +1,69 @@
+name: Sesame Mail CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm audit --omit=dev --audit-level=high
+
+      - run: npm run ci
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: The image refuses to build without the live settings
+        run: |
+          if docker build --tag sesame-mail:unset . > build.log 2>&1; then
+            echo "The image built without VITE_SESAME_* settings." >&2
+            exit 1
+          fi
+          grep 'VITE_SESAME_OIDC_ISSUER is not set' build.log || { cat build.log; exit 1; }
+
+      - name: The image builds with complete settings
+        run: |
+          docker build --tag sesame-mail:ci \
+            --build-arg VITE_SESAME_OIDC_ISSUER=https://api.example.invalid \
+            --build-arg VITE_SESAME_JMAP_URL=https://mail-engine.example.invalid \
+            --build-arg VITE_SESAME_ACCOUNT_API_URL=https://api.example.invalid \
+            --build-arg VITE_SESAME_ACCOUNT_ORIGIN=https://account.example.invalid \
+            --build-arg VITE_SESAME_MAIL_DOMAIN=example.invalid \
+            .
+
+      - name: The image serves the app with its security headers
+        run: |
+          docker run --detach --name mail --read-only --tmpfs /tmp:uid=101,gid=101,mode=0700 \
+            --cap-drop ALL --publish 127.0.0.1:8080:8080 sesame-mail:ci
+          for attempt in $(seq 1 30); do curl -fsS http://127.0.0.1:8080/ >/dev/null && break; sleep 1; done
+          headers=$(curl -fsSI http://127.0.0.1:8080/callback)
+          echo "$headers"
+          echo "$headers" | grep -i '^content-security-policy:.*connect-src .*https://mail-engine.example.invalid'
+          echo "$headers" | grep -i '^cross-origin-opener-policy: same-origin'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/security-headers.conf)" = 404
+          test "$(docker top mail -o pid,uid,args | awk '/nginx: master/ {print $2}')" = 101
