@@ -137,6 +137,23 @@ describe('push channel', () => {
     push.stop()
   })
 
+  it('runs a delta only for mail changes in the signed in account', async () => {
+    const timers = new FakeTimers()
+    const s = stream()
+    const onChange = vi.fn()
+    const push = new PushChannel({ open: async () => s.response, onChange, onAuthFailure: vi.fn(), timers, accountId: () => 'b' })
+    push.start()
+    await flush()
+    expect(onChange).toHaveBeenCalledTimes(1)
+    s.send('event: state\ndata: {"@type":"StateChange","changed":{"other":{"Email":"s2"}}}\n\n')
+    await flush()
+    expect(onChange).toHaveBeenCalledTimes(1)
+    s.send(stateEvent)
+    await flush()
+    expect(onChange).toHaveBeenCalledTimes(2)
+    push.stop()
+  })
+
   it('reconnects with growing delays and jitter up to the cap', async () => {
     const timers = new FakeTimers()
     const open = vi.fn(async () => {

@@ -60,7 +60,7 @@ beforeEach(() => {
   server.mailboxes = [
     { id: 'mb-in', name: 'Inbox', role: 'inbox', totalEmails: 9, unreadEmails: 7 },
     { id: 'mb-sent', name: 'Sent Items', role: 'sent' },
-    { id: 'mb-drafts', name: 'Drafts', role: 'drafts' },
+    { id: 'mb-drafts', name: 'Drafts', role: 'drafts', totalEmails: 2 },
     { id: 'mb-junk', name: 'Junk Mail', role: 'junk', unreadEmails: 2 },
     { id: 'mb-trash', name: 'Deleted Items', role: 'trash' },
     { id: 'mb-proj', name: 'Projects', role: null, unreadEmails: 1 },
@@ -122,6 +122,27 @@ describe('live mailbox', () => {
     expect(within(nav()).getByLabelText('6 unread').textContent).toBe('6')
     expect((server.messages[0].keywords as Record<string, boolean>).$seen).toBe(true)
   })
+
+  it('keeps the Drafts count steady while a new draft saves again and again', async () => {
+    await signIn()
+    expect(within(nav()).getByLabelText('2 drafts').textContent).toBe('2')
+    const draftCreates = () =>
+      server.count((call) => {
+        const calls = (call.body as { methodCalls?: Array<[string, Record<string, unknown>]> } | undefined)?.methodCalls
+        return calls?.[0]?.[0] === 'Email/set' && Boolean(calls[0][1].create)
+      })
+    await fireEvent.click(screen.getAllByRole('button', { name: 'Compose' })[0])
+    const subject = screen.getByRole('textbox', { name: 'Subject' })
+    await fireEvent.input(subject, { target: { value: 'Plans' } })
+    await waitFor(() => expect(draftCreates()).toBe(1), { timeout: 4000 })
+    await waitFor(() => expect(within(nav()).getByLabelText('3 drafts').textContent).toBe('3'))
+    await fireEvent.input(subject, { target: { value: 'Plans for Friday' } })
+    await waitFor(() => expect(draftCreates()).toBe(2), { timeout: 4000 })
+    await fireEvent.input(subject, { target: { value: 'Plans for Friday night' } })
+    await waitFor(() => expect(draftCreates()).toBe(3), { timeout: 4000 })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(within(nav()).getByLabelText('3 drafts').textContent).toBe('3')
+  }, 15_000)
 
   it('puts the unread mark back and says so when the server refuses it', async () => {
     server.failSeen = true

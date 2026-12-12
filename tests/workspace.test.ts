@@ -126,6 +126,19 @@ describe('mail workspace', () => {
     expect(names).not.toContain(await cacheName(ORIGIN, 'ada@mail.example.test'))
   })
 
+  it('checks the server again soon after a read mark saves', async () => {
+    const factory = new IDBFactory()
+    const { model, workspace, client } = make({ factory })
+    const id = model.deliver({ minutes: 1 })
+    await workspace.start(client, 'ada@mail.example.test')
+    const methods: string[] = []
+    model.hook = async (method) => {
+      methods.push(method)
+    }
+    expect(await workspace.markSeen([id], true)).toEqual([])
+    await vi.waitFor(() => expect(methods).toContain('Mailbox/changes'), { timeout: 2000 })
+  })
+
   it('reports an ended session once and stops background work', async () => {
     const factory = new IDBFactory()
     const onSessionEnded = vi.fn()

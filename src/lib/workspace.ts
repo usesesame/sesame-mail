@@ -185,7 +185,9 @@ export class MailWorkspace {
   async markSeen(ids: string[], seen: boolean): Promise<string[]> {
     if (!this.sync) return []
     try {
-      return await this.sync.markSeen(ids, seen)
+      const failed = await this.sync.markSeen(ids, seen)
+      this.scheduleDelta()
+      return failed
     } catch (err) {
       if (err instanceof SyncStoppedError) return []
       return ids

@@ -121,6 +121,32 @@ describe('mail store', () => {
     expect([store.totalCount('tr'), store.unreadCount('in')]).toEqual([1, 1])
   })
 
+  it('keeps the Drafts count steady while a draft is saved again and again', () => {
+    const store = new MailStore()
+    store.setMailboxes([{ id: 'dr', name: 'Drafts', role: 'drafts', parentId: null, sortOrder: 0, totalEmails: 3, unreadEmails: 0 }])
+    store.replace(message({ id: 'd1', mailbox: 'drafts', mailboxIds: ['dr'], unread: false }))
+    expect(store.totalCount('dr')).toBe(4)
+    for (const [old, next] of [['d1', 'd2'], ['d2', 'd3'], ['d3', 'd4']]) {
+      store.removeLocal([old])
+      store.replace(message({ id: next, mailbox: 'drafts', mailboxIds: ['dr'], unread: false }))
+      expect(store.totalCount('dr')).toBe(4)
+    }
+    store.replace(message({ id: 'd4', mailbox: 'drafts', mailboxIds: ['dr'], unread: false, subject: 'Edited' }))
+    expect(store.totalCount('dr')).toBe(4)
+    store.setMailboxes([{ id: 'dr', name: 'Drafts', role: 'drafts', parentId: null, sortOrder: 0, totalEmails: 4, unreadEmails: 0 }], store.countMark())
+    expect(store.totalCount('dr')).toBe(4)
+  })
+
+  it('counts mail added on this device in its folder and its unread state', () => {
+    const store = countedStore()
+    store.replace(message({ id: 's1', mailboxIds: ['in'], unread: true }))
+    expect([store.totalCount('in'), store.unreadCount('in')]).toEqual([3, 2])
+    store.replace(message({ id: 's1', mailboxIds: ['in'], unread: false }))
+    expect([store.totalCount('in'), store.unreadCount('in')]).toEqual([3, 1])
+    store.replace(message({ id: 's1', mailboxIds: ['tr'], unread: false }))
+    expect([store.totalCount('in'), store.totalCount('tr')]).toEqual([2, 2])
+  })
+
   it('counts a read mark that is saving from the state before it, even after a newer copy arrives', () => {
     const store = countedStore()
     store.setPending(['a'], '$seen', true)

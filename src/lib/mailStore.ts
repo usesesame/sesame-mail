@@ -196,6 +196,17 @@ export class MailStore {
   }
 
   replace(message: MailMessage): void {
+    const previous = this.base.get(message.id)
+    const before = previous?.mailboxIds ?? []
+    const after = message.mailboxIds ?? []
+    const wasUnread = previous?.unread ? 1 : 0
+    const isUnread = message.unread ? 1 : 0
+    this.localSeq += 1
+    for (const box of before) if (!after.includes(box)) this.addCorrection(box, -1, -wasUnread)
+    for (const box of after) {
+      if (!before.includes(box)) this.addCorrection(box, 1, isUnread)
+      else if (wasUnread !== isUnread) this.addCorrection(box, 0, isUnread - wasUnread)
+    }
     this.base.set(message.id, message)
     this.emit({ upserted: [message.id], removed: [], folders: false })
   }

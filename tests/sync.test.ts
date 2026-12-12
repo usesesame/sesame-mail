@@ -228,6 +228,51 @@ describe('mail sync', () => {
     expect(store.unreadCount('in')).toBe(1)
   })
 
+  it('drops a read mark correction once a later sync finds the folder counts unchanged', async () => {
+    const model = new JmapModel()
+    const original = model.fetch
+    let holdSet = false
+    let holdChanges = false
+    let releaseSet!: () => void
+    let releaseChanges!: () => void
+    const setHeld = new Promise<void>((resolve) => (releaseSet = resolve))
+    const changesHeld = new Promise<void>((resolve) => (releaseChanges = resolve))
+    let setWaiting = false
+    let changesWaiting = false
+    model.fetch = async (input, init) => {
+      const body = typeof init?.body === 'string' ? init.body : ''
+      if (holdChanges && body.includes('"Email/changes"')) {
+        holdChanges = false
+        changesWaiting = true
+        await changesHeld
+      }
+      const response = await original(input, init)
+      if (holdSet && body.includes('"Email/set"')) {
+        holdSet = false
+        setWaiting = true
+        await setHeld
+      }
+      return response
+    }
+    const { store, sync } = setup({ model })
+    const id = model.deliver({ minutes: 1 })
+    model.deliver({ minutes: 2 })
+    await sync.start()
+    expect(store.unreadCount('in')).toBe(2)
+    holdSet = true
+    const saving = sync.markSeen([id], true)
+    await vi.waitFor(() => expect(setWaiting).toBe(true))
+    holdChanges = true
+    const racing = sync.delta()
+    await vi.waitFor(() => expect(changesWaiting).toBe(true))
+    releaseSet()
+    expect(await saving).toEqual([])
+    releaseChanges()
+    await racing
+    await sync.delta()
+    expect(store.unreadCount('in')).toBe(1)
+  })
+
   it('restores the row when saving $seen fails', async () => {
     const { model, store, sync } = setup()
     const id = model.deliver({ minutes: 1 })
