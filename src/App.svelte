@@ -8,6 +8,7 @@
   import SanitizedNodes from './lib/components/SanitizedNodes.svelte'
   import SesameMailMark from './lib/components/SesameMailMark.svelte'
   import StorageView from './lib/components/StorageView.svelte'
+  import RulesSettings from './lib/components/RulesSettings.svelte'
   import Toast from './lib/components/Toast.svelte'
   import { collectContacts } from './lib/contacts'
   import { DraftManager, formatSendTime, partlyCanceledMessage } from './lib/drafts.svelte'
@@ -33,6 +34,7 @@
     MAX_DISPLAY_NAME_LENGTH,
     MAX_SIGNATURE_LENGTH,
     SEND_LATER_LIMIT_SECONDS,
+    type MailIdentity,
     type ScheduledSend,
   } from './lib/jmap'
   import {
@@ -82,6 +84,8 @@
   import { MailStore } from './lib/mailStore'
   import { MailWorkspace } from './lib/workspace'
   import { MailActions, WakeTimer, type MoveResult } from './lib/actions'
+  import { MailNotifier, browserNotifyDeps } from './lib/notify'
+  import { blockedNotice, cleanBlockEntry } from './lib/serverSettings'
   import { MAX_FOLDER_NAME, conversationRows, rangeIds, replyAllRecipients, shortcutFor, snoozeChoices, wakeTime, type ConversationRow, type Shortcut } from './lib/organise'
   import Dialog from './lib/components/Dialog.svelte'
   import type {
@@ -100,14 +104,16 @@
     | { kind: 'folder'; mode: 'create' | 'rename'; folderId: string; name: string; error: string; busy: boolean }
     | { kind: 'deleteFolder'; folderId: string; name: string; messages: number; error: string; busy: boolean }
     | { kind: 'forever'; ids: string[]; busy: boolean }
+    | { kind: 'block'; email: string; domain: string; choice: 'address' | 'domain'; ids: string[]; foreign: string | null; error: string; busy: boolean }
     | { kind: 'snooze'; ids: string[]; from: string; at: string; error: string; busy: boolean }
     | { kind: 'move'; ids: string[] }
     | { kind: 'help' }
-  type SettingsSection = 'general' | 'compose' | 'addresses' | 'encryption' | 'apps' | 'storage' | 'export' | 'account'
+  type SettingsSection = 'general' | 'compose' | 'rules' | 'addresses' | 'encryption' | 'apps' | 'storage' | 'export' | 'account'
 
   const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSection; label: string; icon: string }> = [
     { id: 'general', label: 'General', icon: 'M20 7h-9M14 17H5M17 20a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM7 10a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z' },
     { id: 'compose', label: 'Compose', icon: 'M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z' },
+    { id: 'rules', label: 'Rules', icon: 'M3 5h18l-7 8v6l-4 2v-8Z' },
     { id: 'addresses', label: 'Addresses', icon: 'M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Zm0 0v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1' },
     { id: 'encryption', label: 'Encryption', icon: 'M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4' },
     { id: 'apps', label: 'Mail apps', icon: 'M4 5h16v11H4zM8 20h8M12 16v4' },
@@ -195,6 +201,9 @@
   let quotaBytes = $state(isDemoMode ? 15_000_000_000 : 0)
   let usedBytes = $state(isDemoMode ? 2_140_000_000 : 0)
   let identityId = $state('')
+  let identities = $state<MailIdentity[]>([])
+  let alertNote = $state('')
+  const notifier = new MailNotifier(browserNotifyDeps())
   let displayName = $state(isDemoMode ? 'Mira Kalne' : '')
   let signature = $state('')
   let nameDraft = $state(isDemoMode ? 'Mira Kalne' : '')
@@ -211,6 +220,10 @@
   let sessionExpired = $state(false)
   store.subscribe((change) => {
     searchIndex.apply(change, (id) => store.get(id))
+    if (change.upserted.length) {
+      const changed = change.upserted.map((id) => store.get(id)).filter((message): message is MailMessage => Boolean(message))
+      notifier.consider(changed, store.ids.inbox, preferences.notifications)
+    }
     messages = store.list()
     folders = store.folders
     storeVersion += 1
@@ -298,8 +311,8 @@
   const drafts: DraftManager = new DraftManager({
     client: () => jmapClient,
     mailboxIds: () => store.ids,
-    displayName: () => displayName,
-    signature: () => signature,
+    displayName: (from) => identityFor(from)?.name || displayName,
+    signature: (from) => identityFor(from)?.textSignature ?? signature,
     defaultFrom: () => accountAddress || fromOptions[0] || '',
     undoSeconds: () => preferences.undoSendSeconds,
     canHold: () => sendCaps.futureRelease && preferences.undoSendSeconds <= sendCaps.sendLaterLimitSeconds,
@@ -1014,6 +1027,7 @@
       const primary = profile.primaryAddress.toLowerCase()
       const identity =
         identityResult.value.find((item) => item.email.toLowerCase() === primary) ?? identityResult.value[0]
+      identities = identityResult.value
       identityId = identity?.id ?? ''
       displayName = identity?.name ?? ''
       signature = identity?.textSignature ?? ''
@@ -1022,6 +1036,7 @@
     }
     if (mailResult.status === 'fulfilled') {
       sessionExpired = false
+      notifier.start()
       selectedId = filteredMessages[0]?.id ?? ''
       cacheKey = null
       syncCacheKey()
@@ -1136,6 +1151,7 @@
     appPasswords = []
     cacheKey = null
     wakeTimer.stop()
+    notifier.stop()
     void workspace.signOut()
     sessionExpired = false
     scheduled = []
@@ -1155,6 +1171,8 @@
     activeAliasId = ''
     authError = ''
     identityId = ''
+    identities = []
+    alertNote = ''
     displayName = ''
     signature = ''
     nameDraft = ''
@@ -1460,6 +1478,90 @@
 
   function openMoveDialog(ids: string[]): void {
     if (ids.length) mailDialog = { kind: 'move', ids }
+  }
+
+  function identityFor(from: string): MailIdentity | undefined {
+    const wanted = from.trim().toLowerCase()
+    return identities.find((item) => item.email.toLowerCase() === wanted)
+  }
+
+  function primaryIdentityId(): string {
+    const primary = accountAddress.toLowerCase()
+    return (identities.find((item) => item.email.toLowerCase() === primary) ?? identities[0])?.id ?? ''
+  }
+
+  function chooseIdentity(id: string): void {
+    const identity = identities.find((item) => item.id === id)
+    if (!identity) return
+    identityId = id
+    nameDraft = identity.name
+    signatureDraft = identity.textSignature
+    identityError = ''
+  }
+
+  function ruleFolders(): Array<{ id: string; name: string }> {
+    return folders.filter((folder) => folder.role !== 'drafts' && folder.role !== 'sent' && folder.role !== 'snoozed').map((folder) => ({ id: folder.id, name: folderLabel(folder) }))
+  }
+
+  async function toggleAlerts(): Promise<void> {
+    alertNote = ''
+    if (preferences.notifications) {
+      updatePreferences({ notifications: false })
+      return
+    }
+    const permission = await notifier.enable()
+    if (permission === 'granted') updatePreferences({ notifications: true })
+    else if (permission === 'denied') alertNote = 'Alerts are blocked in your browser settings for this site.'
+    else if (permission === 'unsupported') alertNote = 'This browser cannot show alerts.'
+  }
+
+  function openBlockDialog(message: MailMessage, ids: string[]): void {
+    const email = message.from.email.trim().toLowerCase()
+    const at = email.lastIndexOf('@')
+    const own = new Set([accountAddress, ...identities.map((item) => item.email)].map((item) => item.slice(item.lastIndexOf('@') + 1).toLowerCase()))
+    const domain = at > 0 && !own.has(email.slice(at + 1)) ? email.slice(at + 1) : ''
+    mailDialog = { kind: 'block', email, domain, choice: 'address', ids, foreign: null, error: '', busy: false }
+    const client = jmapClient
+    if (!client) return
+    const gen = guard.snapshot()
+    void client
+      .getServerSettings()
+      .then((snapshot) => {
+        if (guard.isCurrent(gen) && mailDialog?.kind === 'block') mailDialog.foreign = snapshot.foreignScript
+      })
+      .catch(() => undefined)
+  }
+
+  async function blockSender(): Promise<void> {
+    const current = mailDialog
+    if (current?.kind !== 'block' || current.busy) return
+    let entry: string
+    try {
+      entry = cleanBlockEntry(current.choice === 'domain' ? `@${current.domain}` : current.email)
+    } catch (err) {
+      current.error = err instanceof Error ? err.message : 'Could not block.'
+      return
+    }
+    const client = jmapClient
+    if (!client) {
+      mailDialog = null
+      return
+    }
+    const gen = guard.snapshot()
+    current.busy = true
+    try {
+      await client.blockSender(entry)
+    } catch (err) {
+      if (guard.isCurrent(gen) && mailDialog === current) {
+        current.error = err instanceof Error ? err.message : 'Could not block.'
+        current.busy = false
+      }
+      return
+    }
+    if (!guard.isCurrent(gen)) return
+    mailDialog = null
+    notices.show(blockedNotice(entry))
+    if (current.ids.length && !isJunkView(current.ids)) await reportJunk(current.ids, true)
   }
 
   function moveTargets(): MailFolder[] {
@@ -1972,8 +2074,11 @@
       }
       if (!guard.isCurrent(gen)) return
     }
-    displayName = clean.name
-    signature = clean.textSignature
+    identities = identities.map((item) => (item.id === identityId ? { ...item, name: clean.name, textSignature: clean.textSignature } : item))
+    if (!jmapClient || identityId === primaryIdentityId()) {
+      displayName = clean.name
+      signature = clean.textSignature
+    }
     nameDraft = clean.name
     signatureDraft = clean.textSignature
     notices.show('Name and signature saved.')
@@ -2186,6 +2291,7 @@
       wideQuery?.removeEventListener('change', onWidthChange)
       document.removeEventListener('visibilitychange', onVisibility)
       wakeTimer.stop()
+      notifier.stop()
       workspace.stop()
     }
   })
@@ -2827,6 +2933,9 @@
                         {:else}
                           <button type="button" role="menuitem" onclick={() => { moreOpen = false; void reportJunk(openIds('folder'), true) }}>Report spam</button>
                         {/if}
+                        {#if jmapClient || isDemoMode}
+                          <button type="button" role="menuitem" onclick={() => { moreOpen = false; if (selectedMessage) openBlockDialog(selectedMessage, openIds('folder')) }}>Block sender</button>
+                        {/if}
                         <button type="button" role="menuitem" onclick={() => { moreOpen = false; void exportSelectedEml() }}>Export EML</button>
                       </div>
                     {/if}
@@ -3157,6 +3266,21 @@
                     onclick={() => updatePreferences({ smartCards: !preferences.smartCards })}
                   ></button>
                 </div>
+                <div class="list-row">
+                  <div>
+                    <div class="row-title" id="pref-alerts">New mail alerts</div>
+                    <p class="row-note">{alertNote || 'Shows the sender and subject while Mail is open in a tab.'}</p>
+                  </div>
+                  <button
+                    type="button"
+                    class="switch"
+                    class:on={preferences.notifications && notifier.permission === 'granted'}
+                    role="switch"
+                    aria-checked={preferences.notifications && notifier.permission === 'granted'}
+                    aria-labelledby="pref-alerts"
+                    onclick={() => void toggleAlerts()}
+                  ></button>
+                </div>
               </div>
             {:else if settingsSection === 'compose'}
               <h2 class="settings-title">Compose</h2>
@@ -3209,6 +3333,9 @@
                   <button type="button" class="secondary-button" onclick={() => chooseSettingsSection('addresses')}>Edit</button>
                 </div>
               </div>
+            {:else if settingsSection === 'rules'}
+              <h2 class="settings-title">Rules</h2>
+              <RulesSettings client={jmapClient} folders={ruleFolders()} {notices} {guard} />
             {:else if settingsSection === 'storage'}
               <h2 class="settings-title">Storage</h2>
               <StorageView
@@ -3235,6 +3362,16 @@
                   </div>
                 </div>
                 <form class="stacked-form" onsubmit={(e) => void handleSaveIdentity(e)}>
+                  {#if identities.length > 1}
+                    <label class="field">
+                      <span>Address</span>
+                      <select value={identityId} onchange={(event) => chooseIdentity(event.currentTarget.value)}>
+                        {#each identities as identity (identity.id)}
+                          <option value={identity.id}>{identity.email}</option>
+                        {/each}
+                      </select>
+                    </label>
+                  {/if}
                   <label class="field">
                     <span>Name shown to people you write to</span>
                     <input type="text" bind:value={nameDraft} maxlength={MAX_DISPLAY_NAME_LENGTH} autocomplete="name" />
@@ -3570,6 +3707,30 @@
       <div class="modal-actions">
         <button type="button" class="secondary-button" onclick={() => (mailDialog = null)}>Cancel</button>
         <button type="button" class="danger-button" disabled={mailDialog.busy} onclick={() => void deleteForever()}>Delete forever</button>
+      </div>
+    </Dialog>
+  {:else if mailDialog?.kind === 'block'}
+    {@const blockState = mailDialog}
+    <Dialog title="Block sender" onclose={() => (mailDialog = null)}>
+      <div class="block-choices" role="radiogroup" aria-label="Who to block">
+        <label class="check-label">
+          <input type="radio" name="block-choice" checked={blockState.choice === 'address'} onchange={() => (blockState.choice = 'address')} />
+          <span>{blockState.email}</span>
+        </label>
+        {#if blockState.domain}
+          <label class="check-label">
+            <input type="radio" name="block-choice" checked={blockState.choice === 'domain'} onchange={() => (blockState.choice = 'domain')} />
+            <span>Everyone at {blockState.domain}</span>
+          </label>
+        {/if}
+      </div>
+      <p class="dialog-text">Their mail will go to Junk.{blockState.foreign ? ` Filters from ${blockState.foreign} will be turned off.` : ''}</p>
+      {#if blockState.error}
+        <p class="form-error" role="alert">{blockState.error}</p>
+      {/if}
+      <div class="modal-actions">
+        <button type="button" class="secondary-button" onclick={() => (mailDialog = null)}>Cancel</button>
+        <button type="button" class="danger-button" disabled={blockState.busy} onclick={() => void blockSender()}>Block</button>
       </div>
     </Dialog>
   {:else if mailDialog?.kind === 'snooze'}

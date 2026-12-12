@@ -34,6 +34,12 @@ export class FakeServer {
   mailboxState = 1
   jmapStatus: number | null = null
   heldCancels: Array<() => void> = []
+  identities: Array<Record<string, unknown>> = [{ id: 'id-1', email: ADDRESS, name: 'Mira Kalne', textSignature: '' }]
+  vacation: Record<string, unknown> = { id: 'singleton', isEnabled: false, subject: null, textBody: null, fromDate: null, toDate: null }
+  rules: Array<Record<string, unknown>> = []
+  blocked: Array<{ id: string; address: string }> = []
+  scripts: Array<{ id: string; name: string; isActive: boolean }> = []
+  settingsUsing: string[][] = []
   private nextId = 1
 
   route(key: string, handler: Handler): void {
@@ -102,6 +108,42 @@ export class FakeServer {
 
   private sentOnce = false
 
+  private activateManaged(): void {
+    if (!this.scripts.some((item) => item.name === 'managed')) this.scripts.push({ id: 'sc-managed', name: 'managed', isActive: false })
+    for (const script of this.scripts) script.isActive = script.name === 'managed'
+  }
+
+  private settingsCall([name, args, callId]: [string, Record<string, unknown>, string]): [string, Record<string, unknown>, string] {
+    if (name === 'VacationResponse/get') return [name, { list: [{ ...this.vacation }] }, callId]
+    if (name === 'x:MailRule/get') return [name, { list: this.rules.map((rule) => structuredClone(rule)) }, callId]
+    if (name === 'x:BlockedSender/get') return [name, { list: this.blocked.map((item) => ({ ...item })) }, callId]
+    if (name === 'SieveScript/get') return [name, { list: this.scripts.map((item) => ({ ...item })) }, callId]
+    if (name === 'VacationResponse/set') {
+      Object.assign(this.vacation, (args.update as Record<string, Record<string, unknown>>).singleton)
+      this.activateManaged()
+      return [name, { updated: { singleton: null } }, callId]
+    }
+    const list = name === 'x:MailRule/set' ? this.rules : this.blocked
+    const created: Record<string, { id: string }> = {}
+    for (const [key, value] of Object.entries((args.create as Record<string, Record<string, unknown>> | undefined) ?? {})) {
+      const id = `${name === 'x:MailRule/set' ? 'ru' : 'bl'}-${this.nextId++}`
+      ;(list as Array<Record<string, unknown>>).push({ ...value, id })
+      created[key] = { id }
+    }
+    const updated: Record<string, null> = {}
+    for (const [id, patch] of Object.entries((args.update as Record<string, Record<string, unknown>> | undefined) ?? {})) {
+      const item = (list as Array<Record<string, unknown>>).find((entry) => entry.id === id)
+      if (!item) continue
+      Object.assign(item, patch)
+      updated[id] = null
+    }
+    const destroy = (args.destroy as string[] | undefined) ?? []
+    if (name === 'x:MailRule/set') this.rules = this.rules.filter((rule) => !destroy.includes(String(rule.id)))
+    else this.blocked = this.blocked.filter((item) => !destroy.includes(item.id))
+    this.activateManaged()
+    return [name, { created, updated, destroyed: destroy }, callId]
+  }
+
   emailState(): string {
     const text = JSON.stringify(this.messages)
     let hash = 0
@@ -116,6 +158,10 @@ export class FakeServer {
   private async jmap(body: { methodCalls: Array<[string, Record<string, unknown>, string]> }): Promise<Response> {
     if (this.jmapStatus) return json({}, this.jmapStatus)
     const first = body.methodCalls[0]?.[0]
+    if (first === 'VacationResponse/get' || first === 'VacationResponse/set' || first === 'x:MailRule/set' || first === 'x:BlockedSender/set') {
+      this.settingsUsing.push((body as { using?: string[] }).using ?? [])
+      return json({ methodResponses: body.methodCalls.map((call) => this.settingsCall(call)) })
+    }
     const refreshing = first === 'Mailbox/get' || first === 'Mailbox/changes' || first === 'Email/changes' || first === 'Email/query'
     if (refreshing && this.failRefresh && this.sentOnce) return json({}, 503)
     if (first === 'Mailbox/changes') {
@@ -171,7 +217,18 @@ export class FakeServer {
       })
     }
     if (first === 'Identity/get') {
-      return json({ methodResponses: [['Identity/get', { list: [{ id: 'id-1', email: ADDRESS, name: 'Mira Kalne', textSignature: '' }] }, 'i0']] })
+      return json({ methodResponses: [['Identity/get', { list: this.identities.map((item) => ({ ...item })) }, 'i0']] })
+    }
+    if (first === 'Identity/set') {
+      const [, args, callId] = body.methodCalls[0]
+      const updated: Record<string, null> = {}
+      for (const [id, patch] of Object.entries((args.update as Record<string, Record<string, unknown>> | undefined) ?? {})) {
+        const identity = this.identities.find((item) => item.id === id)
+        if (!identity) continue
+        Object.assign(identity, patch)
+        updated[id] = null
+      }
+      return json({ methodResponses: [['Identity/set', { updated }, callId]] })
     }
     if (first === 'Email/set') {
       if (this.failDraftMove && body.methodCalls[0][2] === 'm0') return json({}, 500)
