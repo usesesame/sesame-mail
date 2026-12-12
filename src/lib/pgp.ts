@@ -291,3 +291,17 @@ export async function decryptBytes(
 export async function publicKeyOf(key: OpenPGP.PrivateKey): Promise<OpenPGP.PublicKey> {
   return key.toPublic()
 }
+
+export async function encryptWithPassphrase(text: string, passphrase: string): Promise<string> {
+  if (!passphrase) throw new Error('Passphrase is required.')
+  const openpgp = await loadOpenPgp()
+  const message = await openpgp.createMessage({ text })
+  return String(await openpgp.encrypt({ message, passwords: [passphrase], format: 'armored' }))
+}
+
+export async function decryptWithPassphrase(armoredMessage: string, passphrase: string): Promise<string> {
+  const openpgp = await loadOpenPgp()
+  const message = await openpgp.readMessage({ armoredMessage })
+  const result = await openpgp.decrypt({ message, passwords: [passphrase], format: 'utf8' })
+  return String(result.data)
+}

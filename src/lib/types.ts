@@ -1,5 +1,20 @@
 export type MailboxRole = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash'
 
+export type SystemRole = MailboxRole | 'junk' | 'snoozed'
+
+export type FolderRole = SystemRole | 'folder'
+
+export interface MailFolder {
+  id: string
+  name: string
+  role: FolderRole
+  parentId: string | null
+  sortOrder: number
+  totalEmails: number
+  unreadEmails: number
+  depth: number
+}
+
 export interface MailAddress {
   name: string
   email: string
@@ -67,7 +82,12 @@ export interface MessageSecurity {
 
 export interface MailMessage {
   id: string
-  mailbox: MailboxRole
+  mailbox: FolderRole
+  mailboxIds?: string[]
+  threadId?: string
+  bodyLoaded?: boolean
+  hasAttachment?: boolean
+  blobId?: string
   unread: boolean
   draft?: boolean
   from: MailAddress
