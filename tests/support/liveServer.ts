@@ -155,6 +155,10 @@ export class FakeServer {
     return ids.flatMap((id) => this.messages.filter((item) => item.id === id))
   }
 
+  handleJmap(body: unknown): Promise<Response> {
+    return this.jmap(body as { methodCalls: Array<[string, Record<string, unknown>, string]> })
+  }
+
   private async jmap(body: { methodCalls: Array<[string, Record<string, unknown>, string]> }): Promise<Response> {
     if (this.jmapStatus) return json({}, this.jmapStatus)
     const first = body.methodCalls[0]?.[0]

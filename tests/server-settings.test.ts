@@ -131,14 +131,16 @@ function newMail(id: string, patch: Partial<MailMessage> = {}): MailMessage {
   }
 }
 
-function notifyDeps(state: { permission: NotifyPermission; lockHeld?: { value: boolean } }) {
+function notifyDeps(state: { permission: NotifyPermission; lockHeld?: { value: boolean }; attention?: boolean; now?: number }) {
   const shown: Array<{ title: string; body: string; tag: string }> = []
+  const locks: string[] = []
   const request = vi.fn(async () => state.permission)
   const deps: NotifyDeps = {
     permission: () => state.permission,
     request,
     show: (title, options) => shown.push({ title, ...options }),
-    lead: (onLead) => {
+    lead: (name, onLead) => {
+      locks.push(name)
       if (!state.lockHeld) {
         onLead()
         return () => undefined
@@ -150,10 +152,10 @@ function notifyDeps(state: { permission: NotifyPermission; lockHeld?: { value: b
         if (state.lockHeld) state.lockHeld.value = false
       }
     },
-    attention: () => false,
-    now: () => new Date(2026, 11, 12, 12, 0).getTime(),
+    attention: () => state.attention ?? false,
+    now: () => state.now ?? new Date(2026, 11, 12, 12, 0).getTime(),
   }
-  return { deps, shown, request }
+  return { deps, shown, request, locks }
 }
 
 describe('new mail alerts', () => {
@@ -171,7 +173,7 @@ describe('new mail alerts', () => {
   it('shows sender and subject for new Inbox mail only', () => {
     const { deps, shown } = notifyDeps({ permission: 'granted' })
     const notifier = new MailNotifier(deps)
-    notifier.start()
+    notifier.start('mira@mail.example.test', [])
     const count = notifier.consider(
       [
         newMail('n1'),
@@ -193,11 +195,11 @@ describe('new mail alerts', () => {
     const granted = notifyDeps({ permission: 'granted' })
     const off = new MailNotifier(granted.deps)
     expect(off.consider([newMail('a')], 'mb-in', true)).toBe(0)
-    off.start()
+    off.start('mira@mail.example.test', [])
     expect(off.consider([newMail('b')], 'mb-in', false)).toBe(0)
     const blocked = notifyDeps({ permission: 'denied' })
     const denied = new MailNotifier(blocked.deps)
-    denied.start()
+    denied.start('mira@mail.example.test', [])
     expect(denied.consider([newMail('c')], 'mb-in', true)).toBe(0)
     expect(granted.shown).toEqual([])
     expect(blocked.shown).toEqual([])
@@ -209,8 +211,8 @@ describe('new mail alerts', () => {
     const second = notifyDeps({ permission: 'granted', lockHeld })
     const tabA = new MailNotifier(first.deps)
     const tabB = new MailNotifier(second.deps)
-    tabA.start()
-    tabB.start()
+    tabA.start('mira@mail.example.test', [])
+    tabB.start('mira@mail.example.test', [])
     const batch = Array.from({ length: 6 }, (_, i) => newMail(`m${i}`, { subject: `Line\u2028${i}` }))
     tabA.consider(batch, 'mb-in', true)
     tabB.consider(batch, 'mb-in', true)
@@ -220,9 +222,67 @@ describe('new mail alerts', () => {
     expect(second.shown).toEqual([])
     tabA.stop()
     tabB.stop()
-    tabB.start()
+    tabB.start('mira@mail.example.test', [])
     tabB.consider([newMail('later', { receivedAt: new Date(2026, 11, 12, 12, 30).toISOString() })], 'mb-in', true)
     expect(second.shown).toHaveLength(1)
+  })
+
+  it('stays quiet while the tab has focus', () => {
+    const watched = notifyDeps({ permission: 'granted', attention: true })
+    const notifier = new MailNotifier(watched.deps)
+    notifier.start('mira@mail.example.test', [])
+    expect(notifier.consider([newMail('seen')], 'mb-in', true)).toBe(0)
+    expect(watched.shown).toEqual([])
+  })
+
+  it('measures new mail against server times, not the local clock', () => {
+    const fast = notifyDeps({ permission: 'granted', now: new Date(2026, 11, 12, 12, 30).getTime() })
+    const notifier = new MailNotifier(fast.deps)
+    notifier.start('mira@mail.example.test', [newMail('old', { receivedAt: new Date(2026, 11, 12, 12, 10).toISOString() })])
+    const count = notifier.consider(
+      [
+        newMail('old', { receivedAt: new Date(2026, 11, 12, 12, 10).toISOString() }),
+        newMail('older', { receivedAt: new Date(2026, 11, 12, 9, 0).toISOString() }),
+        newMail('arrived', { receivedAt: new Date(2026, 11, 12, 12, 20).toISOString() }),
+      ],
+      'mb-in',
+      true,
+    )
+    expect(count).toBe(1)
+    expect(fast.shown.map((item) => item.tag)).toEqual(['sesame-mail-arrived'])
+  })
+
+  it('keeps a separate alert tab for each account', () => {
+    const lockHeld = { value: false }
+    const first = notifyDeps({ permission: 'granted' })
+    const second = notifyDeps({ permission: 'granted', lockHeld })
+    new MailNotifier(first.deps).start('Mira@mail.example.test', [])
+    new MailNotifier(second.deps).start('lena@mail.example.test', [])
+    expect(first.locks).toEqual(['sesame-mail-notifier:mira@mail.example.test'])
+    expect(second.locks).toEqual(['sesame-mail-notifier:lena@mail.example.test'])
+  })
+
+  it('ignores a lock granted after the tab stopped', () => {
+    let grant: (() => void) | null = null
+    const shown: string[] = []
+    const notifier = new MailNotifier({
+      permission: () => 'granted',
+      request: async () => 'granted',
+      show: (_title, options) => shown.push(options.tag),
+      lead: (_name, onLead) => {
+        grant = onLead
+        return () => undefined
+      },
+      attention: () => false,
+      now: () => new Date(2026, 11, 12, 12, 0).getTime(),
+    })
+    notifier.start('mira@mail.example.test', [])
+    const stale = grant as (() => void) | null
+    notifier.stop()
+    notifier.start('mira@mail.example.test', [])
+    stale?.()
+    expect(notifier.consider([newMail('late')], 'mb-in', true)).toBe(0)
+    expect(shown).toEqual([])
   })
 })
 

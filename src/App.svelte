@@ -85,7 +85,7 @@
   import { MailWorkspace } from './lib/workspace'
   import { MailActions, WakeTimer, type MoveResult } from './lib/actions'
   import { MailNotifier, browserNotifyDeps } from './lib/notify'
-  import { blockedNotice, cleanBlockEntry } from './lib/serverSettings'
+  import { MAX_BLOCKED_SENDERS, blockedNotice, cleanBlockEntry } from './lib/serverSettings'
   import { MAX_FOLDER_NAME, conversationRows, rangeIds, replyAllRecipients, shortcutFor, snoozeChoices, wakeTime, type ConversationRow, type Shortcut } from './lib/organise'
   import Dialog from './lib/components/Dialog.svelte'
   import type {
@@ -104,7 +104,7 @@
     | { kind: 'folder'; mode: 'create' | 'rename'; folderId: string; name: string; error: string; busy: boolean }
     | { kind: 'deleteFolder'; folderId: string; name: string; messages: number; error: string; busy: boolean }
     | { kind: 'forever'; ids: string[]; busy: boolean }
-    | { kind: 'block'; email: string; domain: string; choice: 'address' | 'domain'; ids: string[]; foreign: string | null; error: string; busy: boolean }
+    | { kind: 'block'; email: string; domain: string; choice: 'address' | 'domain'; ids: string[]; foreign: string | null; blocked: string[]; checked: boolean; error: string; busy: boolean }
     | { kind: 'snooze'; ids: string[]; from: string; at: string; error: string; busy: boolean }
     | { kind: 'move'; ids: string[] }
     | { kind: 'help' }
@@ -1036,7 +1036,7 @@
     }
     if (mailResult.status === 'fulfilled') {
       sessionExpired = false
-      notifier.start()
+      notifier.start(accountAddress, store.list())
       selectedId = filteredMessages[0]?.id ?? ''
       cacheKey = null
       syncCacheKey()
@@ -1520,26 +1520,40 @@
     const at = email.lastIndexOf('@')
     const own = new Set([accountAddress, ...identities.map((item) => item.email)].map((item) => item.slice(item.lastIndexOf('@') + 1).toLowerCase()))
     const domain = at > 0 && !own.has(email.slice(at + 1)) ? email.slice(at + 1) : ''
-    mailDialog = { kind: 'block', email, domain, choice: 'address', ids, foreign: null, error: '', busy: false }
     const client = jmapClient
+    mailDialog = { kind: 'block', email, domain, choice: 'address', ids, foreign: null, blocked: [], checked: !client, error: '', busy: false }
+    const dialog = mailDialog
     if (!client) return
     const gen = guard.snapshot()
     void client
       .getServerSettings()
       .then((snapshot) => {
-        if (guard.isCurrent(gen) && mailDialog?.kind === 'block') mailDialog.foreign = snapshot.foreignScript
+        if (!guard.isCurrent(gen) || mailDialog !== dialog || dialog.kind !== 'block') return
+        dialog.foreign = snapshot.foreignScript
+        dialog.blocked = snapshot.blocked.map((item) => item.address.toLowerCase())
+        dialog.checked = true
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (guard.isCurrent(gen) && mailDialog === dialog && dialog.kind === 'block') dialog.error = 'Could not check your filters. Close this and try again.'
+      })
   }
 
   async function blockSender(): Promise<void> {
     const current = mailDialog
-    if (current?.kind !== 'block' || current.busy) return
+    if (current?.kind !== 'block' || current.busy || !current.checked) return
     let entry: string
     try {
       entry = cleanBlockEntry(current.choice === 'domain' ? `@${current.domain}` : current.email)
     } catch (err) {
       current.error = err instanceof Error ? err.message : 'Could not block.'
+      return
+    }
+    if (current.blocked.includes(entry)) {
+      current.error = 'That sender is already blocked.'
+      return
+    }
+    if (current.blocked.length >= MAX_BLOCKED_SENDERS) {
+      current.error = `You can block up to ${MAX_BLOCKED_SENDERS} senders.`
       return
     }
     const client = jmapClient
@@ -3730,7 +3744,7 @@
       {/if}
       <div class="modal-actions">
         <button type="button" class="secondary-button" onclick={() => (mailDialog = null)}>Cancel</button>
-        <button type="button" class="danger-button" disabled={blockState.busy} onclick={() => void blockSender()}>Block</button>
+        <button type="button" class="danger-button" disabled={blockState.busy || !blockState.checked} onclick={() => void blockSender()}>Block</button>
       </div>
     </Dialog>
   {:else if mailDialog?.kind === 'snooze'}

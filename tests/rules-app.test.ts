@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
-import { ACCOUNT_API, ADDRESS, FakeServer, endLiveSession, json, startLiveSession } from './support/liveServer'
+import { ACCOUNT_API, ADDRESS, FakeServer, JMAP, endLiveSession, json, startLiveSession } from './support/liveServer'
 
 vi.mock('../src/lib/navigate', () => ({ navigateTo: () => undefined }))
 
@@ -192,6 +192,16 @@ describe('rules the server acts on', () => {
       { id: 'id-1', email: ADDRESS, name: 'Mira Kalne', textSignature: 'Mira' },
       { id: 'id-2', email: 'work@mail.example.test', name: 'Mira at Work', textSignature: '' },
     ]
+    server.route(`GET ${ACCOUNT_API}/v1/mail/mailbox`, () =>
+      json({
+        primaryAddress: ADDRESS,
+        aliases: [{ id: 'al-1', address: 'work@mail.example.test', note: 'Work', active: true, createdAt: '2026-12-01T10:00:00Z' }],
+        customDomains: [],
+        planTier: 'free',
+        quotaBytes: 15e9,
+        usedBytes: 1e9,
+      }),
+    )
     await signIn('m1')
     await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
     await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }))
@@ -205,6 +215,122 @@ describe('rules the server acts on', () => {
     await fireEvent.click(screen.getAllByRole('button', { name: 'Compose' })[0])
     await waitFor(() => expect(document.querySelector('[data-composer]')?.textContent).toContain('Mira'))
     expect(document.querySelector('[data-composer]')?.textContent).not.toContain('Team lead')
+    const composer = document.querySelector('[data-composer]') as HTMLElement
+    const fromSelect = within(composer).getAllByRole('combobox').find((element) => element.tagName === 'SELECT') as HTMLSelectElement
+    await fireEvent.change(fromSelect, { target: { value: 'work@mail.example.test' } })
+    await waitFor(() => expect(composer.textContent).toContain('Team lead'))
+  })
+
+  it('waits for the filter check before it lets Block run', async () => {
+    server.messages = [mail('m1', 'mb-in', 1, { from: [{ name: 'Promo', email: 'deals@promo.example.test' }] })]
+    server.scripts = [{ id: 'sc-1', name: 'Desk filters', isActive: true }]
+    let releaseCheck: () => void = () => undefined
+    const checkHeld = new Promise<void>((resolve) => {
+      releaseCheck = resolve
+    })
+    server.route(`POST ${JMAP}/jmap/api`, async (_url, _init, body) => {
+      const first = (body as { methodCalls: Array<[string]> }).methodCalls[0]?.[0]
+      if (first === 'VacationResponse/get') await checkHeld
+      return server.handleJmap(body)
+    })
+    await signIn('m1')
+    await fireEvent.click(row('m1')!)
+    const pane = document.querySelector('.reading-pane') as HTMLElement
+    await fireEvent.click(within(pane).getByRole('button', { name: 'More actions' }))
+    await fireEvent.click(within(pane).getByRole('menuitem', { name: 'Block sender' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Block sender' })
+    const block = within(dialog).getByRole('button', { name: 'Block' }) as HTMLButtonElement
+    expect(block.disabled).toBe(true)
+    await fireEvent.click(block)
+    expect(settingsCalls('x:BlockedSender/set')).toBe(0)
+    releaseCheck()
+    await waitFor(() => expect(within(dialog).getByText('Their mail will go to Junk. Filters from Desk filters will be turned off.')).toBeTruthy())
+    expect(block.disabled).toBe(false)
+  })
+
+  it('keeps Block off when the filter check fails', async () => {
+    server.messages = [mail('m1', 'mb-in', 1, { from: [{ name: 'Promo', email: 'deals@promo.example.test' }] })]
+    server.route(`POST ${JMAP}/jmap/api`, async (_url, _init, body) => {
+      const first = (body as { methodCalls: Array<[string]> }).methodCalls[0]?.[0]
+      if (first === 'VacationResponse/get') return json({}, 503)
+      return server.handleJmap(body)
+    })
+    await signIn('m1')
+    await fireEvent.click(row('m1')!)
+    const pane = document.querySelector('.reading-pane') as HTMLElement
+    await fireEvent.click(within(pane).getByRole('button', { name: 'More actions' }))
+    await fireEvent.click(within(pane).getByRole('menuitem', { name: 'Block sender' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Block sender' })
+    await waitFor(() => expect(within(dialog).getByText('Could not check your filters. Close this and try again.')).toBeTruthy())
+    expect((within(dialog).getByRole('button', { name: 'Block' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(settingsCalls('x:BlockedSender/set')).toBe(0)
+  })
+
+  it('refuses a new block from the message menu once the list is full', async () => {
+    server.messages = [mail('m1', 'mb-in', 1, { from: [{ name: 'Promo', email: 'deals@promo.example.test' }] })]
+    server.blocked = Array.from({ length: 1024 }, (_, i) => ({ id: `b-${i}`, address: `sender${i}@spam.example.test` }))
+    await signIn('m1')
+    await fireEvent.click(row('m1')!)
+    const pane = document.querySelector('.reading-pane') as HTMLElement
+    await fireEvent.click(within(pane).getByRole('button', { name: 'More actions' }))
+    await fireEvent.click(within(pane).getByRole('menuitem', { name: 'Block sender' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Block sender' })
+    const block = within(dialog).getByRole('button', { name: 'Block' }) as HTMLButtonElement
+    await waitFor(() => expect(block.disabled).toBe(false))
+    await fireEvent.click(block)
+    await waitFor(() => expect(within(dialog).getByText('You can block up to 1024 senders.')).toBeTruthy())
+    expect(settingsCalls('x:BlockedSender/set')).toBe(0)
+  })
+
+  it('refuses to block a sender who is already blocked from the message menu', async () => {
+    server.messages = [mail('m1', 'mb-in', 1, { from: [{ name: 'Promo', email: 'deals@promo.example.test' }] })]
+    server.blocked = [{ id: 'b-1', address: 'deals@promo.example.test' }]
+    await signIn('m1')
+    await fireEvent.click(row('m1')!)
+    const pane = document.querySelector('.reading-pane') as HTMLElement
+    await fireEvent.click(within(pane).getByRole('button', { name: 'More actions' }))
+    await fireEvent.click(within(pane).getByRole('menuitem', { name: 'Block sender' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Block sender' })
+    const block = within(dialog).getByRole('button', { name: 'Block' }) as HTMLButtonElement
+    await waitFor(() => expect(block.disabled).toBe(false))
+    await fireEvent.click(block)
+    await waitFor(() => expect(within(dialog).getByText('That sender is already blocked.')).toBeTruthy())
+    expect(settingsCalls('x:BlockedSender/set')).toBe(0)
+  })
+
+  async function alertsAfterRefresh(on: boolean): Promise<string[]> {
+    const created: string[] = []
+    vi.stubGlobal(
+      'Notification',
+      Object.assign(
+        function Notification(title: string) {
+          created.push(title)
+        },
+        { permission: 'granted', requestPermission: async () => 'granted' },
+      ),
+    )
+    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+    try {
+      if (on) window.localStorage.setItem('sesame-mail.preferences', JSON.stringify({ notifications: true }))
+      server.messages = [mail('m1', 'mb-in', 1)]
+      await signIn('m1')
+      server.messages = [...server.messages, mail('m2', 'mb-in', 2, { keywords: {} })]
+      await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+      await waitFor(() => expect(row('m2')).toBeTruthy())
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      return created
+    } finally {
+      focus.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  }
+
+  it('shows an alert for new Inbox mail once the user turned alerts on', async () => {
+    expect(await alertsAfterRefresh(true)).toEqual(['Sender m2'])
+  })
+
+  it('shows no alert while alerts are off, even with browser permission', async () => {
+    expect(await alertsAfterRefresh(false)).toEqual([])
   })
 
   it('says when the browser cannot show alerts and never asks again after a denial', async () => {

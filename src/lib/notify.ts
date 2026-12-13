@@ -6,7 +6,7 @@ export interface NotifyDeps {
   permission(): NotifyPermission
   request(): Promise<NotifyPermission>
   show(title: string, options: { body: string; tag: string }): void
-  lead(onLead: () => void): () => void
+  lead(name: string, onLead: () => void): () => void
   attention(): boolean
   now(): number
 }
@@ -22,6 +22,7 @@ function clean(text: string, max: number): string {
 
 export class MailNotifier {
   private leading = false
+  private generation = 0
   private release: (() => void) | null = null
   private since = Number.POSITIVE_INFINITY
   private remembered = new Set<string>()
@@ -32,15 +33,23 @@ export class MailNotifier {
     return this.deps.permission()
   }
 
-  start(): void {
+  start(account: string, known: readonly MailMessage[]): void {
     if (this.release) return
-    this.since = this.deps.now()
-    this.release = this.deps.lead(() => {
-      this.leading = true
+    let newest = Number.NEGATIVE_INFINITY
+    for (const message of known) {
+      const time = Date.parse(message.receivedAt)
+      if (Number.isFinite(time) && time > newest) newest = time
+      this.remember(message.id)
+    }
+    this.since = Number.isFinite(newest) ? newest : this.deps.now()
+    const generation = ++this.generation
+    this.release = this.deps.lead(`${LOCK_NAME}:${account.trim().toLowerCase()}`, () => {
+      if (generation === this.generation) this.leading = true
     })
   }
 
   stop(): void {
+    this.generation += 1
     this.release?.()
     this.release = null
     this.leading = false
@@ -99,23 +108,30 @@ export function browserNotifyDeps(): NotifyDeps {
         notice.close()
       }
     },
-    lead: (onLead) => {
+    lead: (name, onLead) => {
       const locks = typeof navigator === 'undefined' ? undefined : navigator.locks
       if (!locks) {
         onLead()
         return () => undefined
       }
       let release: () => void = () => undefined
+      let released = false
       const held = new Promise<void>((resolve) => {
         release = resolve
       })
+      const abort = new AbortController()
       void locks
-        .request(LOCK_NAME, () => {
+        .request(name, { signal: abort.signal }, () => {
+          if (released) return undefined
           onLead()
           return held
         })
         .catch(() => undefined)
-      return () => release()
+      return () => {
+        released = true
+        abort.abort()
+        release()
+      }
     },
     attention: () => typeof document !== 'undefined' && document.visibilityState === 'visible' && document.hasFocus(),
     now: () => Date.now(),
