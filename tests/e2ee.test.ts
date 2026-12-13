@@ -1130,7 +1130,7 @@ describe('Drafts and sends with a locked or unusable key', () => {
     const { client, calls, uploads } = fakeEngine()
     const { manager } = managerWith(client, () => ctx)
     const reply = manager.openReply(decrypted('enc-3', 'quoted secret 4471'), OWN)
-    expect(reply.sealed).toBe(false)
+    expect(reply.sealed).toBe(true)
     manager.update(reply.key, { html: '<p>answer</p>' })
     await manager.flush(reply.key)
     expect(uploads.join('') + JSON.stringify(calls)).not.toContain('4471')
@@ -1140,6 +1140,28 @@ describe('Drafts and sends with a locked or unusable key', () => {
     locked.update(lockedReply.key, { html: '<p>answer</p>' })
     await locked.flush(lockedReply.key)
     expect(uploads.join('') + JSON.stringify(calls)).not.toContain('5582')
+  })
+
+  it('keeps the protected subject of a reply or forward out of every saved draft, quote or not', async () => {
+    const ctx = await context()
+    const { client, calls, uploads } = fakeEngine()
+    const upsertDraft = vi.fn()
+    const { manager } = managerWith(client, () => ctx, { local: { upsertDraft, remove: vi.fn(), addSent: vi.fn() } })
+    const source = { ...decrypted('enc-9', 'quoted secret 6631'), subject: 'Quarterly plan 6620' }
+    const reply = manager.openReply(source, OWN)
+    expect(reply.subject).toBe('Re: Quarterly plan 6620')
+    manager.update(reply.key, { includeQuote: false, html: '<p>answer</p>' })
+    await manager.flush(reply.key)
+    const forward = manager.openForward(source, OWN)
+    manager.update(forward.key, { to: [LENA], includeQuote: false, html: '<p>see below</p>' })
+    await manager.flush(forward.key)
+    expect(uploads.length).toBeGreaterThan(1)
+    expect(uploads.join('\n') + JSON.stringify(calls)).not.toContain('6620')
+    expect(uploads.every((raw) => raw.includes('Subject: [...]'))).toBe(true)
+    const local = upsertDraft.mock.calls.at(-1)?.[0] as MailMessage
+    expect(local.outerSubject).toBe('[...]')
+    const inner = parseSealedDraft((await decryptBytes(local.pgpArmor as string, own.privateKey, own.publicKey)).data)
+    expect(inner?.headers.subject).toBe('Fwd: Quarterly plan 6620')
   })
 
   it('asks before a sealed draft goes out in plaintext because the own key was locked', async () => {

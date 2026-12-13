@@ -930,7 +930,7 @@
   const codeSender = $derived(selectedMessage ? trustedSenderDomain(selectedMessage.headers, runtime.mailHostname, selectedMessage.from) : null)
 
   const unsubscribe = $derived(
-    selectedMessage && selectedMessage.mailbox !== 'sent' && selectedMessage.mailbox !== 'drafts' ? unsubscribeOptions(selectedMessage.headers) : null,
+    selectedMessage && selectedMessage.mailbox !== 'sent' && selectedMessage.mailbox !== 'drafts' && selectedMessage.mailbox !== 'junk' ? unsubscribeOptions(selectedMessage.headers) : null,
   )
 
   function hostOf(url: string): string {
@@ -3256,7 +3256,7 @@
               {/if}
 
               <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-              <div class="reading-body" onclick={checkLink}>
+              <div class="reading-body" onclick={checkLink} onauxclick={checkLink}>
                 {#if (selectedMessage.pgpArmor || selectedMessage.pgpBlobId) && !selectedMessage.security.decrypted}
                   {#if !unlockedPrivateKey}
                     <p>

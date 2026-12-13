@@ -199,6 +199,8 @@ describe('structured cards', () => {
   it('ignores other script types, unknown types and thin cards', () => {
     expect(structuredCard(`<script type="text/javascript">${JSON.stringify({ '@type': 'Order', orderNumber: '1', price: '2' })}</script>`)).toBeNull()
     expect(structuredCard(ld({ '@type': 'Person', name: 'x' }))).toBeNull()
+    expect(structuredCard(ld({ '@type': 'Product', reservationFor: { name: 'X' }, reservationNumber: 'R1' }))).toBeNull()
+    expect(structuredCard(ld({ '@type': ['Product', 'LodgingReservation'], reservationFor: { name: 'X' }, reservationNumber: 'R1' }))?.title).toBe('Stay')
     expect(structuredCard(ld({ '@type': 'Order', orderNumber: 'only' }))).toBeNull()
     expect(structuredCard('<script type="application/ld+json">{broken</script>')).toBeNull()
     expect(structuredCard(undefined)).toBeNull()

@@ -236,7 +236,7 @@ export async function buildSealedDraft(
     body,
   )
   const armored = await encryptBytes(inner, [context.ownPublic], context.ownKey)
-  return { raw: buildEncryptedMessage({ ...headers, messageId: newMessageId(headers.from.email), date: now }, armored, { includeBcc: true }), armored }
+  return { raw: buildEncryptedMessage({ ...headers, subject: HIDDEN_SUBJECT, messageId: newMessageId(headers.from.email), date: now }, armored, { includeBcc: true }), armored }
 }
 
 export interface OpenedMessage {

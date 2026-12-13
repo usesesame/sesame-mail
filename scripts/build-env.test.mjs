@@ -15,6 +15,7 @@ const complete = {
   VITE_SESAME_ACCOUNT_API_URL: 'https://api.example.invalid',
   VITE_SESAME_ACCOUNT_ORIGIN: 'https://account.example.invalid',
   VITE_SESAME_MAIL_DOMAIN: 'mail.example.invalid',
+  VITE_SESAME_MAIL_HOSTNAME: 'mx.example.invalid',
 }
 
 function cleanEnvironment(extra) {
@@ -55,6 +56,7 @@ test('plain HTTP away from loopback, credentials, queries and non-URLs are refus
   assert.match(buildSettingProblems({ ...complete, VITE_SESAME_MAIL_DOMAIN: 'Mail Example' }).join(), /not a lowercase domain/)
   assert.match(buildSettingProblems({ ...complete, VITE_SESAME_MAIL_HOSTNAME: 'mx host' }).join(), /VITE_SESAME_MAIL_HOSTNAME is not a lowercase host name/)
   assert.deepEqual(buildSettingProblems({ ...complete, VITE_SESAME_MAIL_HOSTNAME: 'mx.example.invalid' }), [])
+  assert.deepEqual(buildSettingProblems({ ...complete, VITE_SESAME_MAIL_HOSTNAME: '' }), ['VITE_SESAME_MAIL_HOSTNAME is not set'])
   assert.match(buildSettingProblems({ ...complete, VITE_SESAME_OIDC_CLIENT_ID: 'Sesame Mail' }).join(), /not a valid client id/)
 })
 

@@ -192,16 +192,20 @@ describe('unsubscribe', () => {
     expect(unsubscribeCalls()).toHaveLength(0)
   })
 
-  it('offers nothing for unsafe links or mail you sent', async () => {
+  it('offers nothing for unsafe links, mail you sent or junk', async () => {
     server.messages = [
       news({ 'header:List-Unsubscribe:asRaw': '<http://fjord.example.test/u/77>, <https://192.0.2.7/u>', 'header:List-Unsubscribe-Post:asRaw': ONE_CLICK }),
       mail('m-sent', 2, { mailboxIds: { 'mb-sent': true }, 'header:List-Unsubscribe:asRaw': '<https://fjord.example.test/u/1>' }),
+      mail('m-junk', 3, { mailboxIds: { 'mb-junk': true }, 'header:List-Unsubscribe:asRaw': '<https://fjord.example.test/u/2>', 'header:List-Unsubscribe-Post:asRaw': ONE_CLICK }),
     ]
     render(App)
     await open('m-news')
     expect(screen.queryByRole('button', { name: 'Unsubscribe' })).toBeNull()
     await fireEvent.click(screen.getByRole('button', { name: /^Sent/ }))
     await open('m-sent')
+    expect(screen.queryByRole('button', { name: 'Unsubscribe' })).toBeNull()
+    await fireEvent.click(screen.getByRole('button', { name: /^Junk/ }))
+    await open('m-junk')
     expect(screen.queryByRole('button', { name: 'Unsubscribe' })).toBeNull()
   })
 })
@@ -226,6 +230,10 @@ describe('links in a message', () => {
     expect(dialog.textContent).toContain('The link says harbor-bank.example.test but opens evil.example.test.')
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Open evil.example.test' }))
     expect(opened).toEqual([['https://evil.example.test/login?id=4', '_blank', 'noopener,noreferrer']])
+    expect(screen.queryByRole('dialog')).toBeNull()
+    const middle = await fireEvent(bad, new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+    expect(middle).toBe(false)
+    expect(screen.getByRole('dialog', { name: 'Check this link' })).toBeTruthy()
   })
 })
 

@@ -29,7 +29,7 @@ import {
   type SecurityPlan,
   type SecurityView,
 } from './e2ee'
-import type { MimeAttachment, MimeBody, SealedDraft } from './mime'
+import { HIDDEN_SUBJECT, type MimeAttachment, type MimeBody, type SealedDraft } from './mime'
 import { NOTICE_WITH_ACTION_MS, type NoticeCenter } from './notices.svelte'
 import type { SessionGuard } from './sessionGuard'
 import type { MailMessage, MailboxRole } from './types'
@@ -313,6 +313,7 @@ export class DraftManager {
         subject,
         quote: readable ? buildReplyQuote(message) : null,
         quotesEncrypted: encrypted && readable,
+        ...(encrypted && readable ? { sealed: true } : {}),
         inReplyTo: message.messageId,
         references: references.length ? references : undefined,
         replyToId: message.id,
@@ -357,6 +358,7 @@ export class DraftManager {
         subject,
         quote: readable ? buildForwardQuote(message) : null,
         quotesEncrypted: encrypted && readable,
+        ...(encrypted && readable ? { sealed: true } : {}),
         attachments,
         references: message.messageId?.length ? [...(message.references ?? []), ...message.messageId] : undefined,
       }),
@@ -640,6 +642,7 @@ export class DraftManager {
   private sealedLocalMessage(draft: ComposeDraft, id: string, armored: string): MailMessage {
     return {
       ...this.localMessage(draft, id, 'drafts'),
+      outerSubject: HIDDEN_SUBJECT,
       preview: 'Encrypted message',
       textBody: '',
       htmlBody: undefined,

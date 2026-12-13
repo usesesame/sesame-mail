@@ -4,6 +4,7 @@ export const requiredBuildSettings = [
   'VITE_SESAME_ACCOUNT_API_URL',
   'VITE_SESAME_ACCOUNT_ORIGIN',
   'VITE_SESAME_MAIL_DOMAIN',
+  'VITE_SESAME_MAIL_HOSTNAME',
 ]
 
 const urlSettings = new Set([
