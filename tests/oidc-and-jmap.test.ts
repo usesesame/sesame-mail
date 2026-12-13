@@ -182,6 +182,10 @@ describe('OIDC PKCE security', () => {
       ['Ada', undefined],
       ['ada@example.test', undefined],
       ['a', undefined],
+      ['ab', 'ab'],
+      ['a'.repeat(64), 'a'.repeat(64)],
+      ['a'.repeat(65), undefined],
+      ['ada.', undefined],
       [42, undefined],
     ] as Array<[unknown, string | undefined]>) {
       const storage = new MemoryStorage()

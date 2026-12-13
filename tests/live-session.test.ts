@@ -249,14 +249,19 @@ describe('opening a mailbox', () => {
     expect(activations()).toEqual([{}])
   })
 
-  it('sends an account without a username to pick one', async () => {
+  it('lets the server decide when the token carries no username, and sends an account without one to pick it', async () => {
     withoutMailbox({ sub: 'pairwise-subject-1', email: 'mira@example.test' })
     render(App)
     await screen.findByRole('heading', { name: 'Open your mailbox' })
-    expect(screen.getByText('Choose a username in your Sesame account first. It becomes your Mail address.')).toBeTruthy()
-    expect(screen.getByRole('link', { name: 'Open your account' }).getAttribute('href')).toBe(`${ISSUER}/account`)
+    expect(screen.getByText('Your mailbox opens on your Sesame username.')).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: 'Open mailbox' }))
+    await screen.findByText('Choose a username in your Sesame account first. It becomes your Mail address.')
+    const accountLink = screen.getByRole('link', { name: 'Open your account' })
+    expect(accountLink.getAttribute('href')).toBe(`${ISSUER}/account`)
+    expect(accountLink.classList.contains('primary-button')).toBe(true)
     expect(screen.queryByRole('button', { name: 'Open mailbox' })).toBeNull()
-    expect(activations()).toEqual([])
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(activations()).toEqual([{}])
   })
 })
 

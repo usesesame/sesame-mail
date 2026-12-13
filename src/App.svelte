@@ -1109,7 +1109,7 @@
       if (!guard.isCurrent(gen)) return
       if (err instanceof AccountApiError && (err.status === 404 || err.code === 'mail_not_found')) {
         needsMailboxActivation = true
-        claimNeedsUsername = !activeSession.username
+        claimNeedsUsername = false
         return
       }
       throw err
@@ -2477,16 +2477,20 @@
         <SesameMailMark size={44} />
         <h1>Open your mailbox</h1>
       </div>
-      {#if claimNeedsUsername || !session.username}
+      {#if claimNeedsUsername}
         <p class="auth-copy">Choose a username in your Sesame account first. It becomes your Mail address.</p>
         <div class="auth-actions">
           {#if accountLinks}
-            <a class="secondary-button secondary-link full-width" href={accountLinks.overview}>Open your account</a>
+            <a class="primary-button secondary-link full-width" href={accountLinks.overview}>Open your account</a>
           {/if}
           <button type="button" class="secondary-button full-width" onclick={signOut}>Sign out</button>
         </div>
       {:else}
-        <p class="auth-copy">Your address will be <strong>{session.username}@{runtime.mailDomain}</strong>.</p>
+        {#if session.username}
+          <p class="auth-copy">Your address will be <strong>{session.username}@{runtime.mailDomain}</strong>.</p>
+        {:else}
+          <p class="auth-copy">Your mailbox opens on your Sesame username.</p>
+        {/if}
         <form class="compose-form" onsubmit={(e) => void handleClaimMailbox(e)}>
           <label class="field">
             <span>Passphrase for a new encryption key, if you want one now</span>
