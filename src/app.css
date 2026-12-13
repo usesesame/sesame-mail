@@ -413,6 +413,12 @@ select:focus-visible {
   color: var(--text-muted);
 }
 
+.search-note {
+  margin: var(--space-2) 2px 0;
+  color: var(--text-muted);
+  font-size: var(--type-2);
+}
+
 .search-box:hover:not(:focus-within) {
   background: var(--field-bg-hover);
 }

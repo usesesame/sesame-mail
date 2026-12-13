@@ -10,7 +10,7 @@ import {
   isArmoredPgpMessage,
   unlockPrivateKey,
 } from '../src/lib/pgp'
-import { LocalSearchIndex } from '../src/lib/search'
+import { MailSearchIndex, parseQuery } from '../src/lib/search'
 
 describe('Client-side OpenPGP', () => {
   it('generates keys locally, returns full primary fingerprint, and fails closed on wrong passphrase or key', async () => {
@@ -75,12 +75,12 @@ describe('Deterministic local parser, search, and export', () => {
 
   it('neutralizes bare CR mbox injection, backslash quote escapes, angle-bracket recipients, and control bytes', () => {
     const msgs = createDemoMessages()
-    const index = new LocalSearchIndex()
-    index.indexAll(msgs)
+    const index = new MailSearchIndex()
+    for (const msg of msgs) index.update(msg)
 
-    const matches = index.search('hallway wall')
-    expect(matches?.has('msg-studio-2')).toBe(true)
-    expect(matches?.has('msg-shipment-1')).toBe(false)
+    const matches = index.search(parseQuery('hallway wall'), () => true).ids
+    expect(matches.has('msg-studio-2')).toBe(true)
+    expect(matches.has('msg-shipment-1')).toBe(false)
 
     const hostileMsg = {
       ...msgs[0],

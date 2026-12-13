@@ -237,6 +237,11 @@ export class MailWorkspace {
     return this.sync?.pages[folderId]?.complete ?? true
   }
 
+  everyFolderLoaded(): boolean {
+    const sync = this.sync
+    return !sync || this.store.folders.every((folder) => sync.pages[folder.id]?.complete === true)
+  }
+
   async loadEverything(onProgress?: () => void): Promise<void> {
     const sync = this.sync
     if (!sync) return
