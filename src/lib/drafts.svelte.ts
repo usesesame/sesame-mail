@@ -1,4 +1,5 @@
 import {
+  buildForwardQuote,
   buildReplyQuote,
   plainTextToHtml,
   serializeComposerHtml,
@@ -34,6 +35,13 @@ import type { SessionGuard } from './sessionGuard'
 import type { MailMessage, MailboxRole } from './types'
 
 export const AUTOSAVE_DELAY_MS = 1500
+export const MAX_FORWARD_ATTACHMENTS = 50
+
+export interface ForwardFile {
+  name: string
+  type: string
+  bytes: Uint8Array
+}
 
 export interface DraftAttachment {
   key: string
@@ -42,6 +50,7 @@ export interface DraftAttachment {
   size: number
   blobId?: string
   local?: boolean
+  fromEncrypted?: boolean
   status: 'uploading' | 'ready' | 'failed'
   error?: string
 }
@@ -136,6 +145,7 @@ export function draftBody(draft: Pick<ComposeDraft, 'plain' | 'plainText' | 'htm
 }
 
 export const QUOTE_WARNING = 'This reply quotes an encrypted message.'
+export const FILES_WARNING = 'This message carries files from an encrypted message.'
 export const SEALED_WARNING = 'This draft was saved encrypted.'
 export const REATTACH_MESSAGE = 'Attach this file again.'
 export const KEY_CHANGED_AGAIN_MESSAGE = 'The key changed again. Check it before you confirm.'
@@ -155,8 +165,16 @@ export function partlyCanceledMessage(recipients: string[]): string {
   return recipients.length ? `Couldn't cancel for ${recipients.join(', ')}. The rest was canceled.` : "Some copies couldn't be canceled."
 }
 
-export function quotesEncryptedMail(draft: Pick<ComposeDraft, 'quotesEncrypted' | 'quote' | 'includeQuote'>): boolean {
+export function quotesEncryptedText(draft: Pick<ComposeDraft, 'quotesEncrypted' | 'quote' | 'includeQuote'>): boolean {
   return draft.quotesEncrypted && (!draft.quote || draft.includeQuote)
+}
+
+export function carriesEncryptedFiles(draft: Pick<ComposeDraft, 'attachments'>): boolean {
+  return draft.attachments.some((att) => att.fromEncrypted)
+}
+
+export function quotesEncryptedMail(draft: Pick<ComposeDraft, 'quotesEncrypted' | 'quote' | 'includeQuote' | 'attachments'>): boolean {
+  return quotesEncryptedText(draft) || carriesEncryptedFiles(draft)
 }
 
 export function isDraftEmpty(draft: ComposeDraft): boolean {
@@ -269,10 +287,16 @@ export class DraftManager {
     return this.add(this.base(patch))
   }
 
-  openReply(message: MailMessage, from: string): ComposeDraft {
+  openReply(message: MailMessage, from: string, recipients?: { to: string[]; cc: string[] }): ComposeDraft {
     const existing = this.visible.find((draft) => draft.replyToId === message.id)
     if (existing) {
       existing.state = 'open'
+      if (recipients && !existing.to.length && !existing.cc.length) {
+        existing.to = [...recipients.to]
+        existing.cc = [...recipients.cc]
+        existing.showCc = existing.showCc || recipients.cc.length > 0
+        this.update(existing.key, {})
+      }
       return existing
     }
     const subject = /^re:/i.test(message.subject) ? message.subject : `Re: ${message.subject}`
@@ -282,7 +306,9 @@ export class DraftManager {
     return this.add(
       this.base({
         from,
-        to: [message.from.email],
+        to: recipients ? [...recipients.to] : [message.from.email],
+        cc: recipients ? [...recipients.cc] : [],
+        showCc: Boolean(recipients?.cc.length),
         subject,
         quote: readable ? buildReplyQuote(message) : null,
         quotesEncrypted: encrypted && readable,
@@ -291,6 +317,47 @@ export class DraftManager {
         replyToId: message.id,
         host: 'inline',
         expanded: false,
+      }),
+    )
+  }
+
+  openForward(message: MailMessage, from: string, files: ForwardFile[] = []): ComposeDraft {
+    const subject = /^fwd?:/i.test(message.subject) ? message.subject : `Fwd: ${message.subject}`
+    const encrypted = Boolean(message.pgpArmor || message.pgpBlobId || message.security.encrypted)
+    const readable = !encrypted || message.security.decrypted
+    const attachments: DraftAttachment[] = []
+    let total = 0
+    let skipped = 0
+    const take = (size: number): boolean => {
+      if (attachments.length >= MAX_FORWARD_ATTACHMENTS || total + size > MAX_ATTACHMENT_TOTAL_BYTES) {
+        skipped += 1
+        return false
+      }
+      total += size
+      return true
+    }
+    if (encrypted) {
+      for (const file of readable ? files : []) {
+        if (!take(file.bytes.byteLength)) continue
+        const key = randomKey()
+        this.bytes.set(key, file.bytes)
+        attachments.push({ key, name: cleanAttachmentName(file.name), type: cleanMimeType(file.type), size: file.bytes.byteLength, local: true, fromEncrypted: true, status: 'ready' })
+      }
+    } else {
+      for (const att of message.attachments ?? []) {
+        if (!att.blobId || !take(att.size)) continue
+        attachments.push({ key: randomKey(), name: cleanAttachmentName(att.name), type: cleanMimeType(att.type ?? ''), size: att.size, blobId: att.blobId, status: 'ready' })
+      }
+    }
+    if (skipped) this.deps.notices.showError(ATTACHMENT_SIZE_MESSAGE)
+    return this.add(
+      this.base({
+        from,
+        subject,
+        quote: readable ? buildForwardQuote(message) : null,
+        quotesEncrypted: encrypted && readable,
+        attachments,
+        references: message.messageId?.length ? [...(message.references ?? []), ...message.messageId] : undefined,
       }),
     )
   }
@@ -929,7 +996,8 @@ export class DraftManager {
       const reasons = plan.view.state === 'plain' ? plan.view.reasons : []
       if ((plan.context && shown !== 'plain') || (plan.view.state === 'plain' && plan.view.confirm)) warnings.push(...reasons)
       if (current.sealed && (!plan.context || !plan.context.ownUsable)) warnings.push(SEALED_WARNING)
-      if (quotesEncryptedMail(current)) warnings.push(QUOTE_WARNING)
+      if (quotesEncryptedText(current)) warnings.push(QUOTE_WARNING)
+      if (carriesEncryptedFiles(current)) warnings.push(FILES_WARNING)
       if (warnings.length) {
         current.plainWarnings = warnings
         stop('', 'plain-confirm')

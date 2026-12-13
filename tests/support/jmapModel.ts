@@ -7,6 +7,7 @@ export interface ModelEmail {
   from: string
   text: string
   blobId: string
+  threadId?: string
 }
 
 export interface ModelMailbox {
@@ -32,6 +33,7 @@ export class JmapModel {
   httpStatus: number | null = null
   pushStatus = 404
   failKeywordIds = new Set<string>()
+  maxObjectsInSet = 500
   methods: string[] = []
   hook: Hook | null = null
   private nextId = 1
@@ -74,6 +76,7 @@ export class JmapModel {
       from: input.from ?? 'grace@mail.example.test',
       text: input.text ?? `Body of ${id}`,
       blobId: input.blobId ?? `blob${id}`,
+      threadId: input.threadId,
     }
     this.emails.set(id, email)
     this.emailState += 1
@@ -104,7 +107,7 @@ export class JmapModel {
   record(email: ModelEmail, withBody: boolean): Record<string, unknown> {
     const base: Record<string, unknown> = {
       id: email.id,
-      threadId: `t${email.id}`,
+      threadId: email.threadId ?? `t${email.id}`,
       blobId: email.blobId,
       mailboxIds: { ...email.mailboxIds },
       keywords: { ...email.keywords },
@@ -179,7 +182,7 @@ export class JmapModel {
           .filter((email) => email.mailboxIds[filter.inMailbox])
           .sort((a, b) => Date.parse(b.receivedAt) - Date.parse(a.receivedAt) || (a.id < b.id ? -1 : 1))
           .map((email) => email.id)
-        let start = 0
+        let start = typeof args.position === 'number' ? args.position : 0
         if (typeof args.anchor === 'string') {
           const index = ids.indexOf(args.anchor)
           if (index === -1) return ['error', { type: 'anchorNotFound' }]
@@ -211,6 +214,12 @@ export class JmapModel {
           }
           this.update(id, (email) => {
             for (const [path, value] of Object.entries(patch)) {
+              if (path === 'mailboxIds') email.mailboxIds = { ...(value as Record<string, boolean>) }
+              if (path.startsWith('mailboxIds/')) {
+                const box = path.slice('mailboxIds/'.length)
+                if (value) email.mailboxIds[box] = true
+                else delete email.mailboxIds[box]
+              }
               if (path.startsWith('keywords/')) {
                 const keyword = path.slice('keywords/'.length)
                 if (value) email.keywords[keyword] = true
@@ -220,7 +229,52 @@ export class JmapModel {
           })
           updated[id] = null
         }
-        return [name, { accountId: 'b', updated, notUpdated, newState: `s${this.emailState}` }]
+        const destroyed: string[] = []
+        const notDestroyed: Record<string, unknown> = {}
+        for (const id of (args.destroy ?? []) as string[]) {
+          if (!this.emails.has(id) || this.failKeywordIds.has(id)) {
+            notDestroyed[id] = { type: 'notFound' }
+            continue
+          }
+          this.destroy(id)
+          destroyed.push(id)
+        }
+        return [name, { accountId: 'b', updated, notUpdated, destroyed, notDestroyed, newState: `s${this.emailState}` }]
+      }
+      case 'Mailbox/set': {
+        const created: Record<string, unknown> = {}
+        for (const [key, value] of Object.entries((args.create ?? {}) as Record<string, { name: string; role?: string; parentId?: string | null }>)) {
+          created[key] = { id: this.addMailbox(value.name, value.role ?? null, value.parentId ?? null) }
+        }
+        const updated: Record<string, null> = {}
+        for (const [id, patch] of Object.entries((args.update ?? {}) as Record<string, { name?: string }>)) {
+          const box = this.mailboxes.get(id)
+          if (!box) continue
+          if (patch.name) box.name = patch.name
+          this.touchMailboxes([id])
+          updated[id] = null
+        }
+        const destroyed: string[] = []
+        const notDestroyed: Record<string, unknown> = {}
+        for (const id of (args.destroy ?? []) as string[]) {
+          if ([...this.emails.values()].some((email) => email.mailboxIds[id])) {
+            notDestroyed[id] = { type: 'mailboxHasEmail' }
+            continue
+          }
+          this.mailboxes.delete(id)
+          this.mailboxState += 1
+          this.mailboxLog.push({ state: this.mailboxState, id, kind: 'destroyed' })
+          destroyed.push(id)
+        }
+        return [name, { accountId: 'b', created, updated, destroyed, notDestroyed, newState: `s${this.mailboxState}` }]
+      }
+      case 'Thread/get': {
+        const ids = (args.ids ?? []) as string[]
+        const list = ids.map((threadId) => ({
+          id: threadId,
+          emailIds: [...this.emails.values()].filter((email) => (email.threadId ?? `t${email.id}`) === threadId).map((email) => email.id),
+        }))
+        return [name, { accountId: 'b', list, notFound: [] }]
       }
       default:
         return ['error', { type: 'unknownMethod' }]
@@ -235,7 +289,7 @@ export class JmapModel {
         apiUrl: '/jmap/',
         eventSourceUrl: '/jmap/eventsource/?types={types}&closeafter={closeafter}&ping={ping}',
         primaryAccounts: { 'urn:ietf:params:jmap:mail': 'b' },
-        capabilities: { 'urn:ietf:params:jmap:core': { maxObjectsInGet: 500, maxObjectsInSet: 500 } },
+        capabilities: { 'urn:ietf:params:jmap:core': { maxObjectsInGet: 500, maxObjectsInSet: this.maxObjectsInSet } },
       })
     }
     if (url.includes('/jmap/eventsource/')) return new Response('', { status: this.pushStatus })

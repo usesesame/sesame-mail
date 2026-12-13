@@ -451,8 +451,8 @@ describe('mail screens', () => {
     const before = inboxSubjects()
     await fireEvent.click(screen.getByText('Birch Books', { selector: '.message-sender' }))
     await fireEvent.click(within(document.querySelector('.reading-head') as HTMLElement).getByRole('button', { name: 'Archive' }))
-    expect(inboxSubjects()).toEqual(before.filter((subject) => subject !== 'Receipt for your December order'))
-    await fireEvent.click(screen.getByRole('button', { name: 'Undo' }))
+    await waitFor(() => expect(inboxSubjects()).toEqual(before.filter((subject) => subject !== 'Receipt for your December order')))
+    await fireEvent.click(await screen.findByRole('button', { name: 'Undo' }))
     await waitFor(() => expect(inboxSubjects()).toEqual(before))
     await fireEvent.click(within(document.getElementById('mail-sidebar') as HTMLElement).getByRole('button', { name: /^Archive/ }))
     expect(inboxSubjects()).not.toContain('Receipt for your December order')
@@ -474,6 +474,57 @@ function fixtureMessage(patch: Partial<MailMessage> = {}): MailMessage {
     ...patch,
   } as MailMessage
 }
+
+describe('reply all and forward', () => {
+  it('fills Reply all recipients and keeps Cc open', () => {
+    const { manager } = managerWith(null)
+    const draft = manager.openReply(fixtureMessage(), 'mira@mail.example.test', { to: ['lena@example.test', 'kai@example.test'], cc: ['ona@example.test'] })
+    expect([draft.to, draft.cc, draft.showCc]).toEqual([['lena@example.test', 'kai@example.test'], ['ona@example.test'], true])
+    expect(manager.openReply(fixtureMessage({ id: 'em-2' }), 'mira@mail.example.test').to).toEqual(['lena@example.test'])
+  })
+
+  it('forwards the attachments of a plain message by blob id and downloads nothing', async () => {
+    const sendDraft = vi.fn(async () => ({ emailId: 'em-9', submissionId: 'sub-9' }))
+    const downloadBlob = vi.fn(async () => null)
+    const uploadBlob = vi.fn()
+    const { manager } = managerWith({ sendDraft, downloadBlob, uploadBlob } as Partial<JmapClient>)
+    const source = fixtureMessage({
+      messageId: ['plans@example.test'],
+      attachments: [
+        { name: 'plan.pdf', size: 1200, blobId: 'Gplan', type: 'application/pdf' },
+        { name: 'inline.png', size: 300, type: 'image/png' },
+      ],
+    })
+    const draft = manager.openForward(source, 'mira@mail.example.test')
+    expect(draft.subject).toBe('Fwd: Plans')
+    expect(draft.to).toEqual([])
+    expect(draft.quote?.text).toContain('From: Lena <lena@example.test>')
+    expect(draft.quote?.text).toContain('See you at noon')
+    expect(draft.attachments.map((att) => [att.name, att.blobId])).toEqual([['plan.pdf', 'Gplan']])
+    expect(draft.references).toEqual(['plans@example.test'])
+    expect(manager.openForward(fixtureMessage({ subject: 'Fwd: Plans' }), 'mira@mail.example.test').subject).toBe('Fwd: Plans')
+    manager.update(draft.key, { to: ['kai@example.test'] })
+    await manager.send(draft.key)
+    const sent = (sendDraft.mock.calls[0] as unknown as [{ message: OutgoingMessage }])[0].message
+    expect(sent.attachments).toEqual([{ blobId: 'Gplan', name: 'plan.pdf', type: 'application/pdf', size: 1200 }])
+    expect(downloadBlob).not.toHaveBeenCalled()
+    expect(uploadBlob).not.toHaveBeenCalled()
+  })
+
+  it('forwards nothing of encrypted mail that is still locked and keeps attachments under the limits', () => {
+    const { manager, notices } = managerWith(null)
+    const locked = manager.openForward(
+      fixtureMessage({ pgpBlobId: 'Gpgp', attachments: [{ name: 'encrypted.asc', size: 900, blobId: 'Gpgp' }], security: { encrypted: true, decrypted: false, signed: false, verified: false } }),
+      'mira@mail.example.test',
+      [{ name: 'secret.txt', type: 'text/plain', bytes: new Uint8Array([1]) }],
+    )
+    expect([locked.quote, locked.attachments]).toEqual([null, []])
+    const many = Array.from({ length: 52 }, (_, index) => ({ name: `f${index}.txt`, size: 10, blobId: `Gf${index}`, type: 'text/plain' }))
+    const big = [{ name: 'huge.bin', size: 26 * 1024 * 1024, blobId: 'Ghuge', type: 'application/octet-stream' }]
+    expect(manager.openForward(fixtureMessage({ attachments: [...big, ...many] }), 'mira@mail.example.test').attachments).toHaveLength(50)
+    expect(notices.error).toBe('Attachments can add up to 25 MB.')
+  })
+})
 
 describe('notices', () => {
   beforeEach(() => vi.useFakeTimers())

@@ -1,0 +1,350 @@
+// @vitest-environment node
+import { describe, expect, it } from 'vitest'
+import { MailActions, WAKE_GRACE_MS, WAKE_RETRY_MS, WakeTimer, type WakeClock } from '../src/lib/actions'
+import { JmapClient } from '../src/lib/jmap'
+import { MailStore } from '../src/lib/mailStore'
+import { nextWakeTime, wakeKeyword } from '../src/lib/organise'
+import { MailSync } from '../src/lib/sync'
+import { JmapModel } from './support/jmapModel'
+
+async function setup(prepare?: (model: JmapModel) => void) {
+  const model = new JmapModel()
+  prepare?.(model)
+  const client = new JmapClient('https://mail.example.test', 'fictional-token', model.fetch)
+  const store = new MailStore()
+  const sync = new MailSync({ client, store, pageSize: 50 })
+  await sync.start()
+  while (await sync.backfillStep()) {
+    /* empty */
+  }
+  const actions = new MailActions({
+    store,
+    client: () => client,
+    markKeyword: (ids, keyword, on) => sync.markKeyword(ids, keyword, on),
+    refresh: () => sync.delta(),
+  })
+  return { model, client, store, sync, actions }
+}
+
+describe('mail actions', () => {
+  it('stars and unstars on the server and restores the row when the save fails', async () => {
+    const { model, store, actions } = await setup((m) => {
+      m.deliver({ id: 'e1', minutes: 1 })
+      m.deliver({ id: 'e2', minutes: 2 })
+    })
+    model.failKeywordIds.add('e2')
+    expect(await actions.setKeyword(['e1', 'e2'], '$flagged', true)).toEqual(['e2'])
+    expect(model.emails.get('e1')!.keywords.$flagged).toBe(true)
+    expect(store.get('e1')!.keywords).toContain('$flagged')
+    expect(store.get('e2')!.keywords ?? []).not.toContain('$flagged')
+    expect(await actions.setKeyword(['e1'], '$flagged', false)).toEqual([])
+    expect(model.emails.get('e1')!.keywords.$flagged).toBeUndefined()
+  })
+
+  it('moves in batches the server takes and reports the ones that failed', async () => {
+    const { model, store, actions } = await setup((m) => {
+      m.maxObjectsInSet = 3
+      for (let i = 0; i < 8; i += 1) m.deliver({ id: `e${i}`, minutes: i })
+    })
+    const projects = model.addMailbox('Projects')
+    await actions.roleFolder('archive')
+    const archive = store.ids.archive
+    model.failKeywordIds.add('e5')
+    let sets = 0
+    model.hook = (method) => {
+      if (method === 'Email/set') sets += 1
+    }
+    const result = await actions.move(['e0', 'e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'e7'], archive, 'in')
+    expect(sets).toBe(3)
+    expect(result.failed).toEqual(['e5'])
+    expect(result.moved).toHaveLength(7)
+    expect(model.emails.get('e0')!.mailboxIds).toEqual({ [archive]: true })
+    expect(store.inFolder(store.get('e5')!, 'in')).toBe(true)
+    expect(projects).toBeTruthy()
+  })
+
+  it('changes only the selected messages when mail arrives during a bulk move', async () => {
+    const { model, actions, store } = await setup((m) => {
+      m.deliver({ id: 'e1', minutes: 1 })
+      m.deliver({ id: 'e2', minutes: 2 })
+    })
+    const archive = await actions.roleFolder('archive')
+    model.hook = (method) => {
+      if (method === 'Email/set' && !model.emails.has('late')) model.deliver({ id: 'late', minutes: 3 })
+    }
+    await actions.move(['e1'], archive, 'in')
+    expect(model.emails.get('late')!.mailboxIds).toEqual({ in: true })
+    expect(model.emails.get('e2')!.mailboxIds).toEqual({ in: true })
+    expect(store.inFolder(store.get('e1')!, archive)).toBe(true)
+  })
+
+  it('undoes a move only for messages still in the target', async () => {
+    const { model, actions, store, sync } = await setup((m) => {
+      m.deliver({ id: 'e1', minutes: 1 })
+      m.deliver({ id: 'e2', minutes: 2 })
+    })
+    const projects = await actions.createFolder('Projects')
+    const archive = await actions.roleFolder('archive')
+    const result = await actions.move(['e1', 'e2'], archive, 'in')
+    model.update('e2', (email) => {
+      email.mailboxIds = { [projects]: true }
+    })
+    await sync.delta()
+    const undone = await actions.undoMove(result)
+    expect(undone.moved).toEqual(['e1'])
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ in: true })
+    expect(model.emails.get('e2')!.mailboxIds).toEqual({ [projects]: true })
+    expect(store.inFolder(store.get('e1')!, 'in')).toBe(true)
+  })
+
+  it('reports spam and not spam with the right folder and keywords', async () => {
+    const { model, actions, store } = await setup((m) => {
+      m.deliver({ id: 'e1', minutes: 1, keywords: { $notjunk: true } })
+    })
+    await actions.junk(['e1'], true)
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ ju: true })
+    expect(model.emails.get('e1')!.keywords).toEqual({ $junk: true })
+    expect(store.get('e1')!.mailbox).toBe('junk')
+    await actions.junk(['e1'], false)
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ in: true })
+    expect(model.emails.get('e1')!.keywords).toEqual({ $notjunk: true })
+    expect(store.get('e1')!.keywords).toEqual(['$notjunk'])
+  })
+
+  it('puts the keywords back as they were when a spam report or a snooze is undone', async () => {
+    const { model, actions, store } = await setup((m) => {
+      m.deliver({ id: 'e1', minutes: 1, keywords: { $seen: true, $notjunk: true } })
+      m.deliver({ id: 'e2', minutes: 2, keywords: { $seen: true } })
+    })
+    const reported = await actions.junk(['e1'], true)
+    await actions.undoMove(reported)
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ in: true })
+    expect(model.emails.get('e1')!.keywords).toEqual({ $seen: true, $notjunk: true })
+    expect([...(store.get('e1')!.keywords ?? [])].sort()).toEqual(['$notjunk', '$seen'])
+    const snoozed = await actions.snooze(['e2'], new Date(Date.now() + 60_000), 'in')
+    await actions.undoMove(snoozed)
+    expect(model.emails.get('e2')!.mailboxIds).toEqual({ in: true })
+    expect(model.emails.get('e2')!.keywords).toEqual({ $seen: true })
+    expect(store.get('e2')!.keywords).toEqual(['$seen'])
+  })
+
+  it('snoozes into Snoozed and wakes into Inbox only after the time, ignoring malformed times', async () => {
+    const { model, actions, store, sync } = await setup((m) => {
+      m.deliver({ id: 'e1', minutes: 1 })
+      m.deliver({ id: 'e2', minutes: 2 })
+    })
+    const until = new Date(Date.now() + 60_000)
+    await actions.snooze(['e1'], until, 'in')
+    const snoozed = store.ids.snoozed
+    expect(snoozed).toBeTruthy()
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ [snoozed]: true })
+    expect(model.emails.get('e1')!.keywords[wakeKeyword(until)]).toBe(true)
+    model.update('e2', (email) => {
+      email.mailboxIds = { [snoozed]: true }
+      email.keywords = { wake_soon: true }
+    })
+    await sync.delta()
+    expect(await actions.wakeDue(Date.now())).toEqual([])
+    expect(await actions.wakeDue(until.getTime() + 1)).toEqual(['e1'])
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ in: true })
+    expect(model.emails.get('e1')!.keywords).toEqual({})
+    expect(model.emails.get('e2')!.mailboxIds).toEqual({ [snoozed]: true })
+    await expect(actions.snooze(['e2'], new Date(Date.now() - 1000), snoozed)).rejects.toThrow(/future/)
+  })
+
+  it('snoozes mail from another folder out of custom folders but keeps its Sent and Archive copies', async () => {
+    let projects = ''
+    const { model, actions, store } = await setup((m) => {
+      projects = m.addMailbox('Projects')
+      m.deliver({ id: 'e1', minutes: 1 })
+      m.deliver({ id: 'e2', minutes: 2, mailbox: projects })
+      m.deliver({ id: 'e3', minutes: 3, mailbox: 'se' })
+    })
+    const until = new Date(Date.now() + 60_000)
+    await actions.snooze(['e1', 'e2', 'e3'], until, 'in')
+    const snoozed = store.ids.snoozed
+    expect(model.emails.get('e2')!.mailboxIds).toEqual({ [snoozed]: true })
+    expect(model.emails.get('e3')!.mailboxIds).toEqual({ se: true, [snoozed]: true })
+    expect((await actions.wakeDue(until.getTime() + 1)).sort()).toEqual(['e1', 'e2', 'e3'])
+    expect(model.emails.get('e2')!.mailboxIds).toEqual({ in: true })
+    expect(model.emails.get('e3')!.mailboxIds).toEqual({ se: true, in: true })
+  })
+
+  it('refuses bad folder names before any request and protects system folders', async () => {
+    const { model, actions } = await setup()
+    await actions.createFolder('Projects')
+    const sets = model.methods.filter((method) => method === 'Mailbox/set').length
+    for (const name of ['', ' ', 'x'.repeat(101), 'Bad‮name', 'projects', 'Inbox']) {
+      await expect(actions.createFolder(name)).rejects.toThrow()
+    }
+    await expect(actions.renameFolder('in', 'Mail')).rejects.toThrow(/System folders/)
+    await expect(actions.deleteFolder('tr', 0)).rejects.toThrow(/System folders/)
+    expect(model.methods.filter((method) => method === 'Mailbox/set').length).toBe(sets)
+  })
+
+  it('deletes a folder with mail only for the confirmed count and moves its mail to Trash', async () => {
+    const { model, actions, store, sync } = await setup()
+    const projects = await actions.createFolder('Projects')
+    model.deliver({ id: 'e1', mailbox: projects, minutes: 1 })
+    model.deliver({ id: 'e2', mailbox: projects, minutes: 2 })
+    await sync.delta()
+    expect(actions.folderDeletePlan(projects)).toEqual({ messages: 2, subfolders: 0 })
+    await expect(actions.deleteFolder(projects, 1)).rejects.toThrow(/changed/)
+    expect(model.mailboxes.has(projects)).toBe(true)
+    await actions.deleteFolder(projects, 2)
+    expect(model.mailboxes.has(projects)).toBe(false)
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ tr: true })
+    expect(store.folders.some((folder) => folder.id === projects)).toBe(false)
+  })
+
+  it('deletes forever only what the server destroyed', async () => {
+    const { model, actions, store } = await setup((m) => {
+      m.deliver({ id: 'e1', mailbox: 'tr', minutes: 1 })
+      m.deliver({ id: 'e2', mailbox: 'tr', minutes: 2 })
+    })
+    model.failKeywordIds.add('e2')
+    expect(await actions.destroyForever(['e1', 'e2'])).toEqual({ destroyed: ['e1'], failed: ['e2'] })
+    expect(store.has('e1')).toBe(false)
+    expect(store.has('e2')).toBe(true)
+  })
+})
+
+describe('mail actions without a server', () => {
+  function localSetup(local: boolean) {
+    const store = new MailStore({ localCounts: true })
+    store.setMailboxes([
+      { id: 'in', name: 'Inbox', role: 'inbox', parentId: null, sortOrder: 0, totalEmails: 0, unreadEmails: 0 },
+      { id: 'ar', name: 'Archive', role: 'archive', parentId: null, sortOrder: 0, totalEmails: 0, unreadEmails: 0 },
+      { id: 'ju', name: 'Junk', role: 'junk', parentId: null, sortOrder: 0, totalEmails: 0, unreadEmails: 0 },
+    ])
+    store.upsert([
+      {
+        id: 'd1',
+        mailbox: 'inbox',
+        mailboxIds: ['in'],
+        unread: true,
+        from: { name: 'Kai', email: 'kai@example.test' },
+        to: [],
+        receivedAt: '2026-12-01T10:00:00Z',
+        subject: 'Plans',
+        preview: '',
+        textBody: '',
+        security: { encrypted: false, decrypted: true, signed: false, verified: false },
+      },
+    ])
+    const actions = new MailActions({ store, client: () => null, markKeyword: async () => ['d1'], refresh: async () => undefined, local })
+    return { store, actions }
+  }
+
+  it('changes the sample mail on this device only in the demo', async () => {
+    const { store, actions } = localSetup(true)
+    expect(await actions.setKeyword(['d1'], '$seen', true)).toEqual([])
+    expect(store.get('d1')!.unread).toBe(false)
+    const moved = await actions.move(['d1'], 'ar', 'in')
+    expect(moved.moved).toEqual(['d1'])
+    expect(store.get('d1')!.mailboxIds).toEqual(['ar'])
+    await actions.undoMove(moved)
+    expect(store.get('d1')!.mailboxIds).toEqual(['in'])
+    await actions.junk(['d1'], true)
+    expect(store.get('d1')!.keywords).toContain('$junk')
+    expect((await actions.destroyForever(['d1'])).destroyed).toEqual(['d1'])
+    expect(store.get('d1')).toBeUndefined()
+    await expect(actions.createFolder('Bills')).rejects.toThrow('Sign in to use this.')
+  })
+
+  it('refuses every change when a signed in client is missing', async () => {
+    const { store, actions } = localSetup(false)
+    await expect(actions.move(['d1'], 'ar', 'in')).rejects.toThrow('Mail is not connected.')
+    await expect(actions.setKeyword(['d1'], '$seen', true)).rejects.toThrow('Mail is not connected.')
+    expect(store.get('d1')!.unread).toBe(true)
+  })
+})
+
+class FakeClock implements WakeClock {
+  time = 1_000_000
+  timers: Array<{ at: number; handler: () => void; id: number }> = []
+  private nextId = 1
+
+  now(): number {
+    return this.time
+  }
+
+  setTimeout(handler: () => void, ms: number): unknown {
+    const id = this.nextId++
+    this.timers.push({ at: this.time + ms, handler, id })
+    return id
+  }
+
+  clearTimeout(handle: unknown): void {
+    this.timers = this.timers.filter((timer) => timer.id !== handle)
+  }
+
+  async advance(ms: number): Promise<void> {
+    this.time += ms
+    for (;;) {
+      const due = this.timers.filter((timer) => timer.at <= this.time).sort((a, b) => a.at - b.at)[0]
+      if (!due) break
+      this.timers = this.timers.filter((timer) => timer !== due)
+      due.handler()
+      for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    }
+  }
+}
+
+describe('wake timer', () => {
+  it('finds the earliest wake time among snoozed mail only', () => {
+    const snoozed = (id: string, at: number, box = 'sn') => ({ id, mailboxIds: [box], keywords: [wakeKeyword(new Date(at))] }) as never
+    const base = Date.UTC(2026, 11, 13, 8)
+    expect(nextWakeTime([snoozed('a', base + 9_000_000), snoozed('b', base + 5_000_000), snoozed('c', base, 'in')], 'sn')).toBe(base + 5_000_000)
+    expect(nextWakeTime([snoozed('a', base)], '')).toBeNull()
+  })
+
+  it('wakes at the earliest time with no sync, then arms for the next one', async () => {
+    const clock = new FakeClock()
+    const times = [clock.time + 60_000, clock.time + 120_000]
+    const woke: number[] = []
+    const timer = new WakeTimer(() => times[0] ?? null, async () => {
+      woke.push(clock.now())
+      times.shift()
+    }, clock)
+    timer.arm()
+    await clock.advance(60_000)
+    expect(woke).toEqual([])
+    await clock.advance(WAKE_GRACE_MS)
+    expect(woke).toEqual([1_000_000 + 60_000 + WAKE_GRACE_MS])
+    await clock.advance(60_000)
+    expect(woke).toHaveLength(2)
+    expect(clock.timers).toHaveLength(0)
+  })
+
+  it('does not arm again when stopped while a wake is running', async () => {
+    const clock = new FakeClock()
+    let release: () => void = () => undefined
+    const timer = new WakeTimer(() => clock.time + 1000, () => new Promise<void>((resolve) => (release = resolve)), clock)
+    timer.arm()
+    await clock.advance(1000 + WAKE_GRACE_MS)
+    timer.stop()
+    release()
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    expect(clock.timers).toHaveLength(0)
+  })
+
+  it('retries a wake that did not happen after a pause, and stops on sign out', async () => {
+    const clock = new FakeClock()
+    let calls = 0
+    const timer = new WakeTimer(() => clock.time - 1000, async () => {
+      calls += 1
+      throw new Error('offline')
+    }, clock)
+    timer.arm()
+    await clock.advance(WAKE_RETRY_MS - 1)
+    expect(calls).toBe(0)
+    await clock.advance(1)
+    expect(calls).toBe(1)
+    expect(clock.timers).toHaveLength(1)
+    timer.stop()
+    expect(clock.timers).toHaveLength(0)
+    await clock.advance(WAKE_RETRY_MS * 3)
+    expect(calls).toBe(1)
+  })
+})

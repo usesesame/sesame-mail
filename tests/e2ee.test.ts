@@ -3,7 +3,7 @@ import { JSDOM } from 'jsdom'
 import * as openpgp from 'openpgp'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { KeyPinConflictError, type SealedKeyPins } from '../src/lib/accountApi'
-import { DraftManager, KEY_CHANGED_AGAIN_MESSAGE, QUOTE_WARNING, REATTACH_MESSAGE, SEALED_WARNING, partlyCanceledMessage, type DraftDeps } from '../src/lib/drafts.svelte'
+import { DraftManager, KEY_CHANGED_AGAIN_MESSAGE, QUOTE_WARNING, FILES_WARNING, REATTACH_MESSAGE, SEALED_WARNING, partlyCanceledMessage, type DraftDeps } from '../src/lib/drafts.svelte'
 import {
   RecipientKeyring,
   buildEncryptedSend,
@@ -1321,6 +1321,71 @@ describe('Replies that quote encrypted mail', () => {
     expect(methodNames(calls)).not.toContain('EmailSubmission/set')
     await manager.send(reply.key, undefined, { confirmPlain: true })
     expect(methodNames(calls)).toContain('EmailSubmission/set')
+  })
+
+  it('keeps the files of a forwarded decrypted message encrypted and asks before a plain forward', async () => {
+    const ctx = await context()
+    const { client, calls, uploads } = fakeEngine()
+    const { manager } = managerWith(client, () => ctx)
+    const source = {
+      id: 'enc-3',
+      mailbox: 'inbox',
+      unread: false,
+      from: { name: 'Nobody', email: 'nobody@example.test' },
+      to: [{ name: 'Mira', email: OWN }],
+      receivedAt: '2026-12-01T10:00:00Z',
+      subject: 'Secret',
+      preview: 'the secret',
+      textBody: 'the secret 4417',
+      pgpBlobId: 'blob1',
+      attachments: [{ name: 'encrypted.asc', size: 900, blobId: 'blob1' }],
+      security: { encrypted: true, decrypted: true, signed: false, verified: false },
+    } as MailMessage
+    const forward = manager.openForward(source, OWN, [{ name: 'plan.txt', type: 'text/plain', bytes: new TextEncoder().encode('plan 5150') }])
+    expect(forward.attachments.map((att) => [att.name, att.local, att.blobId])).toEqual([['plan.txt', true, undefined]])
+    manager.update(forward.key, { to: ['nobody@example.test'] })
+    await manager.flush(forward.key)
+    const opened = await openEncryptedMessage(ctx, armorFrom(uploads[uploads.length - 1]), OWN, new Set([OWN]))
+    const sealed = sealedDraftFrom(opened!)!
+    expect(sealed.headers.quotesEncrypted).toBe(true)
+    expect(sealed.body.attachments.map((att) => [att.name, new TextDecoder().decode(att.bytes)])).toEqual([['plan.txt', 'plan 5150']])
+    expect(uploads.some((body) => body.includes('plan 5150') || body.includes('4417'))).toBe(false)
+    await settle(manager, forward.key)
+    await manager.send(forward.key)
+    expect(manager.find(forward.key)?.prompt).toBe('plain-confirm')
+    expect(manager.find(forward.key)?.plainWarnings).toContain(QUOTE_WARNING)
+    expect(methodNames(calls)).not.toContain('EmailSubmission/set')
+  })
+
+  it('still treats forwarded decrypted files as encrypted after the quote is left out', async () => {
+    const ctx = await context()
+    const { client, calls, uploads } = fakeEngine()
+    const { manager } = managerWith(client, () => ctx)
+    const source = {
+      id: 'enc-4',
+      mailbox: 'inbox',
+      unread: false,
+      from: { name: 'Nobody', email: 'nobody@example.test' },
+      to: [{ name: 'Mira', email: OWN }],
+      receivedAt: '2026-12-01T10:00:00Z',
+      subject: 'Secret',
+      preview: 'the secret',
+      textBody: 'the secret 4417',
+      pgpBlobId: 'blob1',
+      attachments: [{ name: 'encrypted.asc', size: 900, blobId: 'blob1' }],
+      security: { encrypted: true, decrypted: true, signed: false, verified: false },
+    } as MailMessage
+    const forward = manager.openForward(source, OWN, [{ name: 'plan.txt', type: 'text/plain', bytes: new TextEncoder().encode('plan 5150') }])
+    manager.update(forward.key, { to: ['nobody@example.test'], includeQuote: false })
+    await manager.flush(forward.key)
+    const opened = await openEncryptedMessage(ctx, armorFrom(uploads[uploads.length - 1]), OWN, new Set([OWN]))
+    expect(sealedDraftFrom(opened!)!.headers.quotesEncrypted).toBe(true)
+    await settle(manager, forward.key)
+    await manager.send(forward.key)
+    expect(manager.find(forward.key)?.prompt).toBe('plain-confirm')
+    expect(manager.find(forward.key)?.plainWarnings).toEqual([FILES_WARNING])
+    expect(uploads.some((body) => body.includes('plan 5150') || body.includes('4417'))).toBe(false)
+    expect(methodNames(calls)).not.toContain('EmailSubmission/set')
   })
 
   it('keeps the quote warning on a sealed reply that is reopened later', async () => {

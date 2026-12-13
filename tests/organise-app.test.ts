@@ -1,0 +1,331 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import App from '../src/App.svelte'
+import { ACCOUNT_API, ADDRESS, FakeServer, endLiveSession, json, startLiveSession } from './support/liveServer'
+
+vi.mock('../src/lib/navigate', () => ({ navigateTo: () => undefined }))
+
+let server: FakeServer
+
+function mail(id: string, mailbox: string, minutes: number, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id,
+    threadId: `t-${id}`,
+    blobId: `blob-${id}`,
+    mailboxIds: { [mailbox]: true },
+    subject: `Subject ${id}`,
+    from: [{ name: `Sender ${id}`, email: 'lena@example.test' }],
+    to: [{ name: 'Mira', email: ADDRESS }],
+    receivedAt: new Date(Date.UTC(2026, 11, 7, 10, minutes)).toISOString(),
+    preview: `Preview ${id}`,
+    keywords: { $seen: true },
+    textBody: [{ partId: '1' }],
+    bodyValues: { '1': { value: `Body ${id}` } },
+    ...extra,
+  }
+}
+
+function stored(id: string): Record<string, unknown> {
+  return server.messages.find((item) => item.id === id) as Record<string, unknown>
+}
+
+function boxesOf(id: string): string[] {
+  return Object.keys((stored(id).mailboxIds as Record<string, boolean>) ?? {}).sort()
+}
+
+function keywordsOf(id: string): string[] {
+  return Object.keys((stored(id).keywords as Record<string, boolean>) ?? {}).sort()
+}
+
+function jmapCalls(name: string): Array<Record<string, unknown>> {
+  return server.calls.flatMap((call) => {
+    const calls = (call.body as { methodCalls?: Array<[string, Record<string, unknown>, string]> } | undefined)?.methodCalls ?? []
+    return calls.filter((item) => item[0] === name).map((item) => item[1])
+  })
+}
+
+function row(id: string): HTMLElement | null {
+  return document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)
+}
+
+function check(id: string): HTMLInputElement {
+  return row(id)!.parentElement!.querySelector('input[type="checkbox"]') as HTMLInputElement
+}
+
+function nav(): HTMLElement {
+  return screen.getByRole('navigation', { name: 'Mail folders' })
+}
+
+function pane(): HTMLElement {
+  return document.querySelector('.reading-pane') as HTMLElement
+}
+
+async function signIn(first: string): Promise<void> {
+  render(App)
+  await waitFor(() => expect(row(first)).toBeTruthy())
+}
+
+async function openMore(item: string): Promise<void> {
+  await fireEvent.click(within(pane()).getByRole('button', { name: 'More actions' }))
+  await fireEvent.click(within(pane()).getByRole('menuitem', { name: item }))
+}
+
+beforeEach(() => {
+  window.localStorage.clear()
+  server = new FakeServer()
+  server.route(`GET ${ACCOUNT_API}/v1/mail/key-pins`, () => json({ version: 0, sealed: null }))
+  server.mailboxes = [
+    { id: 'mb-in', name: 'Inbox', role: 'inbox' },
+    { id: 'mb-sent', name: 'Sent Items', role: 'sent' },
+    { id: 'mb-drafts', name: 'Drafts', role: 'drafts' },
+    { id: 'mb-junk', name: 'Junk Mail', role: 'junk' },
+    { id: 'mb-trash', name: 'Deleted Items', role: 'trash' },
+  ]
+  startLiveSession(server)
+})
+
+afterEach(() => {
+  cleanup()
+  endLiveSession()
+})
+
+describe('conversations', () => {
+  it('shows one row per conversation and leaves out its Trash copy', async () => {
+    server.messages = [
+      mail('a1', 'mb-in', 1, { threadId: 't-plan', keywords: {} }),
+      mail('a2', 'mb-in', 2, { threadId: 't-plan', keywords: {} }),
+      mail('a3', 'mb-trash', 3, { threadId: 't-plan' }),
+      mail('a4', 'mb-sent', 4, { threadId: 't-plan', from: [{ name: 'Mira', email: ADDRESS }] }),
+      mail('b1', 'mb-in', 0),
+    ]
+    await signIn('a2')
+    expect(document.querySelectorAll('.message-row')).toHaveLength(2)
+    expect(row('a1')).toBeNull()
+    expect(within(row('a2')!).getByLabelText('2 messages').textContent).toBe('2')
+    await fireEvent.click(row('a2')!)
+    await waitFor(() => expect(jmapCalls('Thread/get')).toEqual([expect.objectContaining({ ids: ['t-plan'] })]))
+    const previews = () =>
+      within(within(pane()).getByRole('list', { name: 'Conversation' }))
+        .getAllByRole('button')
+        .map((item) => item.querySelector('.thread-preview')?.textContent)
+    await waitFor(() => expect(previews()).toEqual(['Preview a1', 'Preview a2', 'Preview a4']))
+    await waitFor(() => expect(keywordsOf('a2')).toContain('$seen'))
+    await waitFor(() => expect(keywordsOf('a1')).toContain('$seen'))
+  })
+})
+
+describe('bulk actions', () => {
+  beforeEach(() => {
+    server.messages = [mail('m1', 'mb-in', 4), mail('m2', 'mb-in', 3), mail('m3', 'mb-in', 2), mail('m4', 'mb-in', 1)]
+  })
+
+  it('selects a range with shift, archives only those, creates Archive and undoes the move', async () => {
+    await signIn('m1')
+    await fireEvent.click(check('m1'))
+    await fireEvent.click(check('m3'), { shiftKey: true })
+    expect(screen.getByText('3 selected')).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: 'Archive selected' }))
+    await waitFor(() => expect(boxesOf('m1')).toEqual([String(server.mailboxes!.find((box) => box.role === 'archive')!.id)]))
+    expect(Object.values(jmapCalls('Mailbox/set')[0].create as Record<string, unknown>)).toEqual([expect.objectContaining({ name: 'Archive', role: 'archive' })])
+    expect(boxesOf('m2')).toEqual(boxesOf('m1'))
+    expect(boxesOf('m3')).toEqual(boxesOf('m1'))
+    expect(boxesOf('m4')).toEqual(['mb-in'])
+    await waitFor(() => expect(row('m2')).toBeNull())
+    await fireEvent.click(await screen.findByRole('button', { name: 'Undo' }))
+    await waitFor(() => expect(boxesOf('m2')).toEqual(['mb-in']))
+    expect(boxesOf('m1')).toEqual(['mb-in'])
+  })
+
+  it('says how many messages failed and moves the rest', async () => {
+    server.failUpdates.add('m2')
+    await signIn('m1')
+    await fireEvent.click(check('m1'))
+    await fireEvent.click(check('m2'))
+    await fireEvent.click(screen.getByRole('button', { name: 'Move selected to trash' }))
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('1 message could not be moved.'))
+    expect(boxesOf('m1')).toEqual(['mb-trash'])
+    expect(boxesOf('m2')).toEqual(['mb-in'])
+    expect(row('m2')).toBeTruthy()
+  })
+})
+
+describe('message actions', () => {
+  it('stars a message and puts the star back when the server refuses', async () => {
+    server.messages = [mail('s1', 'mb-in', 2), mail('s2', 'mb-in', 1)]
+    server.failUpdates.add('s2')
+    await signIn('s1')
+    await fireEvent.click(row('s1')!)
+    await fireEvent.click(within(pane()).getByRole('button', { name: 'Star' }))
+    await waitFor(() => expect(keywordsOf('s1')).toContain('$flagged'))
+    expect(within(pane()).getByRole('button', { name: 'Remove star' }).getAttribute('aria-pressed')).toBe('true')
+    await fireEvent.click(row('s2')!)
+    await fireEvent.click(within(pane()).getByRole('button', { name: 'Star' }))
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('1 message could not be changed.'))
+    expect(within(pane()).getByRole('button', { name: 'Star' }).getAttribute('aria-pressed')).toBe('false')
+  })
+
+  it('reports spam with $junk and brings it back with Not spam and $notjunk', async () => {
+    server.messages = [mail('j1', 'mb-in', 1, { keywords: { $seen: true, $notjunk: true } })]
+    await signIn('j1')
+    await fireEvent.click(row('j1')!)
+    await openMore('Report spam')
+    await waitFor(() => expect(boxesOf('j1')).toEqual(['mb-junk']))
+    expect(keywordsOf('j1')).toEqual(['$junk', '$seen'])
+    await fireEvent.click(within(nav()).getByTitle('Junk'))
+    await waitFor(() => expect(row('j1')).toBeTruthy())
+    await fireEvent.click(row('j1')!)
+    await openMore('Not spam')
+    await waitFor(() => expect(boxesOf('j1')).toEqual(['mb-in']))
+    expect(keywordsOf('j1')).toEqual(['$notjunk', '$seen'])
+  })
+
+  it('asks before deleting mail in Trash forever', async () => {
+    server.messages = [mail('in1', 'mb-in', 2), mail('tr1', 'mb-trash', 1)]
+    await signIn('in1')
+    await fireEvent.click(within(nav()).getByTitle('Trash'))
+    await waitFor(() => expect(row('tr1')).toBeTruthy())
+    await fireEvent.click(row('tr1')!)
+    await fireEvent.click(within(pane()).getByRole('button', { name: 'Delete forever' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Delete forever' })
+    expect(jmapCalls('Email/set').some((args) => args.destroy)).toBe(false)
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    expect(server.messages.some((item) => item.id === 'tr1')).toBe(true)
+    await fireEvent.click(within(pane()).getByRole('button', { name: 'Delete forever' }))
+    await fireEvent.click(within(await screen.findByRole('dialog', { name: 'Delete forever' })).getByRole('button', { name: 'Delete forever' }))
+    await waitFor(() => expect(server.messages.some((item) => item.id === 'tr1')).toBe(false))
+    expect(jmapCalls('Email/set').filter((args) => args.destroy)).toEqual([expect.objectContaining({ destroy: ['tr1'] })])
+  })
+
+  it('snoozes until tomorrow and brings back mail whose time has passed', async () => {
+    server.mailboxes!.push({ id: 'mb-snz', name: 'Snoozed', role: 'snoozed' })
+    const past = Math.floor(Date.now() / 1000) - 60
+    server.messages = [mail('n1', 'mb-in', 2), mail('w1', 'mb-snz', 1, { keywords: { $seen: true, [`wake_${past}`]: true } })]
+    await signIn('n1')
+    await waitFor(() => expect(boxesOf('w1')).toEqual(['mb-in']))
+    expect(keywordsOf('w1')).toEqual(['$seen'])
+    await fireEvent.click(row('n1')!)
+    await openMore('Snooze')
+    const dialog = await screen.findByRole('dialog', { name: 'Snooze until' })
+    await fireEvent.click(within(dialog).getByRole('button', { name: /^Tomorrow/ }))
+    await waitFor(() => expect(boxesOf('n1')).toEqual(['mb-snz']))
+    const wake = keywordsOf('n1').find((keyword) => keyword.startsWith('wake_'))!
+    expect(Number(wake.slice(5)) * 1000).toBeGreaterThan(Date.now())
+  })
+
+  it('wakes snoozed mail when its time comes, with no change on the server', async () => {
+    server.mailboxes!.push({ id: 'mb-snz', name: 'Snoozed', role: 'snoozed' })
+    const soon = Math.ceil(Date.now() / 1000) + 1
+    server.messages = [mail('n1', 'mb-in', 2), mail('w2', 'mb-snz', 1, { keywords: { $seen: true, [`wake_${soon}`]: true } })]
+    await signIn('n1')
+    expect(boxesOf('w2')).toEqual(['mb-snz'])
+    await waitFor(() => expect(boxesOf('w2')).toEqual(['mb-in']), { timeout: 5000 })
+    expect(keywordsOf('w2')).toEqual(['$seen'])
+  }, 10_000)
+
+  it('wakes snoozed mail that lies past the first page of the Snoozed folder', async () => {
+    server.mailboxes!.push({ id: 'mb-snz', name: 'Snoozed', role: 'snoozed' })
+    const later = Math.floor(Date.now() / 1000) + 86_400
+    const past = Math.floor(Date.now() / 1000) - 60
+    const waiting = Array.from({ length: 120 }, (_, index) => mail(`s${index}`, 'mb-snz', 30 + index, { keywords: { $seen: true, [`wake_${later}`]: true } }))
+    server.messages = [mail('n1', 'mb-in', 200), ...waiting, mail('old', 'mb-snz', 0, { keywords: { $seen: true, [`wake_${past}`]: true } })]
+    await signIn('n1')
+    await waitFor(() => expect(boxesOf('old')).toEqual(['mb-in']))
+    expect(boxesOf('s0')).toEqual(['mb-snz'])
+  })
+  it('leaves Junk, Snoozed, Sent and Drafts out of Move to, since those need their own action', async () => {
+    server.mailboxes!.push({ id: 'mb-snz', name: 'Snoozed', role: 'snoozed' })
+    server.messages = [mail('v1', 'mb-in', 1)]
+    await signIn('v1')
+    await fireEvent.click(row('v1')!)
+    await openMore('Move to folder')
+    const dialog = await screen.findByRole('dialog', { name: 'Move to' })
+    const names = within(dialog).getAllByRole('button').map((button) => button.textContent?.trim()).filter((name) => name && name !== 'Close')
+    expect(names.length).toBeGreaterThan(0)
+    expect(names.some((name) => /junk|spam|snoozed|sent|drafts/i.test(name!))).toBe(false)
+  })
+})
+
+describe('folders', () => {
+  it('refuses a bad name before any request, then creates, renames and deletes an empty folder', async () => {
+    server.messages = [mail('f1', 'mb-in', 1)]
+    await signIn('f1')
+    await fireEvent.click(within(nav()).getByRole('button', { name: 'New folder' }))
+    const dialog = await screen.findByRole('dialog', { name: 'New folder' })
+    const name = within(dialog).getByRole('textbox', { name: 'Name' })
+    await fireEvent.input(name, { target: { value: 'Inbox' } })
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Create' }))
+    await waitFor(() => expect(within(dialog).getByRole('alert').textContent).toBe('That name is used by a system folder.'))
+    expect(jmapCalls('Mailbox/set')).toHaveLength(0)
+    await fireEvent.input(name, { target: { value: 'Receipts 2026' } })
+    await waitFor(() => expect(within(dialog).queryByRole('alert')).toBeNull())
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Create' }))
+    await waitFor(() => expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Receipts 2026'))
+    await fireEvent.click(screen.getByRole('button', { name: 'Rename' }))
+    const rename = await screen.findByRole('dialog', { name: 'Rename folder' })
+    await fireEvent.input(within(rename).getByRole('textbox', { name: 'Name' }), { target: { value: 'Bills' } })
+    await fireEvent.click(within(rename).getByRole('button', { name: 'Rename' }))
+    await waitFor(() => expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Bills'))
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete folder' }))
+    const remove = await screen.findByRole('dialog', { name: 'Delete folder' })
+    expect(remove.textContent).toContain('Delete Bills?')
+    await fireEvent.click(within(remove).getByRole('button', { name: 'Delete folder' }))
+    await waitFor(() => expect(server.mailboxes!.some((box) => box.name === 'Bills')).toBe(false))
+  })
+
+  it('moves the mail of a deleted folder to Trash after the count is confirmed', async () => {
+    server.mailboxes!.push({ id: 'mb-proj', name: 'Projects', role: null, totalEmails: 1 })
+    server.messages = [mail('p0', 'mb-in', 2), mail('p1', 'mb-proj', 1)]
+    await signIn('p0')
+    await fireEvent.click(within(nav()).getByTitle('Projects'))
+    await waitFor(() => expect(row('p1')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete folder' }))
+    const remove = await screen.findByRole('dialog', { name: 'Delete folder' })
+    expect(remove.textContent).toContain('Its 1 message moves to Trash.')
+    await fireEvent.click(within(remove).getByRole('button', { name: 'Delete folder' }))
+    await waitFor(() => expect(server.mailboxes!.some((box) => box.id === 'mb-proj')).toBe(false))
+    expect(boxesOf('p1')).toEqual(['mb-trash'])
+  })
+})
+
+describe('reply all and forward', () => {
+  it('replies to everyone but me and forwards the attachments by blob id', async () => {
+    server.messages = [
+      mail('r1', 'mb-in', 1, {
+        to: [{ name: 'Mira', email: ADDRESS }, { name: 'Kai', email: 'kai@example.test' }],
+        cc: [{ name: 'Ona', email: 'ona@example.test' }, { name: 'Lena', email: 'LENA@example.test' }],
+        attachments: [{ partId: '2', blobId: 'Gplan', name: 'plan.pdf', type: 'application/pdf', size: 1200 }],
+        hasAttachment: true,
+      }),
+    ]
+    await signIn('r1')
+    await fireEvent.click(row('r1')!)
+    await fireEvent.click(within(pane()).getByRole('button', { name: 'Reply all' }))
+    const chips = () => [...document.querySelectorAll('[data-composer] .chip')].map((chip) => chip.textContent?.trim())
+    await waitFor(() => expect(chips()).toEqual(['lena@example.test', 'kai@example.test', 'ona@example.test']))
+    await fireEvent.click(within(pane()).getByRole('button', { name: 'Forward' }))
+    await waitFor(() => expect(document.body.textContent).toContain('plan.pdf'))
+    expect(server.calls.some((call) => call.url.includes('/download/'))).toBe(false)
+  })
+})
+
+describe('keyboard shortcuts', () => {
+  it('moves, archives and opens help, and does nothing while typing or in a dialog', async () => {
+    server.mailboxes!.push({ id: 'mb-arch', name: 'Archive', role: 'archive' })
+    server.messages = [mail('k1', 'mb-in', 3), mail('k2', 'mb-in', 2), mail('k3', 'mb-in', 1)]
+    await signIn('k1')
+    await fireEvent.click(row('k1')!)
+    await fireEvent.keyDown(document.body, { key: 'j' })
+    await waitFor(() => expect(row('k2')!.classList.contains('selected')).toBe(true))
+    const search = screen.getByRole('searchbox', { name: 'Search mail' })
+    await fireEvent.keyDown(search, { key: 'e' })
+    await fireEvent.keyDown(document.body, { key: '?' })
+    const help = await screen.findByRole('dialog', { name: 'Keyboard shortcuts' })
+    await fireEvent.keyDown(help, { key: 'e' })
+    await fireEvent.keyDown(document.body, { key: 'e' })
+    expect(jmapCalls('Email/set')).toHaveLength(0)
+    await fireEvent.click(within(help).getByRole('button', { name: 'Close' }))
+    await fireEvent.keyDown(document.body, { key: 'e' })
+    await waitFor(() => expect(boxesOf('k2')).toEqual(['mb-arch']))
+    expect(boxesOf('k1')).toEqual(['mb-in'])
+  })
+})
