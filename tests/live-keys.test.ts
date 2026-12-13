@@ -10,6 +10,7 @@ const keys = vi.hoisted(() => ({
   generated: [] as Array<{ fingerprint: string; privateKeyArmored: string; publicKeyArmored: string }>,
   byArmor: new Map<string, string>(),
   decryptGate: Promise.resolve() as Promise<void>,
+  plaintext: '',
 }))
 
 vi.mock('../src/lib/navigate', () => ({ navigateTo: () => undefined }))
@@ -36,7 +37,7 @@ vi.mock('../src/lib/pgp', async (importOriginal) => {
     checkOwnKey: async () => true,
     decryptBytes: async () => {
       await keys.decryptGate
-      return { data: new TextEncoder().encode('Content-Type: text/plain; charset=utf-8\r\n\r\nsecret body 9901'), signed: false, verified: false }
+      return { data: new TextEncoder().encode(keys.plaintext || 'Content-Type: text/plain; charset=utf-8\r\n\r\nsecret body 9901'), signed: false, verified: false }
     },
   }
 })
@@ -66,6 +67,7 @@ beforeEach(() => {
   keys.generated = []
   keys.byArmor = new Map([[ARMOR_A, FP_A]])
   keys.decryptGate = Promise.resolve()
+  keys.plaintext = ''
   published = null
   mailboxFails = false
   server = new FakeServer()
@@ -226,6 +228,35 @@ describe('keys in a signed-in mailbox', () => {
     expect(document.body.textContent).not.toContain('secret body 9901')
   })
 
+
+  it('shows the subject from inside the encrypted part once the message is decrypted', async () => {
+    published = FP_A
+    keys.plaintext = 'Subject: Quarterly plan\r\nHP-Outer: Subject: [...]\r\nContent-Type: text/plain; charset=utf-8; hp="cipher"\r\n\r\nsecret body 9903'
+    server.messages = [
+      {
+        id: 'm-hidden',
+        mailboxIds: { 'mb-in': true },
+        subject: '[...]',
+        from: [{ name: 'Lena', email: 'lena@example.test' }],
+        receivedAt: '2026-12-07T10:00:00Z',
+        textBody: [{ partId: '1' }],
+        bodyValues: { '1': { value: '-----BEGIN PGP MESSAGE-----\n\nwcBMA0fake9903\n-----END PGP MESSAGE-----' } },
+        keywords: { $seen: true },
+      },
+    ]
+    await signIn()
+    await openEncryption()
+    await unlockA()
+    await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+    await fireEvent.click(screen.getAllByRole('button', { name: /^Inbox/ })[0])
+    await waitFor(() => expect(document.querySelector('[data-message-id="m-hidden"]')).toBeTruthy())
+    expect(document.querySelector('[data-message-id="m-hidden"]')?.textContent).toContain('[...]')
+    await fireEvent.click(document.querySelector('[data-message-id="m-hidden"]') as HTMLElement)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Decrypt' }))
+    await waitFor(() => expect(document.body.textContent).toContain('secret body 9903'))
+    expect(document.querySelector('[data-message-id="m-hidden"]')?.textContent).toContain('Quarterly plan')
+    expect(document.querySelector('[data-message-id="m-hidden"]')?.textContent).not.toContain('[...]')
+  })
 
   it('exports every other message, and says how many were left out, when encrypted mail cannot be downloaded', async () => {
     const files: Blob[] = []

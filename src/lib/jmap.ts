@@ -1,6 +1,7 @@
 import { MAILBOX_PROPERTIES, assignMailboxRoles, baseRole, cleanMailboxRecords, placeOf, type JmapMailboxRecord } from './mailboxes'
 import { MAX_BLOCKED_SENDERS, MAX_RULES, cleanBlockEntry, foreignActiveScript, ruleFromServer, type MailRuleJson, type ServerRule, type VacationPatch, type VacationState } from './serverSettings'
 import { assertSafeEndpoint } from './oidc'
+import { HEADER_PROPERTIES, readHeaderInfo } from './mailHeaders'
 import type { FolderRole, MailAddress, MailMessage, MailboxRole, SystemRole } from './types'
 
 export interface JmapSession {
@@ -182,6 +183,7 @@ export interface JmapEmailRecord {
   attachments?: JmapBodyPart[]
   bodyStructure?: JmapBodyPart
   bodyValues?: Record<string, { value: string }>
+  [header: `header:${string}`]: unknown
 }
 
 const SAFE_BLOB_ID_PATTERN = /^[A-Za-z0-9._-]{1,256}$/
@@ -210,6 +212,7 @@ export const META_PROPERTIES = [
   'hasAttachment',
   'attachments',
   'bodyStructure',
+  ...HEADER_PROPERTIES,
 ]
 const BODY_PROPERTIES = [...META_PROPERTIES, 'textBody', 'htmlBody', 'bodyValues']
 const BODY_PART_PROPERTIES = ['partId', 'blobId', 'type', 'name', 'size', 'disposition', 'subParts']
@@ -889,8 +892,10 @@ export class JmapClient {
     const looksArmored = !withBody && serverPreview.trim().startsWith('-----BEGIN PGP MESSAGE-----')
     const hasPgpArmor = Boolean(pgpArmor || pgpBlobId || looksArmored)
     const receivedAt = typeof item.receivedAt === 'string' && Number.isFinite(Date.parse(item.receivedAt)) ? item.receivedAt : new Date().toISOString()
+    const headers = readHeaderInfo(item as unknown as Record<string, unknown>)
     return {
       id: item.id,
+      ...(headers ? { headers } : {}),
       mailbox,
       mailboxIds,
       threadId: isSafePathToken(String(item.threadId ?? '')) ? item.threadId : undefined,

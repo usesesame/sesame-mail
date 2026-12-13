@@ -132,6 +132,8 @@ describe('encrypted mail cache', () => {
     const factory = new IDBFactory()
     const cache = await open(factory)
     const decrypted = message('m3', {
+      subject: 'Inner plan 4471',
+      outerSubject: '[...]',
       textBody: 'Decrypted secret words',
       preview: 'Decrypted secret words',
       bodyLoaded: true,
@@ -143,6 +145,8 @@ describe('encrypted mail cache', () => {
     const again = await open(factory)
     const stored = again!.snapshot!.messages[0]
     expect(stored.preview).toBe('Encrypted message')
+    expect(stored.subject).toBe('[...]')
+    expect(stored.outerSubject).toBeUndefined()
     expect(stored.security.decrypted).toBe(false)
     expect(await again!.readBodies([stored])).toEqual(new Map())
     again!.close()

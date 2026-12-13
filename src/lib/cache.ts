@@ -165,7 +165,14 @@ function stripBody(message: MailMessage): MailMessage {
 }
 
 function lockedMetadata(message: MailMessage): MailMessage {
-  return { ...stripBody(message), preview: 'Encrypted message', security: { encrypted: false, decrypted: false, signed: false, verified: false } }
+  const meta: MailMessage = {
+    ...stripBody(message),
+    subject: message.outerSubject ?? message.subject,
+    preview: 'Encrypted message',
+    security: { encrypted: false, decrypted: false, signed: false, verified: false },
+  }
+  delete meta.outerSubject
+  return meta
 }
 
 function bodyOf(message: MailMessage): BodyRecord | null {

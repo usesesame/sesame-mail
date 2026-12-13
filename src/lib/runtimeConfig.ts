@@ -5,6 +5,7 @@ export interface RuntimeConfig {
   accountApiUrl: string
   accountOrigin: string
   mailDomain: string
+  mailHostname: string
 }
 
 export const DEFAULT_OIDC_CLIENT_ID = 'sesame-mail'
@@ -26,5 +27,6 @@ export function readRuntimeConfig(env: BuildEnv): RuntimeConfig {
     accountApiUrl: setting(env, 'VITE_SESAME_ACCOUNT_API_URL'),
     accountOrigin: setting(env, 'VITE_SESAME_ACCOUNT_ORIGIN'),
     mailDomain: setting(env, 'VITE_SESAME_MAIL_DOMAIN', DEFAULT_MAIL_DOMAIN),
+    mailHostname: setting(env, 'VITE_SESAME_MAIL_HOSTNAME').toLowerCase(),
   }
 }

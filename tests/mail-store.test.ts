@@ -36,6 +36,14 @@ describe('mail store', () => {
     expect(merged.unread).toBe(false)
   })
 
+  it('keeps the subject read from inside the encrypted part across a metadata update', () => {
+    const revealed = { ...decrypted, subject: 'Inner plan', outerSubject: '[...]' }
+    const merged = mergeMetadata(revealed, message({ subject: '[...]', unread: false }))
+    expect(merged.subject).toBe('Inner plan')
+    expect(merged.outerSubject).toBe('[...]')
+    expect(mergeMetadata(revealed, message({ subject: '[...]', blobId: 'blob-2' })).subject).toBe('[...]')
+  })
+
   it('drops the decrypted body when the encrypted source or the sender changed', () => {
     expect(mergeMetadata(decrypted, message({ blobId: 'blob-2' })).textBody).toBe('')
     expect(mergeMetadata(decrypted, message({ from: { name: 'Kai', email: 'other@example.test' } })).textBody).toBe('')

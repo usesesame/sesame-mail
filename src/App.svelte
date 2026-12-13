@@ -49,6 +49,11 @@
     type OidcSession,
   } from './lib/oidc'
   import { parseMessageLocally } from './lib/parser'
+  import { findCode } from './lib/codes'
+  import { structuredCard } from './lib/structuredData'
+  import { MAX_CALENDAR_BYTES, calendarCard } from './lib/calendarCard'
+  import { linkMismatch } from './lib/linkClean'
+  import { isAutomated, isNewsletter, listName, trustedSenderDomain, unsubscribeOptions, type UnsubscribeOptions } from './lib/mailHeaders'
   import {
     browserStorage,
     clampListWidth,
@@ -67,7 +72,7 @@
     generateLocalKeyPair,
     unlockPrivateKey,
   } from './lib/pgp'
-  import { lockMessages, openSealedDraftMessage, sameEncryptedSource, readEncryptedMessage, type E2eeContext, type OpenedMessage } from './lib/e2ee'
+  import { lockMessages, openSealedDraftMessage, revealSubject, sameEncryptedSource, readEncryptedMessage, type E2eeContext, type OpenedMessage } from './lib/e2ee'
   import { formatPinMark, parsePinMark, type PinMarks, type PinStoreState } from './lib/keyPins'
   import { KeySession, MAILBOX_NOT_READY_MESSAGE, type PinCarryStore } from './lib/keySession'
   import type { MimeBody } from './lib/mime'
@@ -97,7 +102,7 @@
     MailMessage,
   } from './lib/types'
 
-  type SmartView = 'packages' | 'receipts' | 'alias'
+  type SmartView = 'people' | 'codes' | 'newsletters' | 'packages' | 'receipts' | 'alias'
   type NavView = 'folder' | SmartView | 'scheduled' | 'settings'
   type ListRow = { id: string; row: ConversationRow }
   type MailDialog =
@@ -108,6 +113,8 @@
     | { kind: 'snooze'; ids: string[]; from: string; at: string; error: string; busy: boolean }
     | { kind: 'move'; ids: string[] }
     | { kind: 'help' }
+    | { kind: 'unsubscribe'; id: string; options: UnsubscribeOptions; name: string; error: string; busy: boolean }
+    | { kind: 'link'; href: string; shown: string; real: string }
   type SettingsSection = 'general' | 'compose' | 'rules' | 'addresses' | 'encryption' | 'apps' | 'storage' | 'export' | 'account'
 
   const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSection; label: string; icon: string }> = [
@@ -265,7 +272,7 @@
   let selectedId = $state<string>(isDemoMode ? 'msg-shipment-1' : '')
   let searchQuery = $state('')
   let showSecurityDetail = $state(false)
-  let showImagesForId = $state<string | null>(null)
+  let imagesShownFor = $state.raw<ReadonlySet<string>>(new Set())
   let aliasPendingOff = $state('')
   let viewHeadingEl = $state<HTMLHeadingElement | null>(null)
   let navToggleEl = $state<HTMLButtonElement | null>(null)
@@ -511,7 +518,7 @@
   function updatePreferences(patch: Partial<MailPreferences>): void {
     const previous = preferences
     preferences = { ...preferences, ...patch }
-    if (preferences.remoteImages === 'never') showImagesForId = null
+    if (preferences.remoteImages === 'never') imagesShownFor = new Set()
     savePreferences(preferenceStorage, preferences)
     if (accountApi && ('remoteImages' in patch || 'smartCards' in patch || 'composeMode' in patch || 'undoSendSeconds' in patch)) {
       const api = accountApi
@@ -530,7 +537,7 @@
     }
     serverHasComposePrefs = server.composeMode !== undefined && server.undoSendSeconds !== undefined
     serverPrefsVersion = server.version
-    if (preferences.remoteImages === 'never') showImagesForId = null
+    if (preferences.remoteImages === 'never') imagesShownFor = new Set()
     savePreferences(preferenceStorage, preferences)
   }
 
@@ -743,6 +750,22 @@
     ),
   )
 
+  const smartFacts = new WeakMap<MailMessage, { person: boolean; newsletter: boolean; code: boolean }>()
+
+  function factsOf(message: MailMessage): { person: boolean; newsletter: boolean; code: boolean } {
+    const known = smartFacts.get(message)
+    if (known) return known
+    const listed = message.mailbox !== 'trash' && message.mailbox !== 'drafts' && message.mailbox !== 'sent' && message.mailbox !== 'junk' && !message.draft
+    const newsletter = listed && isNewsletter(message.headers)
+    const facts = {
+      newsletter,
+      person: listed && !newsletter && !isAutomated(message.headers, message.from),
+      code: listed && Boolean(findCode(message.subject, message.security.decrypted ? message.textBody || message.preview : '')),
+    }
+    smartFacts.set(message, facts)
+    return facts
+  }
+
   const aliasCounts = $derived(
     messages.reduce<Record<string, number>>((counts, message) => {
       const id = message.deliveredToAliasId
@@ -764,6 +787,9 @@
   function inView(message: MailMessage, view: NavView, cutoff: number): boolean {
     if (view === 'packages') return messageKinds.get(message.id) === 'shipment'
     if (view === 'receipts') return messageKinds.get(message.id) === 'receipt'
+    if (view === 'people') return factsOf(message).person
+    if (view === 'codes') return factsOf(message).code
+    if (view === 'newsletters') return factsOf(message).newsletter
     if (view === 'alias') {
       return message.deliveredToAliasId === activeAliasId && message.mailbox !== 'trash' && message.mailbox !== 'sent' && message.mailbox !== 'drafts'
     }
@@ -775,6 +801,7 @@
   const viewCounts = $derived({
     packages: messages.filter((m) => messageKinds.get(m.id) === 'shipment').length,
     receipts: messages.filter((m) => messageKinds.get(m.id) === 'receipt').length,
+    codes: messages.filter((m) => factsOf(m).code).length,
   })
 
   function folderCount(folder: MailFolder): { value: number; label: string; strong: boolean } | null {
@@ -882,12 +909,109 @@
 
   const localParsed = $derived.by(() => {
     if (!selectedMessage || !selectedMessage.security.decrypted) return null
+    const structured = structuredCard(selectedMessage.htmlBody)
+    if (structured) return structured
+    const invite = selectedMessage.decryptedAttachments?.find((file) => (file.type === 'text/calendar' || /\.ics$/i.test(file.name)) && file.size <= MAX_CALENDAR_BYTES)
+    const inviteBytes = invite ? decryptedFiles.get(invite.id) : undefined
+    const calendar = inviteBytes ? calendarCard(new TextDecoder().decode(inviteBytes)) : null
+    if (calendar) return calendar
     return parseMessageLocally(
       selectedMessage.from.name,
       selectedMessage.subject,
       selectedMessage.textBody,
     )
   })
+
+  const messageCode = $derived.by(() => {
+    if (!selectedMessage || selectedMessage.mailbox === 'drafts' || selectedMessage.mailbox === 'sent') return null
+    return findCode(selectedMessage.subject, selectedMessage.security.decrypted ? selectedMessage.textBody : '')
+  })
+
+  const codeSender = $derived(selectedMessage ? trustedSenderDomain(selectedMessage.headers, runtime.mailHostname, selectedMessage.from) : null)
+
+  const unsubscribe = $derived(
+    selectedMessage && selectedMessage.mailbox !== 'sent' && selectedMessage.mailbox !== 'drafts' ? unsubscribeOptions(selectedMessage.headers) : null,
+  )
+
+  function hostOf(url: string): string {
+    try {
+      return new URL(url).hostname
+    } catch {
+      return ''
+    }
+  }
+
+  async function copyCode(): Promise<void> {
+    const code = messageCode
+    if (!code) return
+    try {
+      await navigator.clipboard.writeText(code.copy)
+      notices.show('Code copied.')
+    } catch {
+      notices.showError('Could not copy the code.')
+    }
+  }
+
+  function askUnsubscribe(): void {
+    const message = selectedMessage
+    const options = unsubscribe
+    if (!message || !options) return
+    mailDialog = { kind: 'unsubscribe', id: message.id, options, name: listName(message.headers, message.from), error: '', busy: false }
+  }
+
+  async function confirmUnsubscribe(): Promise<void> {
+    const current = mailDialog
+    if (current?.kind !== 'unsubscribe' || current.busy) return
+    const { oneClick, page, mailto } = current.options
+    if (oneClick) {
+      if (!accountApi) {
+        mailDialog = null
+        notices.show('Unsubscribe request sent.')
+        return
+      }
+      const gen = guard.snapshot()
+      current.busy = true
+      try {
+        await accountApi.oneClickUnsubscribe(oneClick)
+      } catch (err) {
+        if (guard.isCurrent(gen) && mailDialog === current) {
+          current.error = err instanceof AccountApiError && err.code === 'too_many_attempts' ? 'Too many requests. Try again later.' : 'The sender did not accept the request.'
+          current.busy = false
+        }
+        return
+      }
+      if (!guard.isCurrent(gen)) return
+      if (mailDialog === current) mailDialog = null
+      notices.show('Unsubscribe request sent.')
+      return
+    }
+    mailDialog = null
+    if (page) {
+      window.open(page, '_blank', 'noopener,noreferrer')
+      return
+    }
+    if (mailto) {
+      const draft = drafts.openNew({ to: [mailto.to], subject: mailto.subject })
+      if (mailto.body) drafts.update(draft.key, { plain: true, plainText: mailto.body })
+    }
+  }
+
+  function checkLink(event: MouseEvent): void {
+    const target = event.target instanceof Element ? event.target : null
+    const anchor = target?.closest('a[href]')
+    if (!(anchor instanceof HTMLAnchorElement)) return
+    const mismatch = linkMismatch(anchor.textContent ?? '', anchor.href)
+    if (!mismatch) return
+    event.preventDefault()
+    mailDialog = { kind: 'link', href: anchor.href, shown: mismatch.shown, real: mismatch.real }
+  }
+
+  function openCheckedLink(): void {
+    const current = mailDialog
+    if (current?.kind !== 'link') return
+    mailDialog = null
+    window.open(current.href, '_blank', 'noopener,noreferrer')
+  }
 
   const selectedAlias = $derived.by(() => {
     if (!selectedMessage?.deliveredToAliasId) return null
@@ -918,6 +1042,9 @@
   })
 
   function emptyText(view: NavView): string {
+    if (view === 'people') return 'Mail from people shows up here.'
+    if (view === 'codes') return 'Sign-in and verification codes show up here.'
+    if (view === 'newsletters') return 'Newsletters and mailing lists show up here.'
     if (view === 'packages') return 'Shipping updates show up here.'
     if (view === 'receipts') return 'Receipts and order confirmations show up here.'
     if (view === 'alias') return 'No mail to this alias yet.'
@@ -932,6 +1059,9 @@
   function viewTitle(view: NavView): string {
     if (view === 'settings') return 'Settings'
     if (view === 'scheduled') return 'Scheduled'
+    if (view === 'people') return 'People'
+    if (view === 'codes') return 'Codes'
+    if (view === 'newsletters') return 'Newsletters'
     if (view === 'packages') return 'Packages'
     if (view === 'receipts') return 'Receipts'
     if (view === 'alias') return aliases.find((alias) => alias.id === activeAliasId)?.note || 'Alias'
@@ -1188,7 +1318,7 @@
     messageOpen = false
     settingsSectionOpen = false
     aliasPendingOff = ''
-    showImagesForId = null
+    imagesShownFor = new Set()
   }
 
   function selectMessage(msg: MailMessage): void {
@@ -2003,7 +2133,7 @@
       store.patch(targetId, (item) =>
         sameEncryptedSource(item, message)
           ? {
-              ...item,
+              ...revealSubject(item, body.protectedSubject),
               bodyLoaded: true,
               textBody: body.text,
               htmlBody: body.html || undefined,
@@ -2501,7 +2631,21 @@
 
   {#snippet viewIcon(id: SmartView)}
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      {#if id === 'packages'}
+      {#if id === 'people'}
+        <circle cx="12" cy="8" r="4" />
+        <path d="M4 21a8 8 0 0 1 16 0" />
+      {:else if id === 'codes'}
+        <circle cx="8" cy="15" r="4" />
+        <path d="m10.8 12.2 8.7-8.7" />
+        <path d="m17 6 3 3" />
+        <path d="m14.5 8.5 2 2" />
+      {:else if id === 'newsletters'}
+        <path d="M4 5h13v14a2 2 0 0 0 2 2H6a2 2 0 0 1-2-2Z" />
+        <path d="M17 9h3v10a2 2 0 0 1-2 2" />
+        <path d="M8 9h5" />
+        <path d="M8 13h5" />
+        <path d="M8 17h3" />
+      {:else if id === 'packages'}
         <path d="M21 8 12 3 3 8v8l9 5 9-5Z" />
         <path d="m3 8 9 5 9-5" />
         <path d="M12 13v8" />
@@ -2646,7 +2790,7 @@
 
         <div class="nav-group">
           <h2 class="nav-heading">Views</h2>
-          {#each [['packages', 'Packages', viewCounts.packages], ['receipts', 'Receipts', viewCounts.receipts]] as const as [id, label, count] (id)}
+          {#each [['people', 'People', 0], ['codes', 'Codes', viewCounts.codes], ['newsletters', 'Newsletters', 0], ['packages', 'Packages', viewCounts.packages], ['receipts', 'Receipts', viewCounts.receipts]] as const as [id, label, count] (id)}
             <button
               type="button"
               class="nav-item"
@@ -3009,6 +3153,9 @@
                       <span>To</span>
                       <code>{selectedMessage.to.map((r) => r.email).join(', ')}</code>
                     </div>
+                    {#if unsubscribe}
+                      <button type="button" class="inline-action" onclick={askUnsubscribe}>Unsubscribe</button>
+                    {/if}
                     {#if selectedAlias?.active}
                       <button
                         type="button"
@@ -3059,6 +3206,14 @@
                 </div>
               {/if}
 
+              {#if messageCode}
+                <div class="inset-panel code-chip">
+                  <span class="code-chip-value">Code <code>{messageCode.code}</code></span>
+                  <span class="row-note">{codeSender ? `From ${codeSender}` : 'Sender not verified'}</span>
+                  <button type="button" class="inline-action" onclick={() => void copyCode()}>Copy</button>
+                </div>
+              {/if}
+
               {#if localParsed && preferences.smartCards}
                 <div class="inset-panel">
                   <div class="parser-head">
@@ -3080,13 +3235,13 @@
                 </div>
               {/if}
 
-              {#if preferences.remoteImages === 'ask' && sanitizedBody && sanitizedBody.blockedImageCount > 0 && showImagesForId !== selectedMessage.id}
+              {#if preferences.remoteImages === 'ask' && sanitizedBody && sanitizedBody.blockedImageCount > 0 && !imagesShownFor.has(selectedMessage.id)}
                 <div class="inset-panel image-notice">
                   <span>Remote images are blocked so the sender cannot see your IP address.</span>
                   <button
                     type="button"
                     class="inline-action"
-                    onclick={() => (showImagesForId = selectedMessage.id)}
+                    onclick={() => (imagesShownFor = new Set([...imagesShownFor, selectedMessage.id]))}
                   >
                     Show images
                   </button>
@@ -3100,7 +3255,8 @@
                 {/if}
               {/if}
 
-              <div class="reading-body">
+              <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+              <div class="reading-body" onclick={checkLink}>
                 {#if (selectedMessage.pgpArmor || selectedMessage.pgpBlobId) && !selectedMessage.security.decrypted}
                   {#if !unlockedPrivateKey}
                     <p>
@@ -3111,7 +3267,7 @@
                 {:else if sanitizedBody}
                   <SanitizedNodes
                     nodes={sanitizedBody.nodes}
-                    showImages={showImagesForId === selectedMessage.id}
+                    showImages={preferences.remoteImages === 'ask' && imagesShownFor.has(selectedMessage.id)}
                   />
                 {:else}
                   {#each selectedMessage.textBody.split('\n\n') as para, idx (idx)}
@@ -3745,6 +3901,35 @@
       <div class="modal-actions">
         <button type="button" class="secondary-button" onclick={() => (mailDialog = null)}>Cancel</button>
         <button type="button" class="danger-button" disabled={blockState.busy || !blockState.checked} onclick={() => void blockSender()}>Block</button>
+      </div>
+    </Dialog>
+  {:else if mailDialog?.kind === 'unsubscribe'}
+    {@const unsubscribeState = mailDialog}
+    <Dialog title="Unsubscribe" onclose={() => (mailDialog = null)}>
+      <p class="dialog-text">
+        {#if unsubscribeState.options.oneClick}
+          Sesame asks {hostOf(unsubscribeState.options.oneClick)} to stop sending you {unsubscribeState.name}.
+        {:else if unsubscribeState.options.page}
+          This opens {hostOf(unsubscribeState.options.page)} in a new tab, where you can unsubscribe from {unsubscribeState.name}.
+        {:else if unsubscribeState.options.mailto}
+          This starts an email to {unsubscribeState.options.mailto.to} asking to unsubscribe.
+        {/if}
+      </p>
+      {#if unsubscribeState.error}
+        <p class="form-error" role="alert">{unsubscribeState.error}</p>
+      {/if}
+      <div class="modal-actions">
+        <button type="button" class="secondary-button" onclick={() => (mailDialog = null)}>Cancel</button>
+        <button type="button" class="primary-button" disabled={unsubscribeState.busy} onclick={() => void confirmUnsubscribe()}>Unsubscribe</button>
+      </div>
+    </Dialog>
+  {:else if mailDialog?.kind === 'link'}
+    {@const linkState = mailDialog}
+    <Dialog title="Check this link" onclose={() => (mailDialog = null)}>
+      <p class="dialog-text">The link says {linkState.shown} but opens {linkState.real}.</p>
+      <div class="modal-actions">
+        <button type="button" class="secondary-button" onclick={() => (mailDialog = null)}>Cancel</button>
+        <button type="button" class="primary-button" onclick={openCheckedLink}>Open {linkState.real}</button>
       </div>
     </Dialog>
   {:else if mailDialog?.kind === 'snooze'}

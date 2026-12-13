@@ -1,0 +1,249 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import App from '../src/App.svelte'
+import { ACCOUNT_API, ADDRESS, FakeServer, endLiveSession, json, startLiveSession } from './support/liveServer'
+
+vi.mock('../src/lib/navigate', () => ({ navigateTo: () => undefined }))
+
+const HOST = 'mx.kestrel.example.test'
+const ONE_CLICK = 'List-Unsubscribe=One-Click'
+
+let server: FakeServer
+let opened: Array<[string, string, string]>
+let copied: string[]
+
+function mail(id: string, minutes: number, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id,
+    threadId: `t-${id}`,
+    blobId: `blob-${id}`,
+    mailboxIds: { 'mb-in': true },
+    subject: `Subject ${id}`,
+    from: [{ name: `Sender ${id}`, email: 'lena@example.test' }],
+    to: [{ name: 'Mira', email: ADDRESS }],
+    receivedAt: new Date(Date.UTC(2026, 11, 7, 10, minutes)).toISOString(),
+    preview: `Preview ${id}`,
+    keywords: { $seen: true },
+    textBody: [{ partId: '1' }],
+    bodyValues: { '1': { value: `Body ${id}` } },
+    ...extra,
+  }
+}
+
+function html(id: string, minutes: number, body: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return mail(id, minutes, { htmlBody: [{ partId: 'h', type: 'text/html' }], bodyValues: { '1': { value: `Body ${id}` }, h: { value: body } }, ...extra })
+}
+
+function row(id: string): HTMLElement | null {
+  return document.querySelector<HTMLElement>(`[data-message-id="${id}"]`)
+}
+
+async function open(id: string): Promise<void> {
+  await waitFor(() => expect(row(id)).toBeTruthy())
+  await fireEvent.click(row(id) as HTMLElement)
+  await waitFor(() => expect(document.querySelector('.reading-body')?.textContent ?? '').not.toBe(''))
+}
+
+function unsubscribeCalls(): Array<{ method: string; body: unknown }> {
+  return server.calls.filter((call) => call.url === `${ACCOUNT_API}/v1/mail/unsubscribe`)
+}
+
+beforeEach(() => {
+  window.localStorage.clear()
+  opened = []
+  copied = []
+  server = new FakeServer()
+  server.route(`GET ${ACCOUNT_API}/v1/mail/key-pins`, () => json({ version: 0, sealed: null }))
+  server.mailboxes = [
+    { id: 'mb-in', name: 'Inbox', role: 'inbox' },
+    { id: 'mb-sent', name: 'Sent Items', role: 'sent' },
+    { id: 'mb-drafts', name: 'Drafts', role: 'drafts' },
+    { id: 'mb-junk', name: 'Junk Mail', role: 'junk' },
+    { id: 'mb-trash', name: 'Deleted Items', role: 'trash' },
+  ]
+  startLiveSession(server)
+  vi.stubEnv('VITE_SESAME_MAIL_HOSTNAME', HOST)
+  vi.stubGlobal('open', (url: string, target: string, features: string) => {
+    opened.push([url, target, features])
+    return null
+  })
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        copied.push(text)
+      },
+    },
+  })
+})
+
+afterEach(() => {
+  cleanup()
+  endLiveSession()
+  Reflect.deleteProperty(navigator, 'clipboard')
+})
+
+describe('code chip', () => {
+  const code = (id: string, results: string[]) =>
+    mail(id, 1, {
+      subject: 'Your sign-in code',
+      from: [{ name: 'Harbor Bank', email: 'alerts@harbor-bank.example.test' }],
+      bodyValues: { '1': { value: 'Use 482913 to sign in.' } },
+      preview: 'Use 482913 to sign in.',
+      'header:Authentication-Results:asRaw:all': results,
+    })
+
+  it('names the sender only when this server checked it, and copies the code', async () => {
+    server.messages = [code('m-code', [`${HOST}; dkim=pass header.d=harbor-bank.example.test; dmarc=pass header.from=harbor-bank.example.test`])]
+    render(App)
+    await open('m-code')
+    const chip = document.querySelector('.code-chip') as HTMLElement
+    expect(chip.textContent).toContain('482913')
+    expect(chip.textContent).toContain('From harbor-bank.example.test')
+    await fireEvent.click(within(chip).getByRole('button', { name: 'Copy' }))
+    await waitFor(() => expect(copied).toEqual(['482913']))
+    expect((await screen.findAllByText('Code copied.')).length).toBeGreaterThan(0)
+  })
+
+  it('says the sender is not verified when the passing result came from another server', async () => {
+    server.messages = [code('m-forged', [`mx.\u212aestrel.example.test; dmarc=pass header.from=harbor-bank.example.test`, `${HOST}; dmarc=fail header.from=harbor-bank.example.test`])]
+    render(App)
+    await open('m-forged')
+    const chip = document.querySelector('.code-chip') as HTMLElement
+    expect(chip.textContent).toContain('Sender not verified')
+    expect(chip.textContent).not.toContain('From harbor-bank')
+  })
+
+  it('lists code messages in the Codes view and newsletters apart from people', async () => {
+    server.messages = [
+      code('m-code', []),
+      mail('m-news', 2, { subject: 'Weekly digest', 'header:List-Id:asRaw': '<weekly.news.example.test>' }),
+      mail('m-person', 3, { subject: 'Lunch?' }),
+      mail('m-robot', 4, { subject: 'Receipt', from: [{ name: 'Shop', email: 'no-reply@shop.example.test' }] }),
+    ]
+    render(App)
+    await waitFor(() => expect(row('m-person')).toBeTruthy())
+    const subjects = async (name: RegExp) => {
+      await fireEvent.click(screen.getByRole('button', { name }))
+      return [...document.querySelectorAll('.message-subject')].map((item) => item.textContent?.trim())
+    }
+    expect(await subjects(/^Codes/)).toEqual(['Your sign-in code'])
+    expect(await subjects(/^Newsletters/)).toEqual(['Weekly digest'])
+    expect(await subjects(/^People/)).toEqual(['Lunch?'])
+  })
+})
+
+describe('unsubscribe', () => {
+  const news = (extra: Record<string, unknown>) =>
+    mail('m-news', 1, { subject: 'Weekly digest', from: [{ name: 'Fjord News', email: 'news@fjord.example.test' }], 'header:List-Id:asRaw': '"Fjord Weekly" <weekly.fjord.example.test>', ...extra })
+
+  it('asks the server to send a one-click request after you confirm', async () => {
+    server.messages = [news({ 'header:List-Unsubscribe:asRaw': '<mailto:leave@fjord.example.test>, <https://fjord.example.test/u/77>', 'header:List-Unsubscribe-Post:asRaw': ONE_CLICK })]
+    server.route(`POST ${ACCOUNT_API}/v1/mail/unsubscribe`, () => new Response(null, { status: 204 }))
+    render(App)
+    await open('m-news')
+    await fireEvent.click(screen.getByRole('button', { name: 'Unsubscribe' }))
+    const dialog = screen.getByRole('dialog')
+    expect(dialog.textContent).toContain('Sesame asks fjord.example.test to stop sending you Fjord Weekly.')
+    expect(unsubscribeCalls()).toHaveLength(0)
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Unsubscribe' }))
+    expect((await screen.findAllByText('Unsubscribe request sent.')).length).toBeGreaterThan(0)
+    expect(unsubscribeCalls()).toEqual([expect.objectContaining({ method: 'POST', body: { url: 'https://fjord.example.test/u/77' } })])
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(opened).toEqual([])
+  })
+
+  it('keeps the dialog open with a short error when the request fails', async () => {
+    server.messages = [news({ 'header:List-Unsubscribe:asRaw': '<https://fjord.example.test/u/77>', 'header:List-Unsubscribe-Post:asRaw': ONE_CLICK })]
+    let status = 502
+    server.route(`POST ${ACCOUNT_API}/v1/mail/unsubscribe`, () => json({ error: { code: status === 429 ? 'too_many_attempts' : 'unsubscribe_failed', message: 'x' } }, status))
+    render(App)
+    await open('m-news')
+    await fireEvent.click(screen.getByRole('button', { name: 'Unsubscribe' }))
+    const dialog = screen.getByRole('dialog')
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Unsubscribe' }))
+    expect(await within(dialog).findByText('The sender did not accept the request.')).toBeTruthy()
+    status = 429
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Unsubscribe' }))
+    expect(await within(dialog).findByText('Too many requests. Try again later.')).toBeTruthy()
+    expect(screen.queryAllByText('Unsubscribe request sent.')).toEqual([])
+  })
+
+  it('opens the page in a new tab without a referrer when there is no one-click header', async () => {
+    server.messages = [news({ 'header:List-Unsubscribe:asRaw': '<https://fjord.example.test/u/77>' })]
+    render(App)
+    await open('m-news')
+    await fireEvent.click(screen.getByRole('button', { name: 'Unsubscribe' }))
+    await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Unsubscribe' }))
+    expect(opened).toEqual([['https://fjord.example.test/u/77', '_blank', 'noopener,noreferrer']])
+    expect(unsubscribeCalls()).toHaveLength(0)
+  })
+
+  it('starts an email when the list offers only mailto', async () => {
+    server.messages = [news({ 'header:List-Unsubscribe:asRaw': '<mailto:leave@fjord.example.test?subject=Stop>' })]
+    render(App)
+    await open('m-news')
+    await fireEvent.click(screen.getByRole('button', { name: 'Unsubscribe' }))
+    expect(screen.getByRole('dialog').textContent).toContain('This starts an email to leave@fjord.example.test')
+    await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Unsubscribe' }))
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'To' })).toBeTruthy())
+    expect(document.body.textContent).toContain('leave@fjord.example.test')
+    expect((screen.getByPlaceholderText('Subject') as HTMLInputElement).value).toBe('Stop')
+    expect(unsubscribeCalls()).toHaveLength(0)
+  })
+
+  it('offers nothing for unsafe links or mail you sent', async () => {
+    server.messages = [
+      news({ 'header:List-Unsubscribe:asRaw': '<http://fjord.example.test/u/77>, <https://192.0.2.7/u>', 'header:List-Unsubscribe-Post:asRaw': ONE_CLICK }),
+      mail('m-sent', 2, { mailboxIds: { 'mb-sent': true }, 'header:List-Unsubscribe:asRaw': '<https://fjord.example.test/u/1>' }),
+    ]
+    render(App)
+    await open('m-news')
+    expect(screen.queryByRole('button', { name: 'Unsubscribe' })).toBeNull()
+    await fireEvent.click(screen.getByRole('button', { name: /^Sent/ }))
+    await open('m-sent')
+    expect(screen.queryByRole('button', { name: 'Unsubscribe' })).toBeNull()
+  })
+})
+
+describe('links in a message', () => {
+  it('drops tracking parameters and warns when the text shows another host', async () => {
+    server.messages = [
+      html('m-links', 1, '<p><a href="https://evil.example.test/login?utm_source=mail&amp;id=4">https://harbor-bank.example.test/login</a> <a href="https://harbor-bank.example.test/help?fbclid=x">Help</a></p>'),
+    ]
+    render(App)
+    await open('m-links')
+    const [bad, good] = [...document.querySelectorAll<HTMLAnchorElement>('.reading-body a')]
+    expect(bad.getAttribute('href')).toBe('https://evil.example.test/login?id=4')
+    expect(good.getAttribute('href')).toBe('https://harbor-bank.example.test/help')
+    expect(good.getAttribute('title')).toBe('harbor-bank.example.test')
+    const fine = await fireEvent.click(good)
+    expect(fine).toBe(true)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    const blocked = await fireEvent.click(bad)
+    expect(blocked).toBe(false)
+    const dialog = screen.getByRole('dialog', { name: 'Check this link' })
+    expect(dialog.textContent).toContain('The link says harbor-bank.example.test but opens evil.example.test.')
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Open evil.example.test' }))
+    expect(opened).toEqual([['https://evil.example.test/login?id=4', '_blank', 'noopener,noreferrer']])
+  })
+})
+
+describe('remote images', () => {
+  const picture = (id: string, minutes: number) => html(id, minutes, `<p>Hello ${id}</p><img src="https://images.example.test/${id}.png" alt="">`)
+
+  it('blocks images until you show them for that message, and remembers each message', async () => {
+    server.messages = [picture('m-a', 2), picture('m-b', 1)]
+    render(App)
+    await open('m-a')
+    expect(document.querySelector('.reading-body img')).toBeNull()
+    await fireEvent.click(screen.getByRole('button', { name: 'Show images' }))
+    expect(document.querySelector('.reading-body img')?.getAttribute('src')).toBe('https://images.example.test/m-a.png')
+    await open('m-b')
+    expect(document.querySelector('.reading-body img')).toBeNull()
+    await fireEvent.click(screen.getByRole('button', { name: 'Show images' }))
+    await open('m-a')
+    expect(document.querySelector('.reading-body img')?.getAttribute('src')).toBe('https://images.example.test/m-a.png')
+    expect(document.querySelector('.reading-body img')?.getAttribute('referrerpolicy')).toBe('no-referrer')
+  })
+})

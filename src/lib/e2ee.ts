@@ -1,6 +1,7 @@
 import type * as OpenPGP from 'openpgp'
 import { normalizePinAddress, type KeyPinStore } from './keyPins'
-import { buildEncryptedMessage, buildInnerMime, buildSealedDraftMime, newMessageId, parseMime, parseSealedDraft, type MimeBody, type OuterHeaders, type SealedDraft } from './mime'
+import { HIDDEN_SUBJECT, buildEncryptedMessage, buildProtectedInnerMime, buildSealedDraftMime, newMessageId, parseMime, parseSealedDraft, type MimeBody, type OuterHeaders, type SealedDraft } from './mime'
+import { cleanLine } from './smartText'
 import { checkRecipientKey, decryptBytes, encryptBytes } from './pgp'
 import type { WkdResult } from './wkd'
 
@@ -197,9 +198,10 @@ export async function buildEncryptedSend(
 ): Promise<EncryptedSendParts> {
   const context = plan.context
   if (!context || plan.view.state !== 'e2ee') throw new Error('The message cannot be encrypted.')
-  const inner = buildInnerMime(body)
   const messageId = newMessageId(headers.from.email)
-  const outer: OuterHeaders = { ...headers, messageId, date: now }
+  const sealed: OuterHeaders = { ...headers, messageId, date: now }
+  const inner = buildProtectedInnerMime(sealed, body)
+  const outer: OuterHeaders = { ...sealed, subject: HIDDEN_SUBJECT }
   const mainRcpt = [...headers.to, ...headers.cc]
   const mainKeys = [...new Set(mainRcpt.map(normalizePinAddress))].map((address) => keyFor(plan, address))
   const mainArmored = await encryptBytes(inner, [...mainKeys, context.ownPublic], context.ownKey)
@@ -309,22 +311,30 @@ export function sameEncryptedSource(a: DecryptSource, b: DecryptSource): boolean
   return a.from.email.trim().toLowerCase() === b.from.email.trim().toLowerCase() && (a.pgpArmor ?? '') === (b.pgpArmor ?? '') && (a.pgpBlobId ?? '') === (b.pgpBlobId ?? '')
 }
 
-export function keepDecrypted<T extends DecryptSource & { textBody: string; htmlBody?: string; preview: string; decryptedAttachments?: unknown; security: { encrypted: boolean; decrypted: boolean } }>(
+export function keepDecrypted<T extends DecryptSource & { subject?: string; outerSubject?: string; textBody: string; htmlBody?: string; preview: string; decryptedAttachments?: unknown; security: { encrypted: boolean; decrypted: boolean } }>(
   previous: T | undefined,
   item: T,
 ): T {
   if (!previous || !(item.pgpArmor || item.pgpBlobId) || !previous.security.encrypted || !previous.security.decrypted) return item
   if (!sameEncryptedSource(previous, item)) return item
-  return { ...item, textBody: previous.textBody, htmlBody: previous.htmlBody, preview: previous.preview, decryptedAttachments: previous.decryptedAttachments, security: previous.security }
+  return { ...item, subject: previous.outerSubject !== undefined ? previous.subject : item.subject, outerSubject: previous.outerSubject, textBody: previous.textBody, htmlBody: previous.htmlBody, preview: previous.preview, decryptedAttachments: previous.decryptedAttachments, security: previous.security }
 }
 
-export function lockMessages<T extends { pgpArmor?: string; pgpBlobId?: string; security: { encrypted: boolean; decrypted: boolean } }>(
+export function revealSubject<T extends { subject: string; outerSubject?: string }>(item: T, inner: string | undefined): T {
+  const subject = cleanLine(inner, 998)
+  if (!subject) return item
+  return { ...item, subject, outerSubject: item.outerSubject ?? item.subject }
+}
+
+export function lockMessages<T extends { subject?: string; outerSubject?: string; pgpArmor?: string; pgpBlobId?: string; security: { encrypted: boolean; decrypted: boolean } }>(
   messages: T[],
 ): T[] {
   return messages.map((item) =>
     (item.pgpArmor || item.pgpBlobId || item.security.encrypted) && item.security.decrypted
       ? {
           ...item,
+          subject: item.outerSubject ?? item.subject,
+          outerSubject: undefined,
           textBody: '',
           htmlBody: undefined,
           preview: 'Encrypted message',
