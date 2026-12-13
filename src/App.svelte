@@ -1006,6 +1006,10 @@
     mailDialog = { kind: 'link', href: anchor.href, shown: mismatch.shown, real: mismatch.real }
   }
 
+  function checkMiddleClick(event: MouseEvent): void {
+    if (event.button === 1) checkLink(event)
+  }
+
   function openCheckedLink(): void {
     const current = mailDialog
     if (current?.kind !== 'link') return
@@ -3256,7 +3260,7 @@
               {/if}
 
               <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-              <div class="reading-body" onclick={checkLink} onauxclick={checkLink}>
+              <div class="reading-body" onclick={checkLink} onauxclick={checkMiddleClick}>
                 {#if (selectedMessage.pgpArmor || selectedMessage.pgpBlobId) && !selectedMessage.security.decrypted}
                   {#if !unlockedPrivateKey}
                     <p>

@@ -341,6 +341,8 @@ export function lockMessages<T extends { subject?: string; outerSubject?: string
           decryptedAttachments: undefined,
           security: { encrypted: false, decrypted: false, signed: false, verified: false },
         }
-      : item,
+      : item.outerSubject !== undefined
+        ? { ...item, subject: item.outerSubject, outerSubject: undefined }
+        : item,
   )
 }

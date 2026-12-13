@@ -157,7 +157,8 @@ export function holdsDecryptedText(message: MailMessage): boolean {
 }
 
 function stripBody(message: MailMessage): MailMessage {
-  const meta: MailMessage = { ...message, textBody: '', bodyLoaded: false }
+  const meta: MailMessage = { ...message, subject: message.outerSubject ?? message.subject, textBody: '', bodyLoaded: false }
+  delete meta.outerSubject
   delete meta.htmlBody
   delete meta.pgpArmor
   delete meta.decryptedAttachments

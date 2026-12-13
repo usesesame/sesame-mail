@@ -1063,7 +1063,7 @@ describe('Sealed draft trust', () => {
     expect(local.attachments).toEqual([])
     const inner = parseMime((await decryptBytes(local.pgpArmor as string, own.privateKey, own.publicKey)).data)
     expect(inner.html).toContain('5521')
-    expect(lockMessages([local])[0]).toEqual(local)
+    expect(lockMessages([local])[0]).toEqual({ ...local, subject: '[...]', outerSubject: undefined })
     expect(exportMessageToEml(local)).not.toMatch(/5521/)
   })
 
@@ -1135,6 +1135,12 @@ describe('Drafts and sends with a locked or unusable key', () => {
     await manager.flush(reply.key)
     expect(uploads.join('') + JSON.stringify(calls)).not.toContain('4471')
     expect(manager.find(reply.key)?.saveBlocked).toBe(true)
+    const forward = manager.openForward({ ...decrypted('enc-5', 'quoted secret 6642'), subject: 'Board plan 7720' }, OWN)
+    expect(forward.sealed).toBe(true)
+    manager.update(forward.key, { includeQuote: false, html: '<p>see below</p>' })
+    await manager.flush(forward.key)
+    expect(uploads.join('') + JSON.stringify(calls)).not.toMatch(/7720|6642/)
+    expect(manager.find(forward.key)?.saveBlocked).toBe(true)
     const locked = managerWith(client, () => null).manager
     const lockedReply = locked.openReply(decrypted('enc-4', 'quoted secret 5582'), OWN)
     locked.update(lockedReply.key, { html: '<p>answer</p>' })
@@ -1160,6 +1166,7 @@ describe('Drafts and sends with a locked or unusable key', () => {
     expect(uploads.every((raw) => raw.includes('Subject: [...]'))).toBe(true)
     const local = upsertDraft.mock.calls.at(-1)?.[0] as MailMessage
     expect(local.outerSubject).toBe('[...]')
+    expect(lockMessages([local])[0].subject).toBe('[...]')
     const inner = parseSealedDraft((await decryptBytes(local.pgpArmor as string, own.privateKey, own.publicKey)).data)
     expect(inner?.headers.subject).toBe('Fwd: Quarterly plan 6620')
   })

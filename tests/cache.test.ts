@@ -152,6 +152,24 @@ describe('encrypted mail cache', () => {
     again!.close()
   })
 
+  it('stores only the outer subject of a sealed draft made on this device', async () => {
+    const factory = new IDBFactory()
+    const cache = await open(factory)
+    const sealed = message('m4', {
+      subject: 'Draft plan 3390',
+      outerSubject: '[...]',
+      pgpArmor: '-----BEGIN PGP MESSAGE-----',
+      security: { encrypted: true, decrypted: false, signed: false, verified: false },
+    })
+    await cache!.write({ upserts: [sealed], removals: [], mailboxes, states, pages })
+    cache!.close()
+    const again = await open(factory)
+    const stored = again!.snapshot!.messages[0]
+    expect(stored.subject).toBe('[...]')
+    expect(stored.outerSubject).toBeUndefined()
+    again!.close()
+  })
+
   it('saves later moves and read marks of a decrypted message with the state that carries them', async () => {
     const factory = new IDBFactory()
     const cache = await open(factory)
