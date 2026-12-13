@@ -1,6 +1,7 @@
 <script lang="ts">
   import Self from './SanitizedNodes.svelte'
   import type { SanitizedNode } from '../types'
+  import { cleanLink, linkHost } from '../linkClean'
 
   interface Props {
     nodes: SanitizedNode[]
@@ -18,7 +19,8 @@
   {:else if node.kind === 'hr'}
     <hr />
   {:else if node.kind === 'a'}
-    <a href={node.href} target="_blank" rel="noopener noreferrer">
+    {@const href = cleanLink(node.href)}
+    <a {href} title={linkHost(href) || undefined} target="_blank" rel="noopener noreferrer">
       <Self nodes={node.children} {showImages} />
     </a>
   {:else if node.kind === 'img'}

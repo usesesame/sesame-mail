@@ -318,7 +318,7 @@ describe('mail app settings', () => {
     render(App)
     const sidebar = document.getElementById('mail-sidebar') as HTMLElement
     const labels = [...sidebar.querySelectorAll('.nav-item')].map((item) => item.textContent?.replace(/\d+/g, '').trim())
-    expect(labels).toEqual(['Inbox', 'Sent', 'Drafts', 'Archive', 'Trash', 'Scheduled', 'Packages', 'Receipts', 'By alias'])
+    expect(labels).toEqual(['Inbox', 'Sent', 'Drafts', 'Archive', 'Trash', 'Scheduled', 'People', 'Codes', 'Newsletters', 'Packages', 'Receipts', 'By alias'])
     expect(within(sidebar).queryByRole('button', { name: 'Settings' })).toBeNull()
     await fireEvent.click(within(sidebar).getByRole('button', { name: 'By alias' }))
     const aliasViews = [...sidebar.querySelectorAll('.nav-sub-item .nav-label')].map((item) => item.textContent)

@@ -1,3 +1,5 @@
+import type { HeaderInfo } from './mailHeaders'
+
 export type MailboxRole = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash'
 
 export type SystemRole = MailboxRole | 'junk' | 'snoozed'
@@ -82,6 +84,8 @@ export interface MessageSecurity {
 
 export interface MailMessage {
   id: string
+  headers?: HeaderInfo
+  outerSubject?: string
   mailbox: FolderRole
   mailboxIds?: string[]
   threadId?: string

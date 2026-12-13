@@ -162,6 +162,10 @@ export class MailAccountApi {
     })
   }
 
+  async oneClickUnsubscribe(url: string): Promise<void> {
+    return this.request<void>('POST', '/v1/mail/unsubscribe', { url })
+  }
+
   async disableAlias(aliasId: string): Promise<void> {
     return this.request<void>('DELETE', `/v1/mail/aliases/${assertSafePathSegment(aliasId)}`)
   }

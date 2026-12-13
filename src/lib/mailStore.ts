@@ -24,6 +24,7 @@ export function mergeMetadata(previous: MailMessage | undefined, next: MailMessa
   if (!previous || next.bodyLoaded || !previous.bodyLoaded || !sameContent(previous, next)) return next
   return {
     ...next,
+    ...(previous.outerSubject !== undefined ? { subject: previous.subject, outerSubject: previous.outerSubject } : {}),
     bodyLoaded: true,
     textBody: previous.textBody,
     htmlBody: previous.htmlBody,

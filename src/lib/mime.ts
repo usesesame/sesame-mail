@@ -10,7 +10,10 @@ export interface MimeBody {
   text: string
   html: string
   attachments: MimeAttachment[]
+  protectedSubject?: string
 }
+
+export const HIDDEN_SUBJECT = '[...]'
 
 export interface OuterHeaders {
   from: { name: string; email: string }
@@ -168,6 +171,16 @@ function innerEntity(body: MimeBody): string {
 
 export function buildInnerMime(body: MimeBody): Uint8Array {
   return encoder.encode(innerEntity(body))
+}
+
+export function buildProtectedInnerMime(headers: OuterHeaders, body: MimeBody): Uint8Array {
+  const entity = innerEntity(body)
+  const split = entity.indexOf(CRLF)
+  const contentType = entity.slice(0, split)
+  const plain = (lines: string[]) => lines.filter((line) => line !== 'MIME-Version: 1.0')
+  const inner = plain(buildOuterHeaders(headers, { includeBcc: false }))
+  const outer = plain(buildOuterHeaders({ ...headers, subject: HIDDEN_SUBJECT }, { includeBcc: false })).map((line) => `HP-Outer: ${line}`)
+  return encoder.encode(`${[...inner, ...outer, `${contentType}; hp="cipher"`].join(CRLF)}${entity.slice(split)}`)
 }
 
 export function buildSealedDraftMime(headers: DraftHeaders, body: MimeBody): Uint8Array {
@@ -405,6 +418,10 @@ export function parseMime(bytes: Uint8Array): MimeBody {
     const { head, body } = splitEntity(raw)
     const headers = parseHeaderBlock(head)
     if (depth === 0 && !headers.hasType) return
+    if (depth === 0 && (headers.params.hp === 'cipher' || headers.params.hp === 'clear')) {
+      const subject = headerFields(head).get('subject')
+      if (subject !== undefined) result.protectedSubject = decodeEncodedWords(subject.replace(/\?=\s+=\?/g, '?==?'))
+    }
     if (headers.type.startsWith('multipart/')) {
       const boundary = headers.params.boundary
       const children = boundary ? splitMultipart(body, boundary) : null

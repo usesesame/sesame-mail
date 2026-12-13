@@ -4,6 +4,7 @@ export const requiredBuildSettings = [
   'VITE_SESAME_ACCOUNT_API_URL',
   'VITE_SESAME_ACCOUNT_ORIGIN',
   'VITE_SESAME_MAIL_DOMAIN',
+  'VITE_SESAME_MAIL_HOSTNAME',
 ]
 
 const urlSettings = new Set([
@@ -44,6 +45,8 @@ export function buildSettingProblems(env) {
   }
   const domain = (env.VITE_SESAME_MAIL_DOMAIN ?? '').trim()
   if (domain && !domainPattern.test(domain)) problems.push('VITE_SESAME_MAIL_DOMAIN is not a lowercase domain name')
+  const hostname = (env.VITE_SESAME_MAIL_HOSTNAME ?? '').trim()
+  if (hostname && !domainPattern.test(hostname)) problems.push('VITE_SESAME_MAIL_HOSTNAME is not a lowercase host name')
   const clientId = (env.VITE_SESAME_OIDC_CLIENT_ID ?? '').trim()
   if (clientId && !/^[a-z0-9_-]{2,64}$/.test(clientId)) problems.push('VITE_SESAME_OIDC_CLIENT_ID is not a valid client id')
   return problems

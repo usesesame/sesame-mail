@@ -54,6 +54,7 @@ jobs:
             --build-arg VITE_SESAME_ACCOUNT_API_URL=https://api.example.invalid \
             --build-arg VITE_SESAME_ACCOUNT_ORIGIN=https://account.example.invalid \
             --build-arg VITE_SESAME_MAIL_DOMAIN=example.invalid \
+            --build-arg VITE_SESAME_MAIL_HOSTNAME=mx.example.invalid \
             .
 
       - name: The image serves the app with its security headers

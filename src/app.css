@@ -1038,6 +1038,26 @@ select:focus-visible {
   color: var(--accent-link);
 }
 
+.code-chip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  font-size: var(--type-2);
+  color: var(--text);
+}
+
+.code-chip-value code {
+  font-family: var(--font-code);
+  font-size: var(--type-3);
+  letter-spacing: 0.04em;
+  color: var(--text-heading);
+}
+
+.code-chip .row-note {
+  flex: 1 1 auto;
+}
+
 .image-notice {
   display: flex;
   align-items: center;

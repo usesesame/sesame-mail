@@ -132,6 +132,8 @@ describe('encrypted mail cache', () => {
     const factory = new IDBFactory()
     const cache = await open(factory)
     const decrypted = message('m3', {
+      subject: 'Inner plan 4471',
+      outerSubject: '[...]',
       textBody: 'Decrypted secret words',
       preview: 'Decrypted secret words',
       bodyLoaded: true,
@@ -143,8 +145,28 @@ describe('encrypted mail cache', () => {
     const again = await open(factory)
     const stored = again!.snapshot!.messages[0]
     expect(stored.preview).toBe('Encrypted message')
+    expect(stored.subject).toBe('[...]')
+    expect(stored.outerSubject).toBeUndefined()
     expect(stored.security.decrypted).toBe(false)
     expect(await again!.readBodies([stored])).toEqual(new Map())
+    again!.close()
+  })
+
+  it('stores only the outer subject of a sealed draft made on this device', async () => {
+    const factory = new IDBFactory()
+    const cache = await open(factory)
+    const sealed = message('m4', {
+      subject: 'Draft plan 3390',
+      outerSubject: '[...]',
+      pgpArmor: '-----BEGIN PGP MESSAGE-----',
+      security: { encrypted: true, decrypted: false, signed: false, verified: false },
+    })
+    await cache!.write({ upserts: [sealed], removals: [], mailboxes, states, pages })
+    cache!.close()
+    const again = await open(factory)
+    const stored = again!.snapshot!.messages[0]
+    expect(stored.subject).toBe('[...]')
+    expect(stored.outerSubject).toBeUndefined()
     again!.close()
   })
 

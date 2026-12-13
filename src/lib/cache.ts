@@ -157,7 +157,8 @@ export function holdsDecryptedText(message: MailMessage): boolean {
 }
 
 function stripBody(message: MailMessage): MailMessage {
-  const meta: MailMessage = { ...message, textBody: '', bodyLoaded: false }
+  const meta: MailMessage = { ...message, subject: message.outerSubject ?? message.subject, textBody: '', bodyLoaded: false }
+  delete meta.outerSubject
   delete meta.htmlBody
   delete meta.pgpArmor
   delete meta.decryptedAttachments
@@ -165,7 +166,14 @@ function stripBody(message: MailMessage): MailMessage {
 }
 
 function lockedMetadata(message: MailMessage): MailMessage {
-  return { ...stripBody(message), preview: 'Encrypted message', security: { encrypted: false, decrypted: false, signed: false, verified: false } }
+  const meta: MailMessage = {
+    ...stripBody(message),
+    subject: message.outerSubject ?? message.subject,
+    preview: 'Encrypted message',
+    security: { encrypted: false, decrypted: false, signed: false, verified: false },
+  }
+  delete meta.outerSubject
+  return meta
 }
 
 function bodyOf(message: MailMessage): BodyRecord | null {
