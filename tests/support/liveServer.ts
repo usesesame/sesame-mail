@@ -28,6 +28,9 @@ export class FakeServer {
   scheduled: Array<{ id: string; emailId: string; sendAt: string; subject: string; to: string }> = []
   holdCancel = false
   messages: Array<Record<string, unknown>> = []
+  mailboxes: Array<Record<string, unknown>> | null = null
+  failSeen = false
+  jmapStatus: number | null = null
   heldCancels: Array<() => void> = []
   private nextId = 1
 
@@ -97,21 +100,65 @@ export class FakeServer {
 
   private sentOnce = false
 
+  emailState(): string {
+    const text = JSON.stringify(this.messages)
+    let hash = 0
+    for (let i = 0; i < text.length; i += 1) hash = (Math.imul(hash, 31) + text.charCodeAt(i)) | 0
+    return `s${(hash >>> 0).toString(36)}`
+  }
+
+  private records(ids: string[]): Array<Record<string, unknown>> {
+    return ids.flatMap((id) => this.messages.filter((item) => item.id === id))
+  }
+
   private async jmap(body: { methodCalls: Array<[string, Record<string, unknown>, string]> }): Promise<Response> {
+    if (this.jmapStatus) return json({}, this.jmapStatus)
     const first = body.methodCalls[0]?.[0]
+    const refreshing = first === 'Mailbox/get' || first === 'Mailbox/changes' || first === 'Email/changes' || first === 'Email/query'
+    if (refreshing && this.failRefresh && this.sentOnce) return json({}, 503)
+    if (first === 'Mailbox/changes') {
+      const [, args, callId] = body.methodCalls[0]
+      if (args.sinceState !== 'mb1') return json({ methodResponses: [['error', { type: 'cannotCalculateChanges' }, callId]] })
+      return json({ methodResponses: [['Mailbox/changes', { oldState: 'mb1', newState: 'mb1', hasMoreChanges: false, created: [], updated: [], destroyed: [] }, callId]] })
+    }
+    if (first === 'Email/changes') {
+      const [, args, callId] = body.methodCalls[0]
+      const state = this.emailState()
+      if (args.sinceState !== state) return json({ methodResponses: [['error', { type: 'cannotCalculateChanges' }, callId]] })
+      return json({ methodResponses: [['Email/changes', { oldState: state, newState: state, hasMoreChanges: false, created: [], updated: [], destroyed: [] }, callId]] })
+    }
+    if (first === 'Email/query') {
+      const [, args, callId] = body.methodCalls[0]
+      const folder = (args.filter as { inMailbox?: string } | undefined)?.inMailbox ?? ''
+      const inFolder = this.messages.filter((item) => (item.mailboxIds as Record<string, boolean> | undefined)?.[folder])
+      const ids = inFolder.map((item) => String(item.id))
+      const start = typeof args.anchor === 'string' ? ids.indexOf(args.anchor) + 1 : 0
+      const page = ids.slice(start, start + Number(args.limit ?? 100))
+      return json({
+        methodResponses: [
+          ['Email/query', { ids: page, position: start, total: ids.length }, callId],
+          ['Email/get', { state: this.emailState(), list: this.records(page) }, body.methodCalls[1]?.[2] ?? 'g0'],
+        ],
+      })
+    }
+    if (first === 'Email/get') {
+      const [, args, callId] = body.methodCalls[0]
+      const ids = Array.isArray(args.ids) ? (args.ids as string[]) : []
+      return json({ methodResponses: [['Email/get', { state: this.emailState(), list: this.records(ids), notFound: ids.filter((id) => !this.messages.some((item) => item.id === id)) }, callId]] })
+    }
     if (first === 'Mailbox/get') {
-      if (this.failRefresh && this.sentOnce) return json({}, 503)
       return json({
         methodResponses: [
           [
             'Mailbox/get',
             {
-              list: [
+              list: this.mailboxes ?? [
                 { id: 'mb-in', name: 'Inbox', role: 'inbox' },
                 { id: 'mb-sent', name: 'Sent', role: 'sent' },
                 { id: 'mb-drafts', name: 'Drafts', role: 'drafts' },
                 { id: 'mb-trash', name: 'Trash', role: 'trash' },
               ],
+              state: 'mb1',
             },
             'm0',
           ],
@@ -131,8 +178,22 @@ export class FakeServer {
       const created: Record<string, { id: string }> = {}
       for (const key of Object.keys((args.create as Record<string, unknown> | undefined) ?? {})) created[key] = { id: `em-${this.nextId++}` }
       const updated: Record<string, null> = {}
-      for (const key of Object.keys((args.update as Record<string, unknown> | undefined) ?? {})) updated[key] = null
-      const responses: unknown[] = [['Email/set', { created, updated, destroyed: args.destroy ?? [] }, callId]]
+      const notUpdated: Record<string, unknown> = {}
+      for (const [key, patch] of Object.entries((args.update as Record<string, Record<string, unknown>> | undefined) ?? {})) {
+        if (this.failSeen && 'keywords/$seen' in patch) {
+          notUpdated[key] = { type: 'forbidden' }
+          continue
+        }
+        updated[key] = null
+        const message = this.messages.find((item) => item.id === key)
+        if (message && 'keywords/$seen' in patch) {
+          const keywords = { ...((message.keywords as Record<string, boolean> | undefined) ?? {}) }
+          if (patch['keywords/$seen']) keywords.$seen = true
+          else delete keywords.$seen
+          message.keywords = keywords
+        }
+      }
+      const responses: unknown[] = [['Email/set', { created, updated, notUpdated, destroyed: args.destroy ?? [] }, callId]]
       if (submission) {
         this.sentOnce = true
         const subArgs = submission[1] as { create: Record<string, { envelope: Record<string, unknown> }>; onSuccessUpdateEmail: unknown }

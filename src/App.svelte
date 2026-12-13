@@ -3,6 +3,7 @@
   import { onMount, tick, untrack } from 'svelte'
   import AccountMenu from './lib/components/AccountMenu.svelte'
   import ComposeDock from './lib/components/ComposeDock.svelte'
+  import MessageList from './lib/components/MessageList.svelte'
   import Composer from './lib/components/Composer.svelte'
   import SanitizedNodes from './lib/components/SanitizedNodes.svelte'
   import SesameMailMark from './lib/components/SesameMailMark.svelte'
@@ -16,6 +17,8 @@
   import { buildAccountLinks, formatBytes, formatStorage } from './lib/accountLinks'
   import {
     DEMO_ACCOUNT_ADDRESS,
+    DEMO_MAILBOXES,
+    withDemoMailboxIds,
     createDemoAliases,
     createDemoAppPasswords,
     createDemoDomains,
@@ -62,11 +65,12 @@
     generateLocalKeyPair,
     unlockPrivateKey,
   } from './lib/pgp'
-  import { keepDecrypted, lockMessages, openSealedDraftMessage, sameEncryptedSource, readEncryptedMessage, type E2eeContext, type OpenedMessage } from './lib/e2ee'
+  import { lockMessages, openSealedDraftMessage, sameEncryptedSource, readEncryptedMessage, type E2eeContext, type OpenedMessage } from './lib/e2ee'
   import { formatPinMark, parsePinMark, type PinMarks, type PinStoreState } from './lib/keyPins'
   import { KeySession, MAILBOX_NOT_READY_MESSAGE, type PinCarryStore } from './lib/keySession'
   import type { MimeBody } from './lib/mime'
   import { FileVault } from './lib/fileVault'
+  import { forgetDeviceKey, hasDeviceKey, openDeviceKey, saveDeviceKey } from './lib/deviceKey'
   import { IdleLock } from './lib/idleLock'
   import { lookupWkdKey } from './lib/wkd'
   import { readRuntimeConfig } from './lib/runtimeConfig'
@@ -75,16 +79,20 @@
   import { SessionGuard } from './lib/sessionGuard'
   import { navigateTo } from './lib/navigate'
   import { LocalSearchIndex } from './lib/search'
+  import { MailStore } from './lib/mailStore'
+  import { MailWorkspace } from './lib/workspace'
   import type {
+    FolderRole,
     MailAlias,
     MailAppPassword,
     MailCustomDomain,
+    MailFolder,
     MailMessage,
     MailboxRole,
   } from './lib/types'
 
   type SmartView = 'packages' | 'receipts' | 'alias'
-  type NavView = MailboxRole | SmartView | 'scheduled' | 'settings'
+  type NavView = 'folder' | SmartView | 'scheduled' | 'settings'
   type SettingsSection = 'general' | 'compose' | 'addresses' | 'encryption' | 'apps' | 'storage' | 'export' | 'account'
 
   const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSection; label: string; icon: string }> = [
@@ -98,13 +106,19 @@
     { id: 'account', label: 'Account', icon: 'M20 21a8 8 0 1 0-16 0M12 13a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z' },
   ]
 
-  const FOLDERS: ReadonlyArray<{ id: MailboxRole; label: string }> = [
-    { id: 'inbox', label: 'Inbox' },
-    { id: 'sent', label: 'Sent' },
-    { id: 'drafts', label: 'Drafts' },
-    { id: 'archive', label: 'Archive' },
-    { id: 'trash', label: 'Trash' },
-  ]
+  const ROLE_LABELS: Record<Exclude<FolderRole, 'folder'>, string> = {
+    inbox: 'Inbox',
+    snoozed: 'Snoozed',
+    sent: 'Sent',
+    drafts: 'Drafts',
+    archive: 'Archive',
+    junk: 'Junk',
+    trash: 'Trash',
+  }
+
+  function folderLabel(folder: MailFolder): string {
+    return folder.role === 'folder' ? folder.name : ROLE_LABELS[folder.role]
+  }
 
   function resolveRegisterUrl(origin: string): string {
     if (!origin) return ''
@@ -149,17 +163,11 @@
   let claimBusy = $state(false)
   let claimError = $state('')
   let accountAddress = $state(isDemoMode ? DEMO_ACCOUNT_ADDRESS : '')
-  let mailboxIds = $state<Record<MailboxRole, string>>({
-    inbox: '',
-    sent: '',
-    drafts: '',
-    archive: '',
-    trash: '',
-  })
   let authBusy = $state(false)
   let authError = $state('')
 
-  let activeView = $state<NavView>('inbox')
+  let activeView = $state<NavView>('folder')
+  let activeFolderId = $state('')
   let activeAliasId = $state('')
   let aliasesOpen = $state(false)
   let sendCaps = $state({ futureRelease: isDemoMode, sendLaterLimitSeconds: SEND_LATER_LIMIT_SECONDS, uploads: isDemoMode })
@@ -185,7 +193,26 @@
   let identityError = $state('')
   let newAppPasswordSecret = $state('')
   let newAppPasswordLabel = $state('')
-  let messages = $state<MailMessage[]>(isDemoMode ? createDemoMessages() : [])
+  const store = new MailStore({ localCounts: isDemoMode })
+  let messages = $state.raw<MailMessage[]>([])
+  let folders = $state.raw<MailFolder[]>([])
+  let storeVersion = $state(0)
+  let sessionExpired = $state(false)
+  store.subscribe(() => {
+    messages = store.list()
+    folders = store.folders
+    storeVersion += 1
+  })
+  if (isDemoMode) {
+    store.setMailboxes(DEMO_MAILBOXES)
+    store.upsert(withDemoMailboxIds(createDemoMessages()))
+  }
+  const workspace = new MailWorkspace({
+    store,
+    origin: jmapOrigin(runtime.jmapUrl),
+    onSessionEnded: sessionEnded,
+    visible: () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
+  })
   let aliases = $state<MailAlias[]>(isDemoMode ? createDemoAliases() : [])
   let domains = $state<MailCustomDomain[]>(isDemoMode ? createDemoDomains() : [])
   let appPasswords = $state<MailAppPassword[]>(isDemoMode ? createDemoAppPasswords() : [])
@@ -205,7 +232,10 @@
   let keyPassphrase = $state('')
   let privateKeyInput = $state('')
   let unlockKeyEl = $state<HTMLTextAreaElement | null>(null)
+  let unlockPassEl = $state<HTMLInputElement | null>(null)
   let unlockPassphrase = $state('')
+  let keepKeyOnDevice = $state(false)
+  let deviceKeyStored = $state(false)
   let unlockedPrivateKey = $state.raw<OpenPGP.PrivateKey | null>(null)
   let e2eeContext = $state.raw<E2eeContext | null>(null)
   let pinState = $state<PinStoreState | 'none'>('none')
@@ -235,7 +265,7 @@
   const notices = new NoticeCenter()
   const drafts: DraftManager = new DraftManager({
     client: () => jmapClient,
-    mailboxIds: () => mailboxIds,
+    mailboxIds: () => store.ids,
     displayName: () => displayName,
     signature: () => signature,
     defaultFrom: () => accountAddress || fromOptions[0] || '',
@@ -246,14 +276,13 @@
     guard,
     local: {
       upsertDraft(message) {
-        const exists = messages.some((item) => item.id === message.id)
-        messages = exists ? messages.map((item) => (item.id === message.id ? message : item)) : [message, ...messages]
+        store.replace(placedLocally(message))
       },
       remove(id) {
-        messages = messages.filter((item) => item.id !== id)
+        store.removeLocal([id])
       },
       addSent(message) {
-        messages = [message, ...messages.filter((item) => item.id !== message.id)]
+        store.replace(placedLocally(message))
       },
     },
     afterSend: () => refreshLiveMessages(true),
@@ -314,8 +343,19 @@
     return fingerprint
   }
 
+  let cacheKey: OpenPGP.PrivateKey | null = null
+
+  function syncCacheKey(): void {
+    const key = keySession.phase === 'open' ? keySession.key : null
+    if (key === cacheKey) return
+    cacheKey = key
+    if (key && workspace.sync) void workspace.openCache(key)
+    else if (!key) workspace.closeCache()
+  }
+
   function syncKeySession(): void {
     const open = keySession.phase === 'open'
+    syncCacheKey()
     unlockedPrivateKey = open ? keySession.key : null
     e2eeContext = open ? keySession.context : null
     pinState = keySession.pinState
@@ -366,7 +406,27 @@
 
   function clearDecrypted(): void {
     decryptedFiles.clear()
-    messages = lockMessages(messages)
+    store.patchAll((message) => lockMessages([message])[0])
+    workspace.closeCache()
+  }
+
+  function jmapOrigin(url: string): string {
+    try {
+      return new URL(url).origin
+    } catch {
+      return ''
+    }
+  }
+
+  function placedLocally(message: MailMessage): MailMessage {
+    if (message.mailboxIds?.length || message.mailbox === 'folder') return message
+    const id = store.ids[message.mailbox]
+    return id ? { ...message, mailboxIds: [id] } : message
+  }
+
+  function sessionEnded(): void {
+    sessionExpired = true
+    notices.showError('Your session ended. Sign in again to get new mail.')
   }
 
   async function lockKey(): Promise<void> {
@@ -516,7 +576,8 @@
   async function openUnlock(): Promise<void> {
     openSettings('encryption')
     await tick()
-    unlockKeyEl?.focus()
+    const target = deviceKeyStored ? unlockPassEl : unlockKeyEl
+    target?.focus()
   }
 
   async function openSettingsFromMenu(): Promise<void> {
@@ -540,11 +601,20 @@
     updatePreferences({ theme: next })
   }
 
-  function openFolder(folder: MailboxRole | SmartView | 'scheduled', aliasId = ''): void {
+  function openFolder(folder: SmartView | 'scheduled', aliasId = ''): void {
     activeView = folder
     activeAliasId = folder === 'alias' ? aliasId : ''
     messageOpen = false
     closeNav()
+  }
+
+  function openMailFolder(folderId: string): void {
+    activeView = 'folder'
+    activeFolderId = folderId
+    activeAliasId = ''
+    messageOpen = false
+    closeNav()
+    void workspace.openFolder(folderId)
   }
 
   function openCompose(): void {
@@ -638,30 +708,55 @@
 
   const aliasesWithMail = $derived(aliases.filter((alias) => (aliasCounts[alias.id] ?? 0) > 0))
 
-  function inView(message: MailMessage, view: NavView): boolean {
+  const currentFolderId = $derived.by(() => {
+    void storeVersion
+    return folders.some((folder) => folder.id === activeFolderId) ? activeFolderId : store.ids.inbox || folders[0]?.id || ''
+  })
+  const currentFolder = $derived(folders.find((folder) => folder.id === currentFolderId) ?? null)
+
+  function inView(message: MailMessage, view: NavView, cutoff: number): boolean {
     if (view === 'packages') return messageKinds.get(message.id) === 'shipment'
     if (view === 'receipts') return messageKinds.get(message.id) === 'receipt'
     if (view === 'alias') {
       return message.deliveredToAliasId === activeAliasId && message.mailbox !== 'trash' && message.mailbox !== 'sent' && message.mailbox !== 'drafts'
     }
-    return message.mailbox === view
+    if (!message.mailboxIds?.includes(currentFolderId)) return false
+    const time = Date.parse(message.receivedAt)
+    return !Number.isFinite(time) || time >= cutoff
   }
 
   const viewCounts = $derived({
     packages: messages.filter((m) => messageKinds.get(m.id) === 'shipment').length,
     receipts: messages.filter((m) => messageKinds.get(m.id) === 'receipt').length,
-    drafts: messages.filter((m) => m.mailbox === 'drafts').length,
   })
 
+  function folderCount(folder: MailFolder): { value: number; label: string; strong: boolean } | null {
+    void storeVersion
+    if (folder.role === 'drafts' || folder.role === 'snoozed') {
+      const total = store.totalCount(folder.id)
+      return total > 0 ? { value: total, label: `${total} ${folder.role === 'drafts' ? 'drafts' : 'snoozed'}`, strong: false } : null
+    }
+    if (folder.role === 'sent' || folder.role === 'trash' || folder.role === 'archive') return null
+    const unread = store.unreadCount(folder.id)
+    return unread > 0 ? { value: unread, label: `${unread} unread`, strong: folder.role === 'inbox' } : null
+  }
+
   const filteredMessages = $derived.by(() => {
-    const view: NavView = isMailView(activeView) ? activeView : 'inbox'
+    void storeVersion
+    const view: NavView = isMailView(activeView) ? activeView : 'folder'
+    const cutoff = view === 'folder' ? workspace.cutoff(currentFolderId) : Number.NEGATIVE_INFINITY
     searchIndex.indexAll(messages)
     const matchIds = searchIndex.search(searchQuery)
     return messages.filter((m) => {
-      if (!inView(m, view)) return false
+      if (!inView(m, view, cutoff)) return false
       if (matchIds && !matchIds.has(m.id)) return false
       return true
     })
+  })
+
+  const folderHasMore = $derived.by(() => {
+    void storeVersion
+    return activeView === 'folder' && !searchQuery.trim() && !workspace.folderComplete(currentFolderId)
   })
 
   const storageRatio = $derived(quotaBytes > 0 ? Math.min(1, usedBytes / quotaBytes) : 0)
@@ -673,10 +768,6 @@
       null
     )
   })
-
-  const unreadInboxCount = $derived(
-    messages.filter((m) => m.mailbox === 'inbox' && m.unread).length,
-  )
 
   const sanitizedBody = $derived.by(() => {
     if (!selectedMessage?.htmlBody || !selectedMessage.security.decrypted) return null
@@ -724,11 +815,11 @@
     if (view === 'packages') return 'Shipping updates show up here.'
     if (view === 'receipts') return 'Receipts and order confirmations show up here.'
     if (view === 'alias') return 'No mail to this alias yet.'
-    if (view === 'drafts') return 'No drafts.'
+    if (currentFolder?.role === 'drafts') return 'No drafts.'
     return 'No messages in this folder.'
   }
 
-  function isMailView(view: NavView): view is MailboxRole | SmartView {
+  function isMailView(view: NavView): view is 'folder' | SmartView {
     return view !== 'settings' && view !== 'scheduled'
   }
 
@@ -738,7 +829,7 @@
     if (view === 'packages') return 'Packages'
     if (view === 'receipts') return 'Receipts'
     if (view === 'alias') return aliases.find((alias) => alias.id === activeAliasId)?.note || 'Alias'
-    return FOLDERS.find((folder) => folder.id === view)?.label ?? 'Inbox'
+    return currentFolder ? folderLabel(currentFolder) : 'Inbox'
   }
 
   function formatTime(iso: string): string {
@@ -798,6 +889,7 @@
     }
     needsMailboxActivation = false
     accountAddress = profile.primaryAddress
+    void refreshDeviceKey()
     aliases = Array.isArray(profile.aliases)
       ? profile.aliases.map((item) => ({ ...item, note: item.note ?? '' }))
       : []
@@ -812,7 +904,7 @@
 
     const [pwList, mailResult, identityResult, prefsResult] = await Promise.allSettled([
       accountApi.listAppPasswords(),
-      jmapClient.fetchMessages(),
+      workspace.start(jmapClient, profile.primaryAddress),
       jmapClient.getIdentities(),
       accountApi.getPreferences(),
     ])
@@ -836,11 +928,13 @@
       signatureDraft = signature
     }
     if (mailResult.status === 'fulfilled') {
-      mailboxIds = mailResult.value.mailboxIds
-      messages = mailResult.value.messages
-      selectedId = mailResult.value.messages[0]?.id ?? ''
+      sessionExpired = false
+      selectedId = filteredMessages[0]?.id ?? ''
+      cacheKey = null
+      syncCacheKey()
+      const client = jmapClient
+      void client.cleanupBccCopies().catch(() => undefined)
     } else {
-      messages = []
       selectedId = ''
       notices.showError(
         mailResult.reason instanceof Error ? mailResult.reason.message : 'Mail engine is syncing your mailbox.',
@@ -932,6 +1026,10 @@
   }
 
   function signOutLive(): void {
+    const signedOutAccount = accountAddress
+    if (signedOutAccount && preferenceStorage) void forgetDeviceKey(preferenceStorage, signedOutAccount)
+    deviceKeyStored = false
+    keepKeyOnDevice = false
     guard.invalidate()
     serverPrefsVersion = null
     prefsSaveChain = Promise.resolve()
@@ -943,7 +1041,9 @@
     aliases = []
     domains = []
     appPasswords = []
-    messages = []
+    cacheKey = null
+    void workspace.signOut()
+    sessionExpired = false
     scheduled = []
     cancelingScheduled = []
     scheduledLoadSeq += 1
@@ -970,7 +1070,8 @@
     planTier = ''
     quotaBytes = 0
     usedBytes = 0
-    activeView = 'inbox'
+    activeView = 'folder'
+    activeFolderId = ''
     navOpen = false
     messageOpen = false
     settingsSectionOpen = false
@@ -992,36 +1093,49 @@
     messageOpen = true
     showSecurityDetail = false
     void focusAfterRender('.reading-pane .back-button')
-    if (msg.unread) {
-      messages = messages.map((item) =>
-        item.id === msg.id ? { ...item, unread: false } : item,
-      )
-    }
+    if (!msg.bodyLoaded) void workspace.loadBodies([msg.id])
+    if (msg.unread) void markRead(msg.id)
   }
 
-  async function moveMessage(messageId: string, target: MailboxRole, from?: MailboxRole): Promise<boolean> {
+  async function markRead(id: string): Promise<void> {
+    if (!jmapClient) {
+      store.patch(id, (item) => ({ ...item, unread: false }))
+      return
+    }
     const gen = guard.snapshot()
+    const failed = await workspace.markSeen([id], true)
+    if (failed.length && guard.isCurrent(gen)) notices.showError("Couldn't mark the message as read.")
+  }
+
+  function moveNotice(targetId: string): string {
+    const folder = folders.find((item) => item.id === targetId)
+    if (folder?.role === 'archive') return 'Archived'
+    if (folder?.role === 'trash') return 'Moved to Trash'
+    return `Moved to ${folder ? folderLabel(folder) : 'folder'}`
+  }
+
+  async function moveMessage(messageId: string, targetId: string, fromId?: string): Promise<boolean> {
+    const gen = guard.snapshot()
+    if (!targetId || !folders.some((folder) => folder.id === targetId)) {
+      notices.showError('Destination mailbox is unavailable.')
+      return false
+    }
     if (jmapClient) {
-      if (!mailboxIds[target]) {
-        notices.showError('Destination mailbox is unavailable.')
-        return false
-      }
       try {
-        await jmapClient.moveToMailbox(messageId, mailboxIds[target])
+        await jmapClient.moveToMailbox(messageId, targetId)
       } catch (err) {
         if (guard.isCurrent(gen)) notices.showError(err instanceof Error ? err.message : 'Unable to move message.')
         return false
       }
     }
     if (!guard.isCurrent(gen)) return false
-    messages = messages.map((item) => (item.id === messageId ? { ...item, mailbox: target } : item))
-    if (from) {
-      const label = target === 'archive' ? 'Archived' : target === 'trash' ? 'Moved to Trash' : `Moved to ${FOLDERS.find((f) => f.id === target)?.label ?? target}`
-      notices.show(label, {
+    store.moveLocal(messageId, targetId)
+    if (fromId) {
+      notices.show(moveNotice(targetId), {
         action: {
           label: 'Undo',
           run: () => {
-            void moveMessage(messageId, from).then((moved) => {
+            void moveMessage(messageId, fromId).then((moved) => {
               if (moved) notices.show('Moved back.')
             })
           },
@@ -1034,7 +1148,8 @@
   async function moveSelected(target: MailboxRole): Promise<void> {
     if (!selectedMessage) return
     const message = selectedMessage
-    const moved = await moveMessage(message.id, target, message.mailbox)
+    const fromId = message.mailboxIds?.includes(currentFolderId) ? currentFolderId : message.mailboxIds?.[0]
+    const moved = await moveMessage(message.id, store.ids[target], fromId)
     if (!moved) return
     messageOpen = false
     void restoreFocusIfLost('.message-list .message-row', '.search-box input')
@@ -1228,16 +1343,51 @@
     }
   }
 
+  function keyAccount(): string {
+    return isDemoMode ? DEMO_ACCOUNT_ADDRESS : accountAddress
+  }
+
+  async function refreshDeviceKey(): Promise<void> {
+    const account = keyAccount()
+    const gen = guard.snapshot()
+    const stored = preferenceStorage ? await hasDeviceKey(preferenceStorage, account) : false
+    if (guard.isCurrent(gen) && account === keyAccount()) deviceKeyStored = stored
+  }
+
+  async function forgetKeyOnDevice(): Promise<void> {
+    if (preferenceStorage) await forgetDeviceKey(preferenceStorage, keyAccount())
+    deviceKeyStored = false
+    keepKeyOnDevice = false
+    notices.show('Key removed from this device.')
+  }
+
   async function handleUnlockPrivateKey(event: SubmitEvent): Promise<void> {
     event.preventDefault()
     const gen = guard.snapshot()
+    const account = keyAccount()
+    const passphrase = unlockPassphrase
     try {
-      const unlocked = await unlockPrivateKey(privateKeyInput, unlockPassphrase)
+      let armored = privateKeyInput
+      if (deviceKeyStored) {
+        const stored = preferenceStorage ? await openDeviceKey(preferenceStorage, account, passphrase) : null
+        if (!guard.isCurrent(gen)) return
+        if (!stored) {
+          notices.showError('Wrong passphrase.')
+          return
+        }
+        armored = stored
+      }
+      const unlocked = await unlockPrivateKey(armored, passphrase)
       if (!guard.isCurrent(gen)) return
-      if ((await activateKey(unlocked, isDemoMode ? DEMO_ACCOUNT_ADDRESS : accountAddress)) !== 'open') return
+      if ((await activateKey(unlocked, account)) !== 'open') return
       if (!guard.isCurrent(gen)) return
+      if (!deviceKeyStored && keepKeyOnDevice && preferenceStorage) {
+        deviceKeyStored = await saveDeviceKey(preferenceStorage, account, armored, passphrase)
+        if (!guard.isCurrent(gen)) return
+      }
       privateKeyInput = ''
       unlockPassphrase = ''
+      keepKeyOnDevice = false
       notices.show('Your key is unlocked. It locks after 15 minutes without use.')
     } catch (err) {
       if (!guard.isCurrent(gen)) return
@@ -1280,7 +1430,7 @@
     try {
       const read = await openEncrypted(message)
       if (!read || !guard.isCurrent(gen) || e2eeContext?.gen !== keyGen) return
-      const current = messages.find((item) => item.id === targetId)
+      const current = store.get(targetId)
       if (!current || !sameEncryptedSource(current, message)) return
       const { opened, body } = read
       decryptedFiles.dropPrefix(`${targetId}:`)
@@ -1289,10 +1439,11 @@
         decryptedFiles.set(id, att.bytes)
         return { id, name: att.name, type: att.type, size: att.bytes.byteLength }
       })
-      messages = messages.map((item) =>
-        item.id === targetId
+      store.patch(targetId, (item) =>
+        sameEncryptedSource(item, message)
           ? {
               ...item,
+              bodyLoaded: true,
               textBody: body.text,
               htmlBody: body.html || undefined,
               preview: body.text.slice(0, 120),
@@ -1413,8 +1564,13 @@
   }
 
   async function exportAllMbox(): Promise<void> {
-    const list = messages
     const gen = guard.snapshot()
+    if (jmapClient) {
+      notices.show('Getting all your mail ready to export.')
+      await workspace.loadEverything()
+      if (!guard.isCurrent(gen)) return
+    }
+    const list = store.list()
     const { armor, missing } = await encryptedArmor(list)
     if (!guard.isCurrent(gen)) return
     downloadFile(exportMessagesToMbox(list.filter((item) => !missing.has(item.id)), armor), 'sesame-mail.mbox', 'application/mbox')
@@ -1423,28 +1579,21 @@
 
   async function refreshLiveMessages(quiet = false): Promise<void> {
     if (!jmapClient) return
+    const client = jmapClient
     const gen = guard.snapshot()
     try {
-      const refreshed = await jmapClient.fetchMessages()
+      await workspace.refresh()
       if (!guard.isCurrent(gen)) return
-      mailboxIds = refreshed.mailboxIds
-      const known = new Map(messages.map((item) => [item.id, item]))
-      messages = refreshed.messages.map((item) => {
-        return e2eeContext ? keepDecrypted(known.get(item.id), item) : item
-      })
-      void jmapClient.cleanupBccCopies().catch(() => undefined)
-      if (!messages.some((m) => m.id === selectedId)) {
-        selectedId = refreshed.messages[0]?.id ?? ''
-      }
+      void client.cleanupBccCopies().catch(() => undefined)
     } catch (err) {
-      if (!guard.isCurrent(gen) || quiet) return
+      if (!guard.isCurrent(gen) || quiet || sessionExpired) return
       notices.showError(err instanceof Error ? err.message : 'Unable to refresh mailbox.')
     }
     await loadScheduled()
   }
 
   async function loadScheduled(): Promise<void> {
-    if (!jmapClient || !sendCaps.futureRelease) return
+    if (!jmapClient || !sendCaps.futureRelease || sessionExpired) return
     const client = jmapClient
     const gen = guard.snapshot()
     const seq = ++scheduledLoadSeq
@@ -1472,8 +1621,8 @@
         mainSubmissionId: item.mainSubmissionId,
         emailId: item.emailId,
         copyEmailIds: item.copyEmailIds,
-        draftsMailboxId: mailboxIds.drafts,
-        sentMailboxId: mailboxIds.sent,
+        draftsMailboxId: store.ids.drafts,
+        sentMailboxId: store.ids.sent,
       })
       if (!guard.isCurrent(gen)) return
       scheduled = scheduled.filter((entry) => entry.submissionId !== item.submissionId)
@@ -1528,8 +1677,9 @@
     const idleLock = new IdleLock({ isActive: () => keySession.phase !== 'locked', onLock: () => void lockKey() })
     const stopIdleLock = idleLock.start(window)
     if (isDemoMode) {
+      void refreshDeviceKey()
       void createDemoEncryption().then(async (demo) => {
-        messages = [demo.message, ...messages]
+        store.upsert(withDemoMailboxIds([demo.message]))
         await activateKey(demo.ownKey, DEMO_ACCOUNT_ADDRESS)
         await keySession.context?.pins.pin(DEMO_CHANGED_ADDRESS, demo.oldChangedFingerprint, undefined)
       }).catch(() => undefined)
@@ -1545,6 +1695,10 @@
       if (event.matches) navOpen = false
     }
     wideQuery?.addEventListener('change', onWidthChange)
+    function onVisibility(): void {
+      workspace.visibilityChanged()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
 
     if (isLiveConfigured && window.location.pathname === '/callback') {
       authBusy = true
@@ -1577,6 +1731,8 @@
       stopIdleLock()
       darkQuery?.removeEventListener('change', onSchemeChange)
       wideQuery?.removeEventListener('change', onWidthChange)
+      document.removeEventListener('visibilitychange', onVisibility)
+      workspace.stop()
     }
   })
 </script>
@@ -1678,7 +1834,7 @@
     </div>
   </main>
 {:else}
-  {#snippet folderIcon(id: MailboxRole)}
+  {#snippet folderIcon(id: Exclude<FolderRole, 'folder'>)}
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       {#if id === 'inbox'}
         <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
@@ -1693,6 +1849,15 @@
         <rect width="20" height="5" x="2" y="3" rx="1" />
         <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" />
         <path d="M10 12h4" />
+      {:else if id === 'junk'}
+        <path d="M12 3 3 7v5c0 5 4 8 9 9 5-1 9-4 9-9V7Z" />
+        <path d="M12 8v5" />
+        <path d="M12 16h.01" />
+      {:else if id === 'snoozed'}
+        <circle cx="12" cy="13" r="8" />
+        <path d="M12 9v4l2 2" />
+        <path d="M5 3 2 6" />
+        <path d="m22 6-3-3" />
       {:else}
         <path d="M3 6h18" />
         <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
@@ -1792,21 +1957,20 @@
 
       <nav class="sidebar-nav" aria-label="Mail folders">
         <div class="nav-group">
-          {#each FOLDERS as folder (folder.id)}
+          {#each folders.filter((folder) => folder.role !== 'folder') as folder (folder.id)}
+            {@const count = folderCount(folder)}
             <button
               type="button"
               class="nav-item"
-              class:active={activeView === folder.id}
-              aria-current={activeView === folder.id ? 'page' : undefined}
-              title={folder.label}
-              onclick={() => openFolder(folder.id)}
+              class:active={activeView === 'folder' && currentFolderId === folder.id}
+              aria-current={activeView === 'folder' && currentFolderId === folder.id ? 'page' : undefined}
+              title={folderLabel(folder)}
+              onclick={() => openMailFolder(folder.id)}
             >
-              {@render folderIcon(folder.id)}
-              <span class="nav-label">{folder.label}</span>
-              {#if folder.id === 'inbox' && unreadInboxCount > 0}
-                <span class="nav-count strong" aria-label={`${unreadInboxCount} unread`}>{unreadInboxCount}</span>
-              {:else if folder.id === 'drafts' && viewCounts.drafts > 0}
-                <span class="nav-count" aria-label={`${viewCounts.drafts} drafts`}>{viewCounts.drafts}</span>
+              {#if folder.role !== 'folder'}{@render folderIcon(folder.role)}{/if}
+              <span class="nav-label">{folderLabel(folder)}</span>
+              {#if count}
+                <span class="nav-count" class:strong={count.strong} aria-label={count.label}>{count.value}</span>
               {/if}
             </button>
           {/each}
@@ -1831,6 +1995,30 @@
             </button>
           {/if}
         </div>
+
+        {#if folders.some((folder) => folder.role === 'folder')}
+          <div class="nav-group">
+            <h2 class="nav-heading">Folders</h2>
+            {#each folders.filter((folder) => folder.role === 'folder') as folder (folder.id)}
+              {@const count = folderCount(folder)}
+              <button
+                type="button"
+                class="nav-item nav-folder"
+                class:active={activeView === 'folder' && currentFolderId === folder.id}
+                aria-current={activeView === 'folder' && currentFolderId === folder.id ? 'page' : undefined}
+                title={folder.name}
+                style={`--folder-depth: ${folder.depth}`}
+                onclick={() => openMailFolder(folder.id)}
+              >
+                <span class="nav-initial" aria-hidden="true">{folder.name.slice(0, 1).toUpperCase()}</span>
+                <span class="nav-label">{folder.name}</span>
+                {#if count}
+                  <span class="nav-count" aria-label={count.label}>{count.value}</span>
+                {/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
 
         <div class="nav-group">
           <h2 class="nav-heading">Views</h2>
@@ -1918,7 +2106,9 @@
       <header class="view-header" class:narrow={activeView === 'settings'}>
         <h1 bind:this={viewHeadingEl} tabindex="-1">{viewTitle(activeView)}</h1>
         <div class="header-actions">
-          {#if session && activeView !== 'settings'}
+          {#if session && sessionExpired}
+            <button type="button" class="primary-button" onclick={() => void startLiveSignIn()}>Sign in</button>
+          {:else if session && activeView !== 'settings'}
             <button type="button" class="secondary-button" onclick={() => void refreshLiveMessages()}>
               Refresh
             </button>
@@ -1950,8 +2140,13 @@
               <kbd>/</kbd>
             </label>
 
-            <div class="message-list">
-              {#each filteredMessages as msg (msg.id)}
+            <MessageList
+              items={filteredMessages}
+              hasMore={folderHasMore}
+              resetKey={`${activeView}:${currentFolderId}:${activeAliasId}:${searchQuery}`}
+              onNearEnd={() => void workspace.loadMore(currentFolderId)}
+            >
+              {#snippet row(msg: MailMessage)}
                 <button
                   type="button"
                   class="message-row"
@@ -1976,12 +2171,13 @@
                   <div class="message-subject">{msg.subject || 'No subject'}</div>
                   <div class="message-preview">{msg.preview}</div>
                 </button>
-              {:else}
+              {/snippet}
+              {#snippet empty()}
                 <div class="empty-state">
-                  <p>{emptyText(activeView)}</p>
+                  <p>{folderHasMore ? 'Loading mail.' : emptyText(activeView)}</p>
                 </div>
-              {/each}
-            </div>
+              {/snippet}
+            </MessageList>
           </div>
 
           <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
@@ -2409,15 +2605,15 @@
               <h2 class="settings-title">Storage</h2>
               <StorageView
                 client={jmapClient}
-                trashMailboxId={mailboxIds.trash ?? ''}
+                trashMailboxId={store.ids.trash}
                 preview={demoStorage}
                 {usedBytes}
                 {quotaBytes}
                 {notices}
                 {guard}
-                onMove={(id, target) => moveMessage(id, target, messages.find((m) => m.id === id)?.mailbox)}
+                onMove={(id, target) => moveMessage(id, store.ids[target], store.get(id)?.mailboxIds?.[0])}
                 onEmptied={(ids) => {
-                  if (ids) messages = messages.filter((m) => !ids.includes(m.id) && m.mailbox !== 'trash')
+                  if (ids) store.removeLocal(messages.filter((m) => ids.includes(m.id) || m.mailbox === 'trash').map((m) => m.id))
                   else void refreshLiveMessages()
                 }}
               />
@@ -2602,6 +2798,25 @@
                       </div>
                     </div>
                   {/if}
+                {:else if deviceKeyStored}
+                  <div class="list-row">
+                    <p class="row-note">Your key is on this device. Enter its passphrase to unlock it.</p>
+                    <div class="row-actions">
+                      <button type="button" class="secondary-button" onclick={() => void forgetKeyOnDevice()}>Forget key</button>
+                    </div>
+                  </div>
+                  <form class="inline-form" onsubmit={(e) => void handleUnlockPrivateKey(e)}>
+                    <input
+                      bind:this={unlockPassEl}
+                      type="password"
+                      bind:value={unlockPassphrase}
+                      placeholder="Key passphrase"
+                      aria-label="Unlock passphrase"
+                      autocomplete="off"
+                      required
+                    />
+                    <button type="submit" class="secondary-button">Unlock</button>
+                  </form>
                 {:else}
                   <div class="list-row">
                     <p class="row-note">Your key is locked. Paste your private key to read and send encrypted mail.</p>
@@ -2626,6 +2841,10 @@
                       required
                     />
                     <button type="submit" class="secondary-button">Unlock</button>
+                    <label class="check-label">
+                      <input type="checkbox" bind:checked={keepKeyOnDevice} />
+                      <span>Keep my key on this device</span>
+                    </label>
                   </form>
                 {/if}
               </div>

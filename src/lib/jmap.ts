@@ -1,5 +1,6 @@
+import { MAILBOX_PROPERTIES, assignMailboxRoles, baseRole, cleanMailboxRecords, placeOf, type JmapMailboxRecord } from './mailboxes'
 import { assertSafeEndpoint } from './oidc'
-import type { MailAddress, MailMessage, MailboxRole } from './types'
+import type { FolderRole, MailAddress, MailMessage, MailboxRole, SystemRole } from './types'
 
 export interface JmapSession {
   apiUrl: string
@@ -10,6 +11,60 @@ export interface JmapSession {
   futureRelease: boolean
   maxDelayedSendSeconds: number
   maxSizeUpload: number
+  eventSourceUrl?: string
+  maxObjectsInGet: number
+  maxObjectsInSet: number
+}
+
+export class JmapMethodError extends Error {
+  readonly type: string
+
+  constructor(type: string) {
+    super(`JMAP method error: ${type}.`)
+    this.name = 'JmapMethodError'
+    this.type = type
+  }
+}
+
+export class JmapHttpError extends Error {
+  readonly status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'JmapHttpError'
+    this.status = status
+  }
+}
+
+export function isAuthFailure(err: unknown): boolean {
+  return err instanceof JmapHttpError && (err.status === 401 || err.status === 403)
+}
+
+export interface ChangesResult {
+  oldState: string
+  newState: string
+  hasMoreChanges: boolean
+  created: string[]
+  updated: string[]
+  destroyed: string[]
+}
+
+export interface MailboxSnapshot {
+  state: string
+  list: JmapMailboxRecord[]
+}
+
+export interface EmailBatch {
+  state: string
+  records: JmapEmailRecord[]
+  notFound: string[]
+}
+
+export interface QueryPage extends EmailBatch {
+  ids: string[]
+  limit: number
+  position: number
+  total: number | null
 }
 
 export const MAX_RECIPIENTS = 50
@@ -96,14 +151,11 @@ interface JmapBodyPart {
   subParts?: JmapBodyPart[]
 }
 
-interface JmapMailboxRecord {
+export interface JmapEmailRecord {
   id: string
-  name: string
-  role?: string | null
-}
-
-interface JmapEmailRecord {
-  id: string
+  threadId?: string
+  blobId?: string
+  hasAttachment?: boolean
   mailboxIds?: Record<string, boolean>
   keywords?: Record<string, boolean>
   from?: Array<{ name?: string | null; email?: string | null }>
@@ -125,6 +177,46 @@ interface JmapEmailRecord {
 }
 
 const SAFE_BLOB_ID_PATTERN = /^[A-Za-z0-9._-]{1,256}$/
+const KEYWORD_PATTERN = /^\$?[A-Za-z0-9_]{1,64}$/
+const MAX_CHANGE_IDS = 10_000
+const MAX_STATE_LENGTH = 256
+export const PUSH_PING_SECONDS = 30
+
+export const META_PROPERTIES = [
+  'id',
+  'threadId',
+  'blobId',
+  'mailboxIds',
+  'keywords',
+  'from',
+  'to',
+  'cc',
+  'bcc',
+  'messageId',
+  'inReplyTo',
+  'references',
+  'size',
+  'receivedAt',
+  'subject',
+  'preview',
+  'hasAttachment',
+  'attachments',
+  'bodyStructure',
+]
+const BODY_PROPERTIES = [...META_PROPERTIES, 'textBody', 'htmlBody', 'bodyValues']
+const BODY_PART_PROPERTIES = ['partId', 'blobId', 'type', 'name', 'size', 'disposition', 'subParts']
+
+function cleanState(value: unknown): string {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_STATE_LENGTH && !hasUnsafeTextChars(value) ? value : ''
+}
+
+function cleanRecords(value: unknown): JmapEmailRecord[] {
+  if (!Array.isArray(value)) return []
+  return value.filter((item): item is JmapEmailRecord => {
+    const id = (item as { id?: unknown } | null)?.id
+    return typeof id === 'string' && SAFE_BLOB_ID_PATTERN.test(id) && id !== '.' && id !== '..' && !id.includes('..')
+  })
+}
 const MAX_PGP_BLOB_BYTES = MAX_ENCRYPTED_MESSAGE_BYTES + 1024 * 1024
 const MAX_PGP_ATTACHMENT_BYTES = 2 * 1024 * 1024
 const MAX_BODY_STRUCTURE_NODES = 256
@@ -373,39 +465,6 @@ export function assertValidAddress(raw: string): string {
   return clean
 }
 
-function mapRole(role: string | null | undefined, name: string): MailboxRole {
-  const normalized = (role ?? name).toLowerCase()
-  if (normalized === 'inbox') return 'inbox'
-  if (normalized === 'sent') return 'sent'
-  if (normalized === 'drafts') return 'drafts'
-  if (normalized === 'trash') return 'trash'
-  return 'archive'
-}
-
-const ARCHIVE_NAME = /^(archive|archives|archived|archiv|archivo|archivio|archief|archives|arkiv|arkivet|arkisto|archyvas|arquivo|arsip|arşiv|archiwum|archívum|архив)$/i
-
-function assignMailboxRoles(boxes: JmapMailboxRecord[]): { roleById: Map<string, MailboxRole>; mailboxIds: Record<MailboxRole, string> } {
-  const roleById = new Map<string, MailboxRole>()
-  const mailboxIds: Record<MailboxRole, string> = { inbox: '', sent: '', drafts: '', archive: '', trash: '' }
-  for (const box of boxes) {
-    if (!box.role) continue
-    const role = mapRole(box.role, box.name)
-    roleById.set(box.id, role)
-    if (!mailboxIds[role] && box.role.toLowerCase() === role) mailboxIds[role] = box.id
-  }
-  const archiveFallback: string[] = []
-  for (const box of boxes) {
-    if (box.role) continue
-    let role = mapRole(null, box.name)
-    if (role !== 'archive' && mailboxIds[role]) role = 'archive'
-    roleById.set(box.id, role)
-    if (!mailboxIds[role] && box.name.toLowerCase() === role) mailboxIds[role] = box.id
-    else if (role === 'archive' && ARCHIVE_NAME.test(box.name.trim())) archiveFallback.push(box.id)
-  }
-  if (!mailboxIds.archive && archiveFallback.length) mailboxIds.archive = archiveFallback[0]
-  return { roleById, mailboxIds }
-}
-
 function describeLimit(seconds: number): string {
   if (seconds >= 86_400) {
     const days = Math.floor(seconds / 86_400)
@@ -446,8 +505,7 @@ function mapAddresses(list?: Array<{ name?: string | null; email?: string | null
 function assertJmapResponsesOk(responses: Array<[string, Record<string, unknown>, string]>): void {
   for (const [name, payload] of responses) {
     if (name === 'error') {
-      const errType = typeof payload?.type === 'string' ? payload.type : 'unknown'
-      throw new Error(`JMAP method error: ${errType}.`)
+      throw new JmapMethodError(typeof payload?.type === 'string' ? payload.type : 'unknown')
     }
     const notCreated = payload?.notCreated
     if (notCreated && typeof notCreated === 'object' && Object.keys(notCreated as object).length > 0) {
@@ -552,6 +610,10 @@ export class JmapClient {
     this.fetchImpl = fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
   }
 
+  get accountId(): string | null {
+    return this.session?.accountId ?? null
+  }
+
   async discover(): Promise<JmapSession> {
     if (this.session) return this.session
     const fetcher = this.fetchImpl
@@ -572,10 +634,11 @@ export class JmapClient {
       })
     }
     if (!response.ok) {
-      throw new Error(`JMAP session discovery failed with status ${response.status}.`)
+      throw new JmapHttpError(`JMAP session discovery failed with status ${response.status}.`, response.status)
     }
     const data = (await response.json()) as {
       apiUrl?: unknown
+      eventSourceUrl?: unknown
       downloadUrl?: unknown
       uploadUrl?: unknown
       username?: unknown
@@ -620,8 +683,12 @@ export class JmapClient {
         ? Object.keys(submission.submissionExtensions as object).map((key) => key.toUpperCase())
         : []
     const maxDelayed = isSafeSize(submission?.maxDelayedSend) ? submission.maxDelayedSend : 0
-    const core = data.capabilities?.['urn:ietf:params:jmap:core'] as { maxSizeUpload?: unknown } | undefined
+    const core = data.capabilities?.['urn:ietf:params:jmap:core'] as
+      | { maxSizeUpload?: unknown; maxObjectsInGet?: unknown; maxObjectsInSet?: unknown }
+      | undefined
     const maxSizeUpload = isSafeSize(core?.maxSizeUpload) && core.maxSizeUpload > 0 ? core.maxSizeUpload : MAX_ENCRYPTED_MESSAGE_BYTES
+    const objectLimit = (value: unknown): number => (isSafeSize(value) && value > 0 ? Math.min(value, 500) : 100)
+    const eventSourceUrl = sameOriginTemplate(data.eventSourceUrl, this.baseUrl, { types: 'Email', closeafter: 'no', ping: '60' })
     this.session = {
       apiUrl: apiParsed.toString(),
       downloadUrl,
@@ -631,8 +698,35 @@ export class JmapClient {
       futureRelease: extensions.includes('FUTURERELEASE') && maxDelayed > 0,
       maxDelayedSendSeconds: maxDelayed,
       maxSizeUpload,
+      eventSourceUrl,
+      maxObjectsInGet: objectLimit(core?.maxObjectsInGet),
+      maxObjectsInSet: objectLimit(core?.maxObjectsInSet),
     }
     return this.session
+  }
+
+  async openEventStream(signal: AbortSignal): Promise<Response | null> {
+    const session = await this.discover()
+    if (!session.eventSourceUrl) return null
+    const relative = session.eventSourceUrl
+      .replaceAll('{types}', 'Email,Mailbox')
+      .replaceAll('{closeafter}', 'no')
+      .replaceAll('{ping}', String(PUSH_PING_SECONDS))
+    let target: URL
+    try {
+      target = assertSafeEndpoint(new URL(relative, this.baseUrl).toString())
+    } catch {
+      return null
+    }
+    if (target.origin !== this.baseUrl.origin) return null
+    return this.fetchImpl(target.toString(), {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${this.accessToken}`, Accept: 'text/event-stream' },
+      credentials: 'omit',
+      redirect: 'error',
+      cache: 'no-store',
+      signal,
+    })
   }
 
   async downloadBlob(blobId: string, limit: number, name = 'blob', type = 'application/octet-stream'): Promise<Uint8Array | null> {
@@ -692,7 +786,7 @@ export class JmapClient {
       redirect: 'error',
     })
     if (!response.ok) {
-      throw new Error(`JMAP request failed with status ${response.status}.`)
+      throw new JmapHttpError(`JMAP request failed with status ${response.status}.`, response.status)
     }
     const data = (await response.json()) as { methodResponses?: unknown }
     if (!Array.isArray(data.methodResponses)) {
@@ -701,8 +795,7 @@ export class JmapClient {
     const responses = data.methodResponses as Array<[string, Record<string, unknown>, string]>
     for (const [name, payload] of responses) {
       if (name === 'error') {
-        const errType = typeof payload?.type === 'string' ? payload.type : 'unknown'
-        throw new Error(`JMAP method error: ${errType}.`)
+        throw new JmapMethodError(typeof payload?.type === 'string' ? payload.type : 'unknown')
       }
     }
     if (responses.length < methodCalls.length) {
@@ -712,12 +805,12 @@ export class JmapClient {
   }
 
   async fetchMessages(limit = 50): Promise<{
-    mailboxIds: Record<MailboxRole, string>
+    mailboxIds: Record<SystemRole, string>
     messages: MailMessage[]
   }> {
     const session = await this.discover()
     const responses = await this.call([
-      ['Mailbox/get', { accountId: session.accountId, properties: ['id', 'name', 'role'] }, 'm0'],
+      ['Mailbox/get', { accountId: session.accountId, properties: MAILBOX_PROPERTIES }, 'm0'],
       [
         'Email/query',
         {
@@ -732,94 +825,220 @@ export class JmapClient {
         {
           accountId: session.accountId,
           '#ids': { resultOf: 'q0', name: 'Email/query', path: '/ids' },
-          properties: [
-            'id',
-            'mailboxIds',
-            'keywords',
-            'from',
-            'to',
-            'cc',
-            'bcc',
-            'messageId',
-            'inReplyTo',
-            'references',
-            'size',
-            'receivedAt',
-            'subject',
-            'preview',
-            'textBody',
-            'htmlBody',
-            'attachments',
-            'bodyStructure',
-            'bodyValues',
-          ],
+          properties: BODY_PROPERTIES,
+          bodyProperties: BODY_PART_PROPERTIES,
           fetchTextBodyValues: true,
           fetchHTMLBodyValues: true,
         },
         'e0',
       ],
     ])
-
     const mailboxResponse = responses.find((entry) => entry[0] === 'Mailbox/get')
     const emailResponse = responses.find((entry) => entry[0] === 'Email/get')
+    const { placeById, ids } = assignMailboxRoles(cleanMailboxRecords(mailboxResponse?.[1]?.list))
+    const messages = await this.mapRecords((emailResponse?.[1]?.list as JmapEmailRecord[] | undefined) ?? [], placeById, true)
+    return { mailboxIds: ids, messages }
+  }
 
-    const mailboxes = (mailboxResponse?.[1]?.list as JmapMailboxRecord[] | undefined) ?? []
-    const { roleById, mailboxIds } = assignMailboxRoles(mailboxes)
+  async mapRecords(records: JmapEmailRecord[], placeById: Map<string, FolderRole>, withBody: boolean): Promise<MailMessage[]> {
+    const usable = records.filter((item) => isSafePathToken(String(item?.id ?? '')) && !item.keywords?.[BCC_COPY_KEYWORD])
+    return Promise.all(usable.map((item) => this.mapEmail(item, placeById, withBody)))
+  }
 
-    const rawEmails = ((emailResponse?.[1]?.list as JmapEmailRecord[] | undefined) ?? []).filter(
-      (item) => !item.keywords?.[BCC_COPY_KEYWORD],
-    )
-    const messages: MailMessage[] = await Promise.all(
-      rawEmails.map(async (item) => {
-        const boxId = Object.keys(item.mailboxIds ?? {})[0]
-        const mailbox = (boxId && roleById.get(boxId)) || 'inbox'
-        const fromList = mapAddresses(item.from)
-        const textPartId = item.textBody?.[0]?.partId
-        const htmlPartId = item.htmlBody?.[0]?.partId
-        const textBody = (textPartId && item.bodyValues?.[textPartId]?.value) || item.preview || ''
-        const rawHtml = htmlPartId ? item.bodyValues?.[htmlPartId]?.value : undefined
-        const trimmedText = textBody.trim()
-        let pgpArmor: string | undefined =
-          trimmedText.startsWith('-----BEGIN PGP MESSAGE-----') &&
-          trimmedText.endsWith('-----END PGP MESSAGE-----')
-            ? trimmedText
-            : undefined
-        const pgpBlobId = pgpArmor ? undefined : findPgpMimeBlobId(item.bodyStructure) ?? undefined
-        const attachedBlobId = pgpArmor || pgpBlobId || item.keywords?.$draft ? null : findPgpAttachmentBlobId(item.attachments)
-        if (attachedBlobId) pgpArmor = (await this.downloadEncrypted(attachedBlobId, MAX_PGP_ATTACHMENT_BYTES).catch(() => null)) ?? undefined
-        const hasPgpArmor = Boolean(pgpArmor || pgpBlobId)
-        return {
-          id: item.id,
-          mailbox,
-          unread: !item.keywords?.$seen,
-          draft: Boolean(item.keywords?.$draft),
-          from: fromList[0] ?? { name: 'Unknown sender', email: 'unknown@invalid' },
-          to: mapAddresses(item.to),
-          cc: mapAddresses(item.cc),
-          bcc: mapAddresses(item.bcc),
-          messageId: cleanMessageIds(item.messageId ?? undefined),
-          inReplyTo: cleanMessageIds(item.inReplyTo ?? undefined),
-          references: cleanMessageIds(item.references ?? undefined),
-          attachments: item.keywords?.$draft ? draftAttachments(item.attachments) : undefined,
-          sizeBytes: isSafeSize(item.size) ? item.size : undefined,
-          receivedAt: item.receivedAt ?? new Date().toISOString(),
-          subject: item.subject ?? '(No subject)',
-          preview: hasPgpArmor ? 'Encrypted message' : item.preview ?? textBody.slice(0, 120),
-          textBody: hasPgpArmor ? '' : textBody,
-          htmlBody: hasPgpArmor ? undefined : rawHtml,
-          pgpArmor,
-          pgpBlobId,
-          security: {
-            encrypted: false,
-            decrypted: !hasPgpArmor,
-            signed: false,
-            verified: false,
-          },
-        }
-      }),
-    )
+  private async mapEmail(item: JmapEmailRecord, placeById: Map<string, FolderRole>, withBody: boolean): Promise<MailMessage> {
+    const mailboxIds = Object.keys(item.mailboxIds ?? {}).filter((key) => item.mailboxIds?.[key] === true && isSafePathToken(key))
+    const mailbox = placeOf(mailboxIds, placeById)
+    const fromList = mapAddresses(item.from)
+    const isDraft = Boolean(item.keywords?.$draft)
+    const serverPreview = typeof item.preview === 'string' ? item.preview : ''
+    let textBody = ''
+    let rawHtml: string | undefined
+    let pgpArmor: string | undefined
+    if (withBody) {
+      const textPartId = item.textBody?.[0]?.partId
+      const htmlPartId = item.htmlBody?.[0]?.partId
+      textBody = (textPartId && item.bodyValues?.[textPartId]?.value) || serverPreview
+      rawHtml = htmlPartId ? item.bodyValues?.[htmlPartId]?.value : undefined
+      const trimmedText = textBody.trim()
+      pgpArmor =
+        trimmedText.startsWith('-----BEGIN PGP MESSAGE-----') && trimmedText.endsWith('-----END PGP MESSAGE-----') ? trimmedText : undefined
+    }
+    const pgpBlobId = pgpArmor ? undefined : findPgpMimeBlobId(item.bodyStructure) ?? undefined
+    if (withBody) {
+      const attachedBlobId = pgpArmor || pgpBlobId || isDraft ? null : findPgpAttachmentBlobId(item.attachments)
+      if (attachedBlobId) pgpArmor = (await this.downloadEncrypted(attachedBlobId, MAX_PGP_ATTACHMENT_BYTES).catch(() => null)) ?? undefined
+    }
+    const looksArmored = !withBody && serverPreview.trim().startsWith('-----BEGIN PGP MESSAGE-----')
+    const hasPgpArmor = Boolean(pgpArmor || pgpBlobId || looksArmored)
+    const receivedAt = typeof item.receivedAt === 'string' && Number.isFinite(Date.parse(item.receivedAt)) ? item.receivedAt : new Date().toISOString()
+    return {
+      id: item.id,
+      mailbox,
+      mailboxIds,
+      threadId: isSafePathToken(String(item.threadId ?? '')) ? item.threadId : undefined,
+      blobId: isSafePathToken(String(item.blobId ?? '')) ? item.blobId : undefined,
+      hasAttachment: item.hasAttachment === true,
+      bodyLoaded: withBody,
+      unread: !item.keywords?.$seen,
+      draft: isDraft,
+      keywords: Object.keys(item.keywords ?? {}).filter((key) => item.keywords?.[key] === true).slice(0, 64),
+      from: fromList[0] ?? { name: 'Unknown sender', email: 'unknown@invalid' },
+      to: mapAddresses(item.to),
+      cc: mapAddresses(item.cc),
+      bcc: mapAddresses(item.bcc),
+      messageId: cleanMessageIds(item.messageId ?? undefined),
+      inReplyTo: cleanMessageIds(item.inReplyTo ?? undefined),
+      references: cleanMessageIds(item.references ?? undefined),
+      attachments: isDraft ? draftAttachments(item.attachments) : undefined,
+      sizeBytes: isSafeSize(item.size) ? item.size : undefined,
+      receivedAt,
+      subject: typeof item.subject === 'string' ? item.subject : '(No subject)',
+      preview: hasPgpArmor ? 'Encrypted message' : serverPreview || textBody.slice(0, 120),
+      textBody: hasPgpArmor ? '' : textBody,
+      htmlBody: hasPgpArmor ? undefined : rawHtml,
+      pgpArmor,
+      pgpBlobId,
+      security: {
+        encrypted: false,
+        decrypted: !hasPgpArmor,
+        signed: false,
+        verified: false,
+      },
+    }
+  }
 
-    return { mailboxIds, messages }
+  async getMailboxes(): Promise<MailboxSnapshot> {
+    const session = await this.discover()
+    const responses = await this.call([['Mailbox/get', { accountId: session.accountId, properties: MAILBOX_PROPERTIES }, 'm0']])
+    const payload = responses[0]?.[1] ?? {}
+    return { state: cleanState(payload.state), list: cleanMailboxRecords(payload.list) }
+  }
+
+  async mailboxChanges(sinceState: string, maxChanges = 256): Promise<ChangesResult> {
+    return this.changes('Mailbox/changes', sinceState, maxChanges)
+  }
+
+  async emailChanges(sinceState: string, maxChanges = 256): Promise<ChangesResult> {
+    return this.changes('Email/changes', sinceState, maxChanges)
+  }
+
+  private async changes(method: 'Mailbox/changes' | 'Email/changes', sinceState: string, maxChanges: number): Promise<ChangesResult> {
+    if (!cleanState(sinceState)) throw new JmapMethodError('cannotCalculateChanges')
+    const session = await this.discover()
+    const responses = await this.call([[method, { accountId: session.accountId, sinceState, maxChanges }, 'c0']])
+    const payload = responses[0]?.[1] ?? {}
+    const newState = cleanState(payload.newState)
+    if (!newState) throw new Error('JMAP response is malformed.')
+    const idList = (value: unknown): string[] =>
+      Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string' && isSafePathToken(id)).slice(0, MAX_CHANGE_IDS) : []
+    return {
+      oldState: sinceState,
+      newState,
+      hasMoreChanges: payload.hasMoreChanges === true,
+      created: idList(payload.created),
+      updated: idList(payload.updated),
+      destroyed: idList(payload.destroyed),
+    }
+  }
+
+  async queryMailbox(mailboxId: string, options: { anchor?: string; limit: number }): Promise<QueryPage> {
+    if (!isSafePathToken(mailboxId)) throw new Error('Folder is unavailable.')
+    const session = await this.discover()
+    const limit = Math.max(1, Math.min(options.limit, session.maxObjectsInGet))
+    const query: Record<string, unknown> = {
+      accountId: session.accountId,
+      filter: { inMailbox: mailboxId },
+      sort: [{ property: 'receivedAt', isAscending: false }],
+      limit,
+    }
+    if (options.anchor) {
+      if (!isSafePathToken(options.anchor)) throw new Error('Folder is unavailable.')
+      query.anchor = options.anchor
+      query.anchorOffset = 1
+    }
+    const responses = await this.call([
+      ['Email/query', query, 'q0'],
+      [
+        'Email/get',
+        {
+          accountId: session.accountId,
+          '#ids': { resultOf: 'q0', name: 'Email/query', path: '/ids' },
+          properties: META_PROPERTIES,
+          bodyProperties: BODY_PART_PROPERTIES,
+        },
+        'g0',
+      ],
+    ])
+    const queried = responses.find((entry) => entry[0] === 'Email/query')?.[1] ?? {}
+    const got = responses.find((entry) => entry[0] === 'Email/get')?.[1] ?? {}
+    const ids = (Array.isArray(queried.ids) ? queried.ids : []).filter((id): id is string => typeof id === 'string' && isSafePathToken(id)).slice(0, limit)
+    const wanted = new Set(ids)
+    return {
+      ids,
+      limit,
+      position: isSafeSize(queried.position) ? queried.position : 0,
+      total: isSafeSize(queried.total) ? queried.total : null,
+      state: cleanState(got.state),
+      records: cleanRecords(got.list).filter((item) => wanted.has(item.id)),
+      notFound: [],
+    }
+  }
+
+  async emailState(): Promise<string> {
+    const session = await this.discover()
+    const responses = await this.call([['Email/get', { accountId: session.accountId, ids: [], properties: ['id'] }, 'g0']])
+    const state = cleanState(responses[0]?.[1]?.state)
+    if (!state) throw new Error('JMAP response is malformed.')
+    return state
+  }
+
+  async getEmails(ids: string[], withBody = false): Promise<EmailBatch> {
+    const session = await this.discover()
+    const clean = [...new Set(ids.filter((id) => isSafePathToken(id)))]
+    const batch: EmailBatch = { state: '', records: [], notFound: [] }
+    for (let start = 0; start < clean.length; start += session.maxObjectsInGet) {
+      const chunk = clean.slice(start, start + session.maxObjectsInGet)
+      const args: Record<string, unknown> = {
+        accountId: session.accountId,
+        ids: chunk,
+        properties: withBody ? BODY_PROPERTIES : META_PROPERTIES,
+        bodyProperties: BODY_PART_PROPERTIES,
+      }
+      if (withBody) {
+        args.fetchTextBodyValues = true
+        args.fetchHTMLBodyValues = true
+      }
+      const responses = await this.call([['Email/get', args, 'g0']])
+      const payload = responses[0]?.[1] ?? {}
+      const wanted = new Set(chunk)
+      if (!batch.state) batch.state = cleanState(payload.state)
+      batch.records.push(...cleanRecords(payload.list).filter((item) => wanted.has(item.id)))
+      if (Array.isArray(payload.notFound)) {
+        batch.notFound.push(...payload.notFound.filter((id): id is string => typeof id === 'string' && wanted.has(id)))
+      }
+    }
+    return batch
+  }
+
+  async setKeyword(ids: string[], keyword: string, on: boolean): Promise<{ updated: string[]; failed: string[] }> {
+    if (!KEYWORD_PATTERN.test(keyword)) throw new Error('This change cannot be saved.')
+    const session = await this.discover()
+    const clean = [...new Set(ids.filter((id) => isSafePathToken(id)))]
+    const updated: string[] = []
+    const failed: string[] = []
+    for (let start = 0; start < clean.length; start += session.maxObjectsInSet) {
+      const chunk = clean.slice(start, start + session.maxObjectsInSet)
+      const responses = await this.callUnchecked([
+        [
+          'Email/set',
+          { accountId: session.accountId, update: Object.fromEntries(chunk.map((id) => [id, { [`keywords/${keyword}`]: on ? true : null }])) },
+          'k0',
+        ],
+      ])
+      const done = (responses[0]?.[1]?.updated as Record<string, unknown> | undefined) ?? {}
+      for (const id of chunk) (Object.hasOwn(done, id) ? updated : failed).push(id)
+    }
+    return { updated, failed }
   }
 
   async moveToMailbox(messageId: string, targetMailboxId: string): Promise<void> {
@@ -1410,10 +1629,9 @@ export class JmapClient {
   }
 
   private async roleMap(): Promise<Map<string, MailboxRole>> {
-    const session = await this.discover()
-    const responses = await this.call([['Mailbox/get', { accountId: session.accountId, properties: ['id', 'name', 'role'] }, 'm0']])
-    const boxes = (responses[0]?.[1]?.list as JmapMailboxRecord[] | undefined) ?? []
-    return assignMailboxRoles(boxes).roleById
+    const { list } = await this.getMailboxes()
+    const { placeById } = assignMailboxRoles(list)
+    return new Map([...placeById].map(([id, place]) => [id, baseRole(place)]))
   }
 
   async mailboxSizes(maxPerMailbox = 10_000): Promise<{ sizes: Record<MailboxRole, number>; partial: boolean }> {

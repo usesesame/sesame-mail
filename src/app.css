@@ -162,6 +162,20 @@ select:focus-visible {
   color: var(--accent-link);
 }
 
+.nav-folder {
+  padding-left: calc(8px + var(--folder-depth, 0) * 14px);
+}
+
+.nav-initial {
+  display: none;
+  width: 17px;
+  flex: none;
+  color: var(--text-muted);
+  font-size: var(--type-1);
+  font-weight: var(--weight-bold);
+  text-align: center;
+}
+
 
 
 
@@ -441,10 +455,14 @@ select:focus-visible {
 
 .message-list {
   display: grid;
-  gap: 3px;
   margin-top: var(--space-3);
   align-content: start;
   overflow-y: auto;
+}
+
+.message-window {
+  display: grid;
+  gap: 3px;
 }
 
 .message-row {
@@ -928,6 +946,21 @@ select:focus-visible {
   padding: 8px 12px;
   background: var(--field-bg);
   color: var(--text);
+}
+
+.inline-form .check-label {
+  display: inline-flex;
+  flex-basis: 100%;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-muted);
+  font-size: var(--type-2);
+}
+
+.inline-form .check-label input {
+  flex: none;
+  min-height: 0;
+  padding: 0;
 }
 
 .inline-form textarea {
@@ -1505,6 +1538,10 @@ select:focus-visible {
     position: relative;
     justify-content: center;
     padding: 0;
+  }
+
+  .rail .nav-initial {
+    display: block;
   }
 
   .rail .nav-count.strong {

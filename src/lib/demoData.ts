@@ -2,10 +2,23 @@ import type * as OpenPGP from 'openpgp'
 import { KeyPinConflictError } from './accountApi'
 import type { ScheduledSend } from './jmap'
 import type { PinApi } from './keyPins'
+import type { JmapMailboxRecord } from './mailboxes'
 import type { WkdResult } from './wkd'
 import type { MailAlias, MailAppPassword, MailCustomDomain, MailMessage, StorageSnapshot } from './types'
 
 export const DEMO_ACCOUNT_ADDRESS = 'mira@mail.example.test'
+
+export const DEMO_MAILBOXES: JmapMailboxRecord[] = [
+  { id: 'demo-inbox', name: 'Inbox', role: 'inbox', parentId: null, sortOrder: 0, totalEmails: 0, unreadEmails: 0 },
+  { id: 'demo-sent', name: 'Sent', role: 'sent', parentId: null, sortOrder: 0, totalEmails: 0, unreadEmails: 0 },
+  { id: 'demo-drafts', name: 'Drafts', role: 'drafts', parentId: null, sortOrder: 0, totalEmails: 0, unreadEmails: 0 },
+  { id: 'demo-archive', name: 'Archive', role: 'archive', parentId: null, sortOrder: 0, totalEmails: 0, unreadEmails: 0 },
+  { id: 'demo-trash', name: 'Trash', role: 'trash', parentId: null, sortOrder: 0, totalEmails: 0, unreadEmails: 0 },
+]
+
+export function withDemoMailboxIds(messages: MailMessage[]): MailMessage[] {
+  return messages.map((message) => (message.mailboxIds?.length ? message : { ...message, mailboxIds: [`demo-${message.mailbox}`], bodyLoaded: true }))
+}
 
 export function createDemoMessages(): MailMessage[] {
   return [
