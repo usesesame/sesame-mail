@@ -235,37 +235,6 @@ select:focus-visible {
   text-decoration: none;
 }
 
-.handle-input {
-  display: flex;
-  align-items: center;
-  border: 1px solid var(--field-border);
-  border-radius: var(--control-radius);
-  background: var(--field-bg);
-  overflow: hidden;
-}
-
-.handle-input:focus-within {
-  box-shadow: var(--field-ring);
-}
-
-.handle-input input {
-  flex: 1 1 auto;
-  min-width: 0;
-  border: 0;
-  background: transparent;
-  outline: none;
-}
-
-.handle-domain {
-  flex: none;
-  padding: 0 12px 0 4px;
-  color: var(--text-muted);
-  font-family: var(--font-code);
-  font-size: var(--type-2);
-}
-
-
-
 .workspace {
   display: flex;
   min-width: 0;

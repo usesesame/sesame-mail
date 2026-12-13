@@ -216,6 +216,50 @@ describe('scheduled mail', () => {
   })
 })
 
+describe('opening a mailbox', () => {
+  function withoutMailbox(userinfo: Record<string, unknown>): void {
+    let opened = false
+    server.route(`GET ${ISSUER}/oauth/userinfo`, () => json(userinfo))
+    server.route(`GET ${ACCOUNT_API}/v1/mail/mailbox`, () =>
+      opened
+        ? json({ primaryAddress: ADDRESS, aliases: [], customDomains: [], planTier: 'free', quotaBytes: 15e9, usedBytes: 0 })
+        : json({ error: { code: 'mail_not_found', message: 'The requested mail resource was not found.' } }, 404),
+    )
+    server.route(`POST ${ACCOUNT_API}/v1/mail/mailbox`, () => {
+      if (!userinfo.preferred_username) {
+        return json({ error: { code: 'username_required', message: 'Choose a username for your Sesame account first.' } }, 409)
+      }
+      opened = true
+      return json({ primaryAddress: ADDRESS, aliases: [], customDomains: [], planTier: 'free', quotaBytes: 15e9, usedBytes: 0 }, 201)
+    })
+  }
+
+  function activations(): unknown[] {
+    return server.calls.filter((call) => call.method === 'POST' && call.url === `${ACCOUNT_API}/v1/mail/mailbox`).map((call) => call.body)
+  }
+
+  it('opens the mailbox on the username without a name field', async () => {
+    withoutMailbox({ sub: 'pairwise-subject-1', preferred_username: 'mira' })
+    render(App)
+    await screen.findByRole('heading', { name: 'Open your mailbox' })
+    expect(screen.getByText(ADDRESS)).toBeTruthy()
+    expect(screen.queryByRole('textbox')).toBeNull()
+    await fireEvent.click(screen.getByRole('button', { name: 'Open mailbox' }))
+    await waitFor(() => expect(screen.getAllByRole('button', { name: /Account menu/ }).length).toBeGreaterThan(0))
+    expect(activations()).toEqual([{}])
+  })
+
+  it('sends an account without a username to pick one', async () => {
+    withoutMailbox({ sub: 'pairwise-subject-1', email: 'mira@example.test' })
+    render(App)
+    await screen.findByRole('heading', { name: 'Open your mailbox' })
+    expect(screen.getByText('Choose a username in your Sesame account first. It becomes your Mail address.')).toBeTruthy()
+    expect(screen.getByRole('link', { name: 'Open your account' }).getAttribute('href')).toBe(`${ISSUER}/account`)
+    expect(screen.queryByRole('button', { name: 'Open mailbox' })).toBeNull()
+    expect(activations()).toEqual([])
+  })
+})
+
 describe('sign in', () => {
   beforeEach(() => {
     navigation.urls = []
@@ -231,7 +275,7 @@ describe('sign in', () => {
     const target = new URL(navigation.urls[0])
     expect(`${target.origin}${target.pathname}`).toBe(`${ISSUER}/oauth/authorize`)
     expect(target.searchParams.get('client_id')).toBe('sesame-mail')
-    expect(target.searchParams.get('scope')).toBe('openid email')
+    expect(target.searchParams.get('scope')).toBe('openid email profile')
     expect(target.searchParams.get('redirect_uri')).toBe(`${window.location.origin}/callback`)
   })
 })

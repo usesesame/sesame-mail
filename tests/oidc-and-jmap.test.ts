@@ -35,10 +35,10 @@ class MemoryStorage implements Storage {
 
 describe('Sesame account sign-in scope', () => {
   it('asks only for scopes the Sesame account server issues and no product entitlements', () => {
-    const issued = ['openid', 'email', 'offline_access', 'sesame:products']
+    const issued = ['openid', 'email', 'profile', 'offline_access', 'sesame:products']
     const requested = MAIL_OIDC_SCOPE.split(' ')
     expect(requested.every((scope) => issued.includes(scope))).toBe(true)
-    expect(requested).toEqual(['openid', 'email'])
+    expect(requested).toEqual(['openid', 'email', 'profile'])
   })
 })
 
@@ -140,7 +140,7 @@ describe('OIDC PKCE security', () => {
       }
       if (url.endsWith('/oauth/userinfo')) {
         return new Response(
-          JSON.stringify({ sub: 'sub-pairwise-1', email: 'mira@mail.example.test' }),
+          JSON.stringify({ sub: 'sub-pairwise-1', email: 'mira@mail.example.test', preferred_username: 'mira' }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         )
       }
@@ -156,6 +156,7 @@ describe('OIDC PKCE security', () => {
     expect(session.accessToken).toBe('tok-123')
     expect(session.subject).toBe('sub-pairwise-1')
     expect(session.email).toBe('mira@mail.example.test')
+    expect(session.username).toBe('mira')
     expect(capturedBody).toContain(`code_verifier=${encodeURIComponent(req.codeVerifier)}`)
     expect(redirects).toEqual(['error', 'error'])
     expect(storage.length).toBe(0)
@@ -173,6 +174,33 @@ describe('OIDC PKCE security', () => {
         storage,
       ),
     ).rejects.toThrow('Bearer token')
+  })
+
+  it('keeps a username only when it looks like a Sesame name', async () => {
+    for (const [preferred, expected] of [
+      ['ada.lovelace', 'ada.lovelace'],
+      ['Ada', undefined],
+      ['ada@example.test', undefined],
+      ['a', undefined],
+      [42, undefined],
+    ] as Array<[unknown, string | undefined]>) {
+      const storage = new MemoryStorage()
+      const req = await buildAuthorizationRequest(config, storage)
+      const mockFetch: typeof fetch = async (input) => {
+        const url = String(input)
+        if (url.endsWith('/oauth/token')) {
+          return new Response(JSON.stringify({ access_token: 'tok-1', token_type: 'Bearer', expires_in: 600 }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ sub: 'sub-1', preferred_username: preferred }), { status: 200 })
+      }
+      const session = await completeAuthorizationCallback(
+        config,
+        new URLSearchParams({ code: 'auth-code', state: req.state, iss: config.issuer }),
+        mockFetch,
+        storage,
+      )
+      expect(session.username).toBe(expected)
+    }
   })
 })
 

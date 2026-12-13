@@ -153,17 +153,6 @@
     }
   }
 
-  function suggestLocalPart(email?: string): string {
-    if (!email) return ''
-    const prefix = email.split('@')[0] ?? ''
-    const cleaned = prefix
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]+/g, '')
-      .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '')
-      .slice(0, 32)
-    return cleaned.length >= 3 ? cleaned : ''
-  }
-
   function randomHex(byteCount: number): string {
     const bytes = new Uint8Array(byteCount)
     crypto.getRandomValues(bytes)
@@ -181,7 +170,7 @@
 
   let session = $state<OidcSession | null>(null)
   let needsMailboxActivation = $state(false)
-  let claimLocalPart = $state('')
+  let claimNeedsUsername = $state(false)
   let claimPassphrase = $state('')
   let claimBusy = $state(false)
   let claimError = $state('')
@@ -1120,9 +1109,7 @@
       if (!guard.isCurrent(gen)) return
       if (err instanceof AccountApiError && (err.status === 404 || err.code === 'mail_not_found')) {
         needsMailboxActivation = true
-        if (!claimLocalPart) {
-          claimLocalPart = suggestLocalPart(activeSession.email)
-        }
+        claimNeedsUsername = !activeSession.username
         return
       }
       throw err
@@ -1195,11 +1182,6 @@
   async function handleClaimMailbox(event: SubmitEvent): Promise<void> {
     event.preventDefault()
     if (!session || !accountApi) return
-    const localPart = claimLocalPart.trim().toLowerCase()
-    if (!/^[a-z0-9][a-z0-9._-]{1,62}[a-z0-9]$/.test(localPart)) {
-      claimError = 'Use 3 to 64 lowercase letters, digits, dots, underscores, or hyphens.'
-      return
-    }
     const passphrase = claimPassphrase.trim()
     if (passphrase.length > 0 && passphrase.length < 12) {
       claimError = 'Passphrase must be at least 12 characters, or leave it blank to set up later.'
@@ -1212,7 +1194,7 @@
     let mailboxActivated = false
     let keyNotice = ''
     try {
-      const activated = await api.activateMailbox(localPart)
+      const activated = await api.activateMailbox()
       if (!guard.isCurrent(gen)) return
       mailboxActivated = true
       if (passphrase.length >= 12) {
@@ -1241,6 +1223,9 @@
       if (mailboxActivated) {
         needsMailboxActivation = false
         notices.showError(err instanceof Error ? err.message : 'Mailbox created, but sync is pending.')
+      } else if (err instanceof AccountApiError && err.code === 'username_required') {
+        claimNeedsUsername = true
+        claimError = ''
       } else {
         claimError = err instanceof Error ? err.message : 'Unable to create mailbox.'
       }
@@ -2490,55 +2475,47 @@
     <div class="auth-card">
       <div class="auth-brand">
         <SesameMailMark size={44} />
-        <h1>Claim your address</h1>
+        <h1>Open your mailbox</h1>
       </div>
-      <p class="auth-copy">
-        Signed in as {session.email ?? 'your Sesame account'}. Choose your Sesame Mail address to activate your mailbox.
-      </p>
-      <form class="compose-form" onsubmit={(e) => void handleClaimMailbox(e)}>
-        <label class="field">
-          <span>Mailbox address</span>
-          <div class="handle-input">
+      {#if claimNeedsUsername || !session.username}
+        <p class="auth-copy">Choose a username in your Sesame account first. It becomes your Mail address.</p>
+        <div class="auth-actions">
+          {#if accountLinks}
+            <a class="secondary-button secondary-link full-width" href={accountLinks.overview}>Open your account</a>
+          {/if}
+          <button type="button" class="secondary-button full-width" onclick={signOut}>Sign out</button>
+        </div>
+      {:else}
+        <p class="auth-copy">Your address will be <strong>{session.username}@{runtime.mailDomain}</strong>.</p>
+        <form class="compose-form" onsubmit={(e) => void handleClaimMailbox(e)}>
+          <label class="field">
+            <span>Passphrase for a new encryption key, if you want one now</span>
             <input
-              type="text"
-              bind:value={claimLocalPart}
-              placeholder="yourname"
-              autocomplete="username"
-              autocapitalize="none"
-              spellcheck="false"
-              required
+              type="password"
+              bind:value={claimPassphrase}
+              placeholder="12+ characters to create your encryption key now"
+              autocomplete="new-password"
               disabled={claimBusy}
             />
-            <span class="handle-domain">@{runtime.mailDomain}</span>
+          </label>
+          {#if claimError}
+            <p class="form-error" role="alert">{claimError}</p>
+          {/if}
+          <div class="auth-actions">
+            <button type="submit" class="primary-button full-width" disabled={claimBusy}>
+              {claimBusy ? 'Opening mailbox...' : 'Open mailbox'}
+            </button>
+            <button
+              type="button"
+              class="secondary-button full-width"
+              disabled={claimBusy}
+              onclick={signOut}
+            >
+              Sign out
+            </button>
           </div>
-        </label>
-        <label class="field">
-          <span>Passphrase for a new encryption key, if you want one now</span>
-          <input
-            type="password"
-            bind:value={claimPassphrase}
-            placeholder="12+ characters to create your encryption key now"
-            autocomplete="new-password"
-            disabled={claimBusy}
-          />
-        </label>
-        {#if claimError}
-          <p class="form-error" role="alert">{claimError}</p>
-        {/if}
-        <div class="auth-actions">
-          <button type="submit" class="primary-button full-width" disabled={claimBusy}>
-            {claimBusy ? 'Creating mailbox...' : 'Create mailbox'}
-          </button>
-          <button
-            type="button"
-            class="secondary-button full-width"
-            disabled={claimBusy}
-            onclick={signOut}
-          >
-            Sign out
-          </button>
-        </div>
-      </form>
+        </form>
+      {/if}
     </div>
   </main>
 {:else}

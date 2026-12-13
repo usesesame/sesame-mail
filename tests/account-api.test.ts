@@ -7,7 +7,7 @@ describe('MailAccountApi', () => {
       const url = typeof input === 'string' ? input : input.toString()
       expect(url).toBe('http://localhost:8787/v1/mail/mailbox')
       expect(init?.method).toBe('POST')
-      expect(init?.body).toBe(JSON.stringify({ localPart: 'mira' }))
+      expect(init?.body).toBe(JSON.stringify({}))
       return new Response(
         JSON.stringify({
           id: 'mb-1',
@@ -25,7 +25,7 @@ describe('MailAccountApi', () => {
     }
 
     const api = new MailAccountApi('http://localhost:8787', 'tok-1', fetchMock)
-    const profile = await api.activateMailbox('  Mira  ')
+    const profile = await api.activateMailbox()
     expect(profile.primaryAddress).toBe('mira@mail.sesame.test')
     expect(profile.customDomains).toEqual([])
   })
