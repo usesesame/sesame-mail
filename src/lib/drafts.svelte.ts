@@ -105,8 +105,8 @@ export interface E2eeDeps {
 export interface DraftDeps {
   client(): JmapClient | null
   mailboxIds(): Record<MailboxRole, string>
-  displayName(): string
-  signature(): string
+  displayName(from: string): string
+  signature(from: string): string
   defaultFrom(): string
   undoSeconds(): number
   canHold(): boolean
@@ -229,11 +229,12 @@ export class DraftManager {
   }
 
   private base(patch: Partial<ComposeDraft>): ComposeDraft {
-    const signature = signatureHtml(this.deps.signature())
+    const from = patch.from ?? this.deps.defaultFrom()
+    const signature = signatureHtml(this.deps.signature(from))
     return {
       key: randomKey(),
       serverId: null,
-      from: this.deps.defaultFrom(),
+      from,
       to: [],
       cc: [],
       bcc: [],
@@ -438,6 +439,7 @@ export class DraftManager {
   update(key: string, patch: Partial<ComposeDraft>): void {
     const draft = this.find(key)
     if (!draft || draft.closed) return
+    if (typeof patch.from === 'string' && patch.from !== draft.from) Object.assign(patch, this.swapSignature(draft, patch.from, patch))
     Object.assign(draft, patch)
     draft.version += 1
     draft.error = ''
@@ -447,6 +449,25 @@ export class DraftManager {
       void this.refreshSecurity(key)
     }
     this.schedule(key)
+  }
+
+  private swapSignature(draft: ComposeDraft, from: string, patch: Partial<ComposeDraft>): Partial<ComposeDraft> {
+    const before = this.deps.signature(draft.from).trim()
+    const after = this.deps.signature(from).trim()
+    if (before === after) return {}
+    const html = patch.html ?? draft.html
+    const plainText = patch.plainText ?? draft.plainText
+    const oldHtml = signatureHtml(before)
+    const newHtml = signatureHtml(after)
+    const oldPlain = before ? `-- \n${before}` : ''
+    const newPlain = after ? `-- \n${after}` : ''
+    const swapped: Partial<ComposeDraft> = {}
+    if (oldHtml && html.includes(oldHtml)) swapped.html = html.replace(oldHtml, () => newHtml)
+    else if (!oldHtml && newHtml) swapped.html = `${html}${newHtml}`
+    if (oldPlain && plainText.includes(oldPlain)) swapped.plainText = plainText.replace(oldPlain, () => newPlain)
+    else if (!oldPlain && newPlain && draft.plain) swapped.plainText = `${plainText.replace(/\s+$/, '')}\n\n${newPlain}`
+    if (swapped.html !== undefined) swapped.editorKey = (patch.editorKey ?? draft.editorKey) + 1
+    return swapped
   }
 
   refreshSecurity(key: string, force = false): Promise<SecurityPlan | null> {
@@ -574,7 +595,7 @@ export class DraftManager {
   outgoing(draft: ComposeDraft): OutgoingMessage {
     const body = draftBody(draft)
     return {
-      from: { name: this.deps.displayName(), email: draft.from },
+      from: { name: this.deps.displayName(draft.from), email: draft.from },
       to: [...draft.to],
       cc: [...draft.cc],
       bcc: [...draft.bcc],
@@ -596,7 +617,7 @@ export class DraftManager {
       mailbox,
       unread: false,
       draft: mailbox === 'drafts',
-      from: { name: this.deps.displayName() || draft.from, email: draft.from },
+      from: { name: this.deps.displayName(draft.from) || draft.from, email: draft.from },
       to: draft.to.map((email) => ({ name: email, email })),
       cc: draft.cc.map((email) => ({ name: email, email })),
       bcc: draft.bcc.map((email) => ({ name: email, email })),

@@ -15,6 +15,7 @@ export interface MailPreferences {
   undoSendSeconds: number
   sidebarCollapsed: boolean
   listWidth: number
+  notifications: boolean
 }
 
 export const DEFAULT_PREFERENCES: Readonly<MailPreferences> = Object.freeze({
@@ -25,6 +26,7 @@ export const DEFAULT_PREFERENCES: Readonly<MailPreferences> = Object.freeze({
   undoSendSeconds: 10,
   sidebarCollapsed: false,
   listWidth: LIST_WIDTH_DEFAULT,
+  notifications: false,
 })
 
 const COMPOSE_MODES: readonly ComposeMode[] = ['docked', 'expanded']
@@ -71,6 +73,9 @@ export function parsePreferences(raw: string | null): MailPreferences {
   }
   if (typeof record.listWidth === 'number' && Number.isFinite(record.listWidth)) {
     result.listWidth = clampListWidth(record.listWidth)
+  }
+  if (typeof record.notifications === 'boolean') {
+    result.notifications = record.notifications
   }
   return result
 }

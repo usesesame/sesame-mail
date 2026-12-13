@@ -1,4 +1,5 @@
 import { MAILBOX_PROPERTIES, assignMailboxRoles, baseRole, cleanMailboxRecords, placeOf, type JmapMailboxRecord } from './mailboxes'
+import { MAX_BLOCKED_SENDERS, MAX_RULES, cleanBlockEntry, foreignActiveScript, ruleFromServer, type MailRuleJson, type ServerRule, type VacationPatch, type VacationState } from './serverSettings'
 import { assertSafeEndpoint } from './oidc'
 import type { FolderRole, MailAddress, MailMessage, MailboxRole, SystemRole } from './types'
 
@@ -509,6 +510,16 @@ function mapAddresses(list?: Array<{ name?: string | null; email?: string | null
     }))
 }
 
+const MAIL_USING = ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', 'urn:ietf:params:jmap:submission'] as const
+const SETTINGS_USING = ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', 'urn:ietf:params:jmap:sieve', 'urn:ietf:params:jmap:vacationresponse', 'urn:stalwart:jmap'] as const
+
+export interface ServerSettingsSnapshot {
+  vacation: VacationState | null
+  rules: ServerRule[]
+  blocked: Array<{ id: string; address: string }>
+  foreignScript: string | null
+}
+
 function assertJmapResponsesOk(responses: Array<[string, Record<string, unknown>, string]>): void {
   for (const [name, payload] of responses) {
     if (name === 'error') {
@@ -770,13 +781,13 @@ export class JmapClient {
     return null
   }
 
-  private async call(methodCalls: unknown[][]): Promise<Array<[string, Record<string, unknown>, string]>> {
-    const responses = await this.callUnchecked(methodCalls)
+  private async call(methodCalls: unknown[][], using: readonly string[] = MAIL_USING): Promise<Array<[string, Record<string, unknown>, string]>> {
+    const responses = await this.callUnchecked(methodCalls, using)
     assertJmapResponsesOk(responses)
     return responses
   }
 
-  private async callUnchecked(methodCalls: unknown[][]): Promise<Array<[string, Record<string, unknown>, string]>> {
+  private async callUnchecked(methodCalls: unknown[][], using: readonly string[] = MAIL_USING): Promise<Array<[string, Record<string, unknown>, string]>> {
     const session = await this.discover()
     const fetcher = this.fetchImpl
     const response = await fetcher(session.apiUrl, {
@@ -786,7 +797,7 @@ export class JmapClient {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:mail', 'urn:ietf:params:jmap:submission'],
+        using,
         methodCalls,
       }),
       credentials: 'omit',
@@ -1210,6 +1221,76 @@ export class JmapClient {
       throw new Error('This address cannot send mail. Choose another From address.')
     }
     return matched.id
+  }
+
+  async getServerSettings(): Promise<ServerSettingsSnapshot> {
+    const session = await this.discover()
+    const accountId = session.accountId
+    const responses = await this.call(
+      [
+        ['VacationResponse/get', { accountId }, 'v0'],
+        ['x:MailRule/get', { accountId }, 'r0'],
+        ['x:BlockedSender/get', { accountId }, 'b0'],
+        ['SieveScript/get', { accountId, properties: ['name', 'isActive'] }, 's0'],
+      ],
+      SETTINGS_USING,
+    )
+    const list = (tag: string): unknown[] => {
+      const found = responses.find((entry) => entry[2] === tag)?.[1]?.list
+      return Array.isArray(found) ? found : []
+    }
+    const vacation = list('v0')[0]
+    return {
+      vacation: vacation && typeof vacation === 'object' ? (vacation as VacationState) : null,
+      rules: list('r0')
+        .slice(0, MAX_RULES * 2)
+        .map(ruleFromServer)
+        .filter((rule): rule is ServerRule => rule !== null),
+      blocked: list('b0')
+        .slice(0, MAX_BLOCKED_SENDERS)
+        .flatMap((item) => {
+          const entry = item as { id?: unknown; address?: unknown }
+          return typeof entry?.id === 'string' && typeof entry.address === 'string' && !hasUnsafeTextChars(entry.address) ? [{ id: entry.id, address: entry.address.slice(0, 254) }] : []
+        }),
+      foreignScript: foreignActiveScript(list('s0')),
+    }
+  }
+
+  async setVacation(patch: VacationPatch): Promise<void> {
+    const session = await this.discover()
+    await this.call([['VacationResponse/set', { accountId: session.accountId, update: { singleton: patch } }, 'v0']], SETTINGS_USING)
+  }
+
+  async createRule(rule: MailRuleJson): Promise<string> {
+    const session = await this.discover()
+    const responses = await this.call([['x:MailRule/set', { accountId: session.accountId, create: { rule } }, 'r0']], SETTINGS_USING)
+    const id = (responses[0]?.[1]?.created as Record<string, { id?: unknown }> | undefined)?.rule?.id
+    if (typeof id !== 'string' || !id) throw new Error('The rule was not saved.')
+    return id
+  }
+
+  async setRuleEnabled(id: string, enabled: boolean): Promise<void> {
+    const session = await this.discover()
+    await this.call([['x:MailRule/set', { accountId: session.accountId, update: { [id]: { isEnabled: enabled } } }, 'r0']], SETTINGS_USING)
+  }
+
+  async destroyRule(id: string): Promise<void> {
+    const session = await this.discover()
+    await this.call([['x:MailRule/set', { accountId: session.accountId, destroy: [id] }, 'r0']], SETTINGS_USING)
+  }
+
+  async blockSender(entry: string): Promise<string> {
+    const address = cleanBlockEntry(entry)
+    const session = await this.discover()
+    const responses = await this.call([['x:BlockedSender/set', { accountId: session.accountId, create: { block: { address } } }, 'b0']], SETTINGS_USING)
+    const id = (responses[0]?.[1]?.created as Record<string, { id?: unknown }> | undefined)?.block?.id
+    if (typeof id !== 'string' || !id) throw new Error('The sender was not blocked.')
+    return id
+  }
+
+  async unblockSender(id: string): Promise<void> {
+    const session = await this.discover()
+    await this.call([['x:BlockedSender/set', { accountId: session.accountId, destroy: [id] }, 'b0']], SETTINGS_USING)
   }
 
   async capabilities(): Promise<{ futureRelease: boolean; sendLaterLimitSeconds: number; uploads: boolean }> {
