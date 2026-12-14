@@ -136,10 +136,8 @@ export class MailAccountApi {
     return (await response.json()) as T
   }
 
-  activateMailbox(localPart: string): Promise<MailboxProfileResponse> {
-    return this.request<MailboxProfileResponse>('POST', '/v1/mail/mailbox', {
-      localPart: localPart.trim().toLowerCase(),
-    })
+  activateMailbox(): Promise<MailboxProfileResponse> {
+    return this.request<MailboxProfileResponse>('POST', '/v1/mail/mailbox', {})
   }
 
   getMailbox(): Promise<MailboxProfileResponse> {

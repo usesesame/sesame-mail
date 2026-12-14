@@ -1,4 +1,4 @@
-export const MAIL_OIDC_SCOPE = 'openid email'
+export const MAIL_OIDC_SCOPE = 'openid email profile'
 
 const STATE_KEY = 'sesame-mail.oidc.state'
 const VERIFIER_KEY = 'sesame-mail.oidc.verifier'
@@ -25,9 +25,11 @@ export interface OidcSession {
   expiresAt: number
   subject: string
   email?: string
+  username?: string
   idToken?: string
 }
 
+const USERNAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,62}[a-z0-9]$/
 const MAX_ID_TOKEN_LENGTH = 8192
 const ID_TOKEN_PATTERN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/
 
@@ -285,6 +287,7 @@ export async function completeAuthorizationCallback(
 
   let subject = ''
   let email: string | undefined
+  let username: string | undefined
   if (resolved.userinfoEndpoint) {
     assertSafeEndpoint(resolved.userinfoEndpoint)
     const userinfoRes = await fetchImpl(resolved.userinfoEndpoint, {
@@ -296,13 +299,16 @@ export async function completeAuthorizationCallback(
     if (!userinfoRes.ok) {
       throw new Error('Userinfo lookup failed.')
     }
-    const ui = (await userinfoRes.json()) as { sub?: unknown; email?: unknown }
+    const ui = (await userinfoRes.json()) as { sub?: unknown; email?: unknown; preferred_username?: unknown }
     if (typeof ui.sub !== 'string' || ui.sub.length === 0) {
       throw new Error('Userinfo response is missing subject.')
     }
     subject = ui.sub
     if (typeof ui.email === 'string' && ui.email.length > 0) {
       email = ui.email
+    }
+    if (typeof ui.preferred_username === 'string' && USERNAME_PATTERN.test(ui.preferred_username)) {
+      username = ui.preferred_username
     }
   }
 
@@ -311,6 +317,7 @@ export async function completeAuthorizationCallback(
     expiresAt: Date.now() + expiresIn * 1000,
     subject,
     email,
+    username,
     idToken: cleanIdToken(payload.id_token),
   }
 }
