@@ -51,6 +51,7 @@
   let trigger = $state<HTMLButtonElement | null>(null)
 
   const label = $derived(name.trim() || address)
+  const shortLabel = $derived(name.trim() || address.split('@')[0] || address)
   const initial = $derived((label.trim()[0] ?? '?').toUpperCase())
 
   function close(returnFocus: boolean): void {
@@ -128,7 +129,7 @@
   >
     <span class="account-initial" aria-hidden="true">{initial}</span>
     {#if !compact}
-      <span class="account-label">{label}</span>
+      <span class="account-label" title={address}>{shortLabel}</span>
       <svg class="account-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="m7 15 5-5 5 5" />
       </svg>
@@ -157,7 +158,7 @@
             onclick={() => close(true)}
             onkeydown={itemKeydown}
           >
-            Manage your Sesame account
+            Manage account
           </a>
         {/if}
         <div class="account-separator" role="separator"></div>
@@ -288,7 +289,9 @@
     bottom: calc(100% + 6px);
     left: 0;
     display: grid;
-    width: max(100%, 248px);
+    width: 100%;
+    max-height: calc(100dvh - 80px);
+    overflow-y: auto;
     gap: 2px;
     padding: 5px;
     border-radius: var(--radius-md);
@@ -297,6 +300,10 @@
     box-shadow: var(--shadow-pop);
     transform-origin: bottom;
     animation: account-menu-in 0.14s var(--ease-out) both;
+  }
+
+  .compact:not(.down) .account-popover {
+    width: 248px;
   }
 
   .down .account-popover {

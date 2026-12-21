@@ -168,6 +168,20 @@ describe('shortcuts', () => {
   const key = (value: string, target: EventTarget | null = document.body, extra: Partial<KeyboardEvent> = {}) =>
     ({ key: value, ctrlKey: false, metaKey: false, altKey: false, target, isComposing: false, defaultPrevented: false, ...extra }) as KeyboardEvent
 
+  it('leaves Enter to the focused control even when another message is selected', () => {
+    const row = document.createElement('button')
+    const subject = document.createElement('span')
+    row.append(subject)
+    const link = document.createElement('a')
+    link.href = 'https://mail.example.test/'
+    const checkbox = document.createElement('input')
+    checkbox.className = 'row-check'
+    checkbox.type = 'checkbox'
+    for (const target of [row, subject, link, checkbox]) expect(shortcutFor(key('Enter', target), false)).toBeNull()
+    expect(shortcutFor(key('Enter'), false)).toBe('open')
+    expect(shortcutFor(key('j', row), false)).toBe('next')
+  })
+
   it('maps plain keys and ignores them while typing, in a dialog or with a modifier', () => {
     expect(shortcutFor(key('j'), false)).toBe('next')
     expect(shortcutFor(key('#'), false)).toBe('delete')

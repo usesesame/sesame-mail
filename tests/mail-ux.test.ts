@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
+import Composer from '../src/lib/components/Composer.svelte'
 import RecipientField from '../src/lib/components/RecipientField.svelte'
 import RichEditor from '../src/lib/components/RichEditor.svelte'
 import StorageView from '../src/lib/components/StorageView.svelte'
@@ -9,7 +10,9 @@ import { serializeComposerHtml } from '../src/lib/composeHtml'
 import { DraftManager, type DraftDeps } from '../src/lib/drafts.svelte'
 import {
   JmapClient,
+  SendFailedError,
   MAX_RECIPIENTS,
+  MAX_ATTACHMENT_TOTAL_BYTES,
   cleanAttachmentName,
   cleanMimeType,
   validateOutgoing,
@@ -209,11 +212,237 @@ describe('outgoing message checks', () => {
   })
 
   it('refuses a file that would take a draft past 25 MB', async () => {
-    const { manager, notices } = managerWith(null)
+    const { manager } = managerWith(null)
     const draft = manager.openNew()
     await manager.attach(draft.key, [{ name: 'huge.bin', size: 26 * 1024 * 1024, type: 'application/octet-stream' } as File])
-    expect(manager.find(draft.key)?.attachments).toHaveLength(0)
-    expect(notices.error).toBe('Attachments can add up to 25 MB.')
+    expect(manager.outgoing(draft).attachments).toHaveLength(0)
+    expect(draft.attachments[0]).toMatchObject({ name: 'huge.bin', status: 'failed' })
+    expect(draft.error).toBe('Attachments can add up to 25 MB.')
+    await manager.discard(draft.key)
+  })
+})
+
+describe('attachment recovery', () => {
+  const file = () => new File(['notes'], 'notes.txt', { type: 'text/plain' })
+  const blob = { blobId: 'Gnotes', type: 'text/plain', size: 5 }
+
+  it('blocks an open schedule form during upload and restores keyboard focus after removal', async () => {
+    const upload = deferred<typeof blob>()
+    const { manager } = managerWith({ uploadBlob: () => upload.promise })
+    const draft = manager.openNew({ subject: 'Friday' })
+    const view = render(Composer, {
+      props: { draft, manager, fromOptions: [], contacts: [], sendLater: true, sendLaterLimitSeconds: 86400 },
+    })
+    try {
+      const button = (name: string) => view.getByRole('button', { name }) as HTMLButtonElement
+      await fireEvent.click(button('Send later'))
+      await fireEvent.click(view.getByRole('menuitem', { name: 'Pick a time' }))
+      const adding = manager.attach(draft.key, [file()])
+      await waitFor(() => expect(button('Send').disabled).toBe(true))
+      expect(button('Send later').disabled).toBe(true)
+      expect(button('Schedule').disabled).toBe(true)
+      upload.reject(new Error('offline'))
+      await adding
+      expect(button('Schedule').disabled).toBe(true)
+      await fireEvent.click(button('Remove notes.txt'))
+      expect(document.activeElement === button('Attach files')).toBe(true)
+      expect(button('Schedule').disabled).toBe(false)
+      await fireEvent.keyDown(button('Schedule'), { key: 'Escape' })
+      expect(document.activeElement === button('Send later')).toBe(true)
+      expect(draft.state).toBe('open')
+    } finally {
+      view.unmount()
+      await manager.discard(draft.key)
+    }
+  })
+
+  it('keeps over-limit files visible until removed, without reading or uploading them', async () => {
+    const uploadBlob = vi.fn(async () => blob)
+    const sendDraft = vi.fn(async () => ({ emailId: 'em-1', submissionId: 'sub-1' }))
+    const { manager } = managerWith({ uploadBlob, sendDraft })
+    const large = new File([], 'photos.zip')
+    Object.defineProperty(large, 'size', { value: MAX_ATTACHMENT_TOTAL_BYTES + 1 })
+    const draft = manager.openNew({ to: ['lena@example.test'], subject: 'Notes' })
+    await manager.attach(draft.key, [large, file()])
+    expect(uploadBlob).toHaveBeenCalledTimes(1)
+    expect(draft.attachments.map(item => item.status)).toEqual(['failed', 'ready'])
+    manager.update(draft.key, { subject: 'Friday' })
+    expect(draft.error).toContain('25 MB')
+    expect(draft.saveState).toBe('error')
+    await manager.close(draft.key)
+    await manager.send(draft.key, new Date(Date.now() + 3600000))
+    expect(sendDraft).not.toHaveBeenCalled()
+    manager.removeAttachment(draft.key, draft.attachments[0].key)
+    expect(draft.error).toBe('')
+    await manager.send(draft.key)
+    expect(sendDraft).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      message: expect.objectContaining({ subject: 'Friday', attachments: [{ ...blob, name: 'notes.txt' }] }),
+    }))
+  })
+
+  it.each(['upload', 'save'])('keeps both drafts reachable after a failed %s in a minimised draft', async failure => {
+    const offline = async () => { throw new Error('offline') }
+    const { manager } = managerWith({ uploadBlob: offline, saveDraft: offline })
+    const first = manager.openNew({ subject: 'First' })
+    if (failure === 'upload') await manager.attach(first.key, [file()])
+    const second = manager.openNew({ subject: 'Second' })
+    await manager.close(first.key)
+    expect(manager.visible.map(item => item.state)).toEqual(['open', 'minimised'])
+    manager.setLayout(second.key, { state: 'open' })
+    expect(manager.visible.map(item => item.subject)).toEqual(['First', 'Second'])
+    expect(first.state).toBe('minimised')
+    await manager.discard(first.key)
+    await manager.discard(second.key)
+  })
+
+  it.each(['now', 'scheduled', 'confirmed'])('keeps a failed upload out of a %s send until the file is replaced', async mode => {
+    const uploadBlob = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue(blob)
+    const sendDraft = vi.fn(async () => ({ emailId: 'em-1', submissionId: 'sub-1' }))
+    const saveDraft = vi.fn(async () => 'draft-1')
+    const { manager } = managerWith({ uploadBlob, sendDraft, saveDraft })
+    const draft = manager.openNew({ to: ['lena@example.test'], subject: 'Notes' })
+    await manager.attach(draft.key, [file()])
+    await manager.send(draft.key, mode === 'scheduled' ? new Date(Date.now() + 3600000) : undefined, { confirmPlain: mode === 'confirmed' })
+    expect(sendDraft).not.toHaveBeenCalled()
+    await manager.close(draft.key)
+    expect(manager.visible).toHaveLength(1)
+    expect(draft.error).toContain('attach')
+    await manager.flush(draft.key)
+    expect(draft.saveState).not.toBe('saved')
+    manager.removeAttachment(draft.key, draft.attachments[0].key)
+    await manager.attach(draft.key, [file()])
+    await manager.flush(draft.key)
+    expect(draft.saveState).toBe('saved')
+    await manager.send(draft.key)
+    expect(sendDraft).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      message: expect.objectContaining({ attachments: [{ ...blob, name: 'notes.txt' }] }),
+    }))
+  })
+
+  it('keeps the editor open while a file uploads, then closes with the complete draft', async () => {
+    const upload = deferred<typeof blob>()
+    const saveDraft = vi.fn(async () => 'draft-1')
+    const { manager } = managerWith({ uploadBlob: () => upload.promise, saveDraft })
+    const draft = manager.openNew({ subject: 'Notes' })
+    const adding = manager.attach(draft.key, [file()])
+    await manager.close(draft.key)
+    expect(manager.visible).toHaveLength(1)
+    upload.resolve(blob)
+    await adding
+    await manager.close(draft.key)
+    expect(manager.visible).toHaveLength(0)
+    expect(saveDraft).toHaveBeenLastCalledWith(expect.objectContaining({ attachments: [{ ...blob, name: 'notes.txt' }] }), 'mb-drafts', undefined)
+  })
+
+  it('keeps the rest of a batch pending after the first file is removed', async () => {
+    const upload = deferred<typeof blob>()
+    const sendDraft = vi.fn()
+    const { manager } = managerWith({ uploadBlob: () => upload.promise, sendDraft })
+    const draft = manager.openNew({ to: ['lena@example.test'], subject: 'Notes' })
+    const adding = manager.attach(draft.key, [file(), file()])
+    manager.removeAttachment(draft.key, draft.attachments[0].key)
+    await manager.send(draft.key)
+    expect(sendDraft).not.toHaveBeenCalled()
+    upload.resolve(blob)
+    await adding
+    expect(draft.attachments.map(item => item.blobId)).toEqual(['Gnotes'])
+    await manager.discard(draft.key)
+  })
+
+  it('checks files added while Send is waiting on the recipient check', async () => {
+    const upload = deferred<typeof blob>()
+    const sendDraft = vi.fn()
+    const { manager } = managerWith({ uploadBlob: () => upload.promise, sendDraft })
+    const draft = manager.openNew({ to: ['lena@example.test'], subject: 'Notes' })
+    const sending = manager.send(draft.key)
+    const adding = manager.attach(draft.key, [file()])
+    await sending
+    expect(sendDraft).not.toHaveBeenCalled()
+    expect(draft.sending).toBe(false)
+    expect(draft.error).toContain('uploading')
+    upload.resolve(blob)
+    await adding
+    await manager.discard(draft.key)
+  })
+
+  it('saves attachments added since the last save when the send response is lost', async () => {
+    const saveDraft = vi.fn(async () => 'draft-1')
+    const sendDraft = vi.fn().mockRejectedValue(new SendFailedError('Check Sent', 'draft-1'))
+    const { manager } = managerWith({ uploadBlob: async () => blob, saveDraft, sendDraft })
+    const draft = manager.openNew({ to: ['lena@example.test'], subject: 'Notes' })
+    await manager.flush(draft.key)
+    const saved = draft.savedVersion
+    await manager.attach(draft.key, [file()])
+    await manager.send(draft.key)
+    const reopened = manager.visible[0]
+    expect(reopened).toMatchObject({ error: 'Check Sent', serverId: 'draft-1', saveState: 'idle', savedVersion: saved })
+    expect(manager.hasUnsavedAttachments).toBe(true)
+    saveDraft.mockRejectedValueOnce(new Error('offline'))
+    await manager.close(reopened.key)
+    expect(manager.visible[0]).toMatchObject({ key: reopened.key, state: 'open', saveState: 'error' })
+    expect(manager.hasUnsavedAttachments).toBe(true)
+    await manager.close(reopened.key)
+    expect(manager.visible).toHaveLength(0)
+    expect(saveDraft).toHaveBeenCalledTimes(3)
+    expect(saveDraft).toHaveBeenLastCalledWith(expect.objectContaining({
+      attachments: [expect.objectContaining({ blobId: blob.blobId })],
+    }), 'mb-drafts', 'draft-1')
+    expect(manager.hasUnsavedAttachments).toBe(false)
+    expect(sendDraft).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['reply', 'saved draft'])('reopening a %s in the dock leaves the other editor reachable', (kind) => {
+    for (const first of [true, false]) {
+      const { manager } = managerWith(null)
+      const message = fixtureMessage()
+      const open = () => kind === 'reply' ? manager.openReply(message, 'mira@mail.example.test') : manager.openExisting(message)
+      const initial = first ? open() : manager.openNew()
+      const target = first ? initial : open()
+      const other = first ? manager.openNew() : initial
+      manager.setLayout(target.key, { host: 'dock', state: 'open' })
+      manager.setLayout(other.key, { state: 'open' })
+      expect(open().key).toBe(target.key)
+      expect(target.state).toBe('open')
+      expect(other.state).toBe('minimised')
+      expect(manager.visible).toHaveLength(2)
+    }
+  })
+
+  it('warns on leaving until the file is saved or removed', async () => {
+    const upload = deferred<typeof blob>()
+    const uploadBlob = vi.fn().mockReturnValueOnce(upload.promise).mockRejectedValueOnce(new Error('offline'))
+    const { manager } = managerWith({ uploadBlob, saveDraft: vi.fn(async () => 'draft-1') })
+    const draft = manager.openNew({ subject: 'Notes' })
+    const adding = manager.attach(draft.key, [file()])
+    expect(manager.hasUnsavedAttachments).toBe(true)
+    upload.resolve(blob)
+    await adding
+    expect(manager.hasUnsavedAttachments).toBe(true)
+    await manager.flush(draft.key)
+    expect(manager.hasUnsavedAttachments).toBe(false)
+    await manager.attach(draft.key, [file()])
+    await manager.flush(draft.key)
+    expect(manager.hasUnsavedAttachments).toBe(true)
+    manager.removeAttachment(draft.key, draft.attachments[1].key)
+    await manager.close(draft.key)
+    expect(manager.hasUnsavedAttachments).toBe(false)
+  })
+
+  it('keeps edits made after Close starts saving', async () => {
+    const save = deferred<string>()
+    const saveDraft = vi.fn(() => save.promise)
+    const { manager } = managerWith({ saveDraft })
+    const draft = manager.openNew({ subject: 'First' })
+    const closing = manager.close(draft.key)
+    await flushAsync()
+    expect(saveDraft).toHaveBeenCalledTimes(1)
+    manager.update(draft.key, { subject: 'Second' })
+    save.resolve('draft-1')
+    await closing
+    expect(manager.find(draft.key)?.subject).toBe('Second')
+    await manager.close(draft.key)
+    expect(saveDraft).toHaveBeenCalledTimes(2)
+    expect(manager.visible).toHaveLength(0)
   })
 })
 
@@ -238,6 +467,20 @@ describe('uploads', () => {
 })
 
 describe('sending', () => {
+  it('announces acceptance only when the server responds and keeps scheduled sends distinct', async () => {
+    const held = deferred<{ emailId: string; submissionId: string }>()
+    const { manager, notices } = managerWith({ sendDraft: () => held.promise }, { undoSeconds: () => 0 })
+    const compose = () => manager.openNew({ to: ['lena@example.test'], subject: 'Notes' })
+    const sending = manager.send(compose().key)
+    await flushAsync()
+    expect(notices.notice).toBeNull()
+    held.resolve({ emailId: 'em-1', submissionId: 'sub-1' })
+    await sending
+    expect(notices.notice?.title).toBe('Accepted for sending.')
+    await manager.send(compose().key, new Date(Date.now() + 3600000))
+    expect(notices.notice?.title).toBe('Scheduled')
+  })
+
   it('makes one submission when Send is pressed twice', async () => {
     const held = deferred<{ emailId: string; submissionId: string }>()
     const sendDraft = vi.fn(() => held.promise)

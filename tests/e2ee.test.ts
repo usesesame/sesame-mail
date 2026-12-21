@@ -370,7 +370,7 @@ describe('Missing keys, failed lookups and timeouts', () => {
             ? [name, { list: [{ id: 'id1', email: OWN }] }, id]
             : name === 'Email/import'
               ? [name, { notCreated: { m0: { type: 'invalidEmail' } } }, id]
-              : [name, {}, id],
+              : [name, { notCreated: { sm: { type: 'invalidProperties' } } }, id],
         ),
     })
     const { manager } = managerWith(client, () => ctx)
@@ -958,6 +958,26 @@ describe('Undo and send later with copies', () => {
 })
 
 describe('Sealed drafts', () => {
+  it('keeps a sealed draft open when an attached file cannot be read', async () => {
+    publish(LENA, lena.publicKey)
+    const ctx = await context()
+    const { client, calls } = fakeEngine()
+    const { manager } = managerWith(client, () => ctx)
+    const draft = manager.openNew({ to: [LENA], subject: 'Notes' })
+    const file = new File(['notes'], 'notes.txt')
+    vi.spyOn(file, 'arrayBuffer').mockRejectedValue(new Error('unreadable'))
+    await manager.attach(draft.key, [file])
+    expect(draft.attachments[0].status).toBe('failed')
+    await settle(manager, draft.key)
+    await manager.send(draft.key)
+    expect(calls.flat().some(([name]) => name === 'EmailSubmission/set')).toBe(false)
+    await manager.close(draft.key)
+    expect(manager.visible).toHaveLength(1)
+    manager.removeAttachment(draft.key, draft.attachments[0].key)
+    await manager.close(draft.key)
+    expect(manager.visible).toHaveLength(0)
+  })
+
   it('saves drafts only as multipart/encrypted to the sender with attachments inside', async () => {
     const ctx = await context()
     const { client, calls, uploads } = fakeEngine()
@@ -1000,7 +1020,7 @@ describe('Sealed drafts', () => {
     publish(LENA, lena.publicKey)
     const ctx = await context()
     const { client, uploads } = fakeEngine()
-    const { manager } = managerWith(client, () => ctx)
+    const { manager, notices } = managerWith(client, () => ctx)
     const draft = manager.openNew()
     manager.update(draft.key, { to: [LENA], subject: 'Draft', html: '<p>kept 7120</p>' })
     await manager.attach(draft.key, [new File(['kept file 3304'], 'k.txt', { type: 'text/plain' })])
@@ -1027,6 +1047,7 @@ describe('Sealed drafts', () => {
     expect(reopened.attachments[0]).toMatchObject({ name: 'k.txt', local: true })
     await settle(manager, reopened.key)
     await manager.send(reopened.key)
+    expect(notices.notice?.title).toBe('Accepted for sending.')
     const sent = uploads[uploads.length - 1]
     expect(sent).not.toContain('3304')
     const body = parseMime((await decryptBytes(armorFrom(sent), lena.privateKey)).data)
@@ -1446,6 +1467,10 @@ describe('Replies that quote encrypted mail', () => {
     const sealed = sealedDraftFrom(opened!)!
     expect(sealed.headers).toMatchObject({ quotesEncrypted: true, inReplyTo: ['orig@example.test'] })
     const reopened = manager.openSealed({ ...source, id: 'em-d0', mailbox: 'drafts' }, sealed)
+    const other = manager.openNew()
+    expect(manager.openSealed({ ...source, id: 'em-d0', mailbox: 'drafts' }, sealed).key).toBe(reopened.key)
+    expect(other.state).toBe('minimised')
+    expect(reopened.state).toBe('open')
     expect(reopened.html).toContain('6620')
     await settle(manager, reopened.key)
     await manager.send(reopened.key)
@@ -3088,7 +3113,7 @@ describe('Work overtaken by a lock, and state kept across refreshes', () => {
     const unique = (methodCalls: Call[], refuse = false) =>
       defaultApi(methodCalls).map((response) => {
         const [name, args, id] = response as [string, Record<string, unknown>, string]
-        if (refuse && name === 'EmailSubmission/set') return [name, { notCreated: { s0: { type: 'forbidden', description: 'Refused.' } } }, id]
+        if (refuse && name === 'EmailSubmission/set') return [name, { notCreated: { sub0: { type: 'forbidden', description: 'Refused.' } } }, id]
         if (name !== 'Email/import' && name !== 'Email/set') return response
         const created = Object.fromEntries(Object.entries((args.created ?? {}) as Record<string, { id: string }>).map(([key, value]) => [key, { id: `${value.id}-${(serial += 1)}` }]))
         if (name === 'Email/set') plainIds.push(...Object.values(created).map((value) => value.id))
@@ -3194,5 +3219,32 @@ describe('Work overtaken by a lock, and state kept across refreshes', () => {
     expect(sameEncryptedSource(base, { ...base, from: { email: LENA.toUpperCase(), name: 'Lena' } } as Item)).toBe(true)
     const locked: Item = { ...base, textBody: 'locked 8802', preview: 'locked 8802' }
     expect(keepDecrypted(locked, { ...base, textBody: 'fresh 8803' }).textBody).toBe('fresh 8803')
+  })
+})
+
+describe.each(['plain', 'encrypted'])('%s submission result', (mode) => {
+  it.each(['lost', 'missing', 'invalid', 'conflicting', 'duplicate', 'mismatched'])('keeps the original draft on a %s response', async (fault) => {
+    const { client, calls } = fakeEngine({
+      api: (methods) => {
+        const responses = defaultApi(methods) as Call[]
+        const submission = responses.find(([name]) => name === 'EmailSubmission/set')
+        if (!submission) return responses
+        const key = mode === 'plain' ? 'sub0' : 'sm'
+        if (fault === 'lost') throw new Error('connection reset')
+        if (fault === 'missing') submission[1] = {}
+        if (fault === 'invalid') submission[1].created = { [key]: { id: '../wrong' } }
+        if (fault === 'conflicting') submission[1].notCreated = { [key]: { type: 'forbidden' } }
+        if (fault === 'duplicate') responses.push(submission)
+        if (fault === 'mismatched') submission[2] = 'other'
+        return responses
+      },
+    })
+    const target = { draftsMailboxId: 'drafts', sentMailboxId: 'sent', replaceId: 'original' }
+    const send = mode === 'plain'
+      ? client.sendDraft({ ...target, message: { from: { name: '', email: OWN }, to: [LENA], cc: [], bcc: [], subject: 'Plans', html: '', text: 'Hello', attachments: [] } })
+      : client.sendEncryptedGroup({ ...target, from: OWN, main: { raw: 'fictional', rcptTo: [LENA] }, copies: [] })
+    await expect(send).rejects.toMatchObject({ message: expect.stringContaining('Check Sent'), draftId: 'original' })
+    expect(calls.flat().filter(([name]) => name === 'EmailSubmission/set')).toHaveLength(1)
+    expect(calls.flat().some(([, args]) => args.destroy)).toBe(false)
   })
 })

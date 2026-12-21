@@ -213,6 +213,7 @@ const KEYS: Record<string, Shortcut> = {
 export function shortcutFor(event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'target' | 'isComposing' | 'defaultPrevented'>, dialogOpen: boolean): Shortcut | null {
   if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return null
   if (dialogOpen || isTypingTarget(event.target)) return null
+  if (event.key === 'Enter' && event.target instanceof Element && event.target.closest('button, a[href], input, summary')) return null
   return KEYS[event.key] ?? null
 }
 

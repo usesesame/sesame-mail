@@ -1,7 +1,7 @@
 <script lang="ts">
   import { mentionsAttachment, serializeComposerHtml } from '../composeHtml'
   import { formatFingerprint } from '../pgp'
-  import { draftBody, formatSendTime, type ComposeDraft, type DraftManager } from '../drafts.svelte'
+  import { attachmentState, draftBody, formatSendTime, type ComposeDraft, type DraftManager } from '../drafts.svelte'
   import type { MailAddress } from '../types'
   import RecipientField from './RecipientField.svelte'
   import RichEditor from './RichEditor.svelte'
@@ -32,8 +32,12 @@
   let showToolbar = $state(true)
   let showQuote = $state(false)
   let fileInput = $state<HTMLInputElement | null>(null)
+  let attachButton = $state<HTMLButtonElement>()
+  let laterButton = $state<HTMLButtonElement>()
   let showWhy = $state(false)
 
+  const filesState = $derived(attachmentState(draft))
+  const sendBlocked = $derived(draft.sending || filesState !== 'ready')
   const inline = $derived(draft.host === 'inline')
   const securityView = $derived(draft.security.view)
   const securityText = $derived(
@@ -55,9 +59,11 @@
         : [],
   )
   const titleText = $derived(draft.subject.trim() || (draft.replyToId ? 'Reply' : 'New message'))
-  const saveText = $derived(
-    draft.saveState === 'saving' ? 'Saving' : draft.saveState === 'saved' ? 'Saved' : draft.saveState === 'error' ? 'Not saved' : '',
-  )
+  const saveText = $derived.by(() => {
+    if (filesState === 'failed' || draft.saveState === 'error') return 'Not saved'
+    if (draft.saveState === 'saving') return 'Saving'
+    return draft.saveState === 'saved' ? 'Saved' : ''
+  })
 
   function update(patch: Partial<ComposeDraft>): void {
     confirm = null
@@ -82,6 +88,7 @@
 
   function trySend(when?: Date, skipChecks = false): void {
     laterOpen = false
+    if (sendBlocked) return
     if (!skipChecks) {
       const body = draftBody({ ...draft, includeQuote: false }).text
       if (!draft.subject.trim()) {
@@ -119,6 +126,7 @@
 
   function scheduleCustom(event: SubmitEvent): void {
     event.preventDefault()
+    if (sendBlocked) return
     const when = new Date(customValue)
     const now = Date.now()
     if (!customValue || Number.isNaN(when.getTime()) || when.getTime() < now + 60_000 || when.getTime() > now + sendLaterLimitSeconds * 1000) {
@@ -151,13 +159,14 @@
   }
 
   function onKeydown(event: KeyboardEvent): void {
-    if (event.key === 'Escape' && !inline && !event.defaultPrevented) {
+    if (event.key !== 'Escape' || event.defaultPrevented) return
+    if (laterOpen || customOpen) {
       event.preventDefault()
-      if (laterOpen || customOpen) {
-        laterOpen = false
-        customOpen = false
-        return
-      }
+      laterOpen = false
+      customOpen = false
+      laterButton?.focus()
+    } else if (!inline) {
+      event.preventDefault()
       manager.setLayout(draft.key, { state: 'minimised' })
     }
   }
@@ -190,6 +199,7 @@
 >
   <header class="composer-head">
     <h2>{titleText}</h2>
+    <span class="save-state" aria-live="polite">{saveText}</span>
     <div class="composer-head-actions">
       {#if inline}
         <button type="button" class="icon-button" aria-label="Open in a window" title="Open in a window" onclick={() => manager.setLayout(draft.key, { host: 'dock', state: 'open' })}>
@@ -280,14 +290,17 @@
         {#each draft.attachments as att (att.key)}
           <li class:failed={att.status === 'failed'}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /></svg>
-            <span class="attachment-name">{att.name}</span>
+            <span class="attachment-name" title={att.name}>{att.name}</span>
             <span class="attachment-size">
               {att.status === 'uploading' ? 'Uploading' : att.status === 'failed' ? att.error ?? 'Failed' : formatSize(att.size)}
             </span>
             {#if att.status === 'uploading'}
               <progress aria-label={`Uploading ${att.name}`}></progress>
             {/if}
-            <button type="button" class="icon-button" aria-label={`Remove ${att.name}`} onclick={() => manager.removeAttachment(draft.key, att.key)}>
+            <button type="button" class="icon-button" aria-label={`Remove ${att.name}`} onclick={() => {
+              manager.removeAttachment(draft.key, att.key)
+              attachButton?.focus()
+            }}>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
             </button>
           </li>
@@ -304,7 +317,7 @@
       <p>{confirm === 'subject' ? 'This message has no subject.' : 'You mention an attachment, but nothing is attached.'}</p>
       <div class="row-actions">
         <button type="button" class="secondary-button" onclick={() => (confirm = null)}>Go back</button>
-        <button type="button" class="primary-button" onclick={sendAnyway}>Send anyway</button>
+        <button type="button" class="primary-button" disabled={sendBlocked} onclick={sendAnyway}>Send anyway</button>
       </div>
     </div>
   {/if}
@@ -337,7 +350,7 @@
       </div>
       <div class="row-actions">
         <button type="button" class="secondary-button" onclick={() => manager.dismissPrompt(draft.key)}>Go back</button>
-        <button type="button" class="primary-button" onclick={sendPlainAnyway}>Send anyway</button>
+        <button type="button" class="primary-button" disabled={sendBlocked} onclick={sendPlainAnyway}>Send anyway</button>
       </div>
     </div>
   {/if}
@@ -378,17 +391,18 @@
 
   <footer class="composer-foot">
     <div class="send-group">
-      <button type="button" class="primary-button send-button" disabled={draft.sending} onclick={() => trySend()}>
+      <button type="button" class="primary-button send-button" disabled={sendBlocked} onclick={() => trySend()}>
         {draft.sending ? 'Sending...' : 'Send'}
       </button>
       {#if sendLater}
         <button
           type="button"
+          bind:this={laterButton}
           class="primary-button send-more"
           aria-label="Send later"
           title="Send later"
           aria-expanded={laterOpen}
-          disabled={draft.sending}
+          disabled={sendBlocked}
           onclick={() => {
             laterOpen = !laterOpen
             customOpen = false
@@ -399,7 +413,7 @@
         {#if laterOpen}
           <div class="later-menu" role="menu" aria-label="Send later">
             {#each laterChoices as choice (choice.label)}
-              <button type="button" role="menuitem" onclick={() => trySend(choice.when)}>
+              <button type="button" role="menuitem" disabled={sendBlocked} onclick={() => trySend(choice.when)}>
                 <span>{choice.label}</span>
                 <span class="later-time">{formatSendTime(choice.when)}</span>
               </button>
@@ -424,7 +438,7 @@
         event.currentTarget.value = ''
         if (files.length) void manager.attach(draft.key, files)
       }} />
-      <button type="button" class="icon-button" aria-label="Attach files" title="Attach files" onclick={() => fileInput?.click()}>
+      <button type="button" bind:this={attachButton} class="icon-button" aria-label="Attach files" title="Attach files" onclick={() => fileInput?.click()}>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.4 11.6-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5" /></svg>
       </button>
       {#if !draft.plain}
@@ -433,7 +447,6 @@
         </button>
       {/if}
       <button type="button" class="text-button" onclick={togglePlain}>{draft.plain ? 'Rich text' : 'Plain text'}</button>
-      <span class="save-state" aria-live="polite">{saveText}</span>
       <button type="button" class="icon-button discard-button" aria-label="Discard draft" title="Discard draft" onclick={() => void manager.discard(draft.key)}>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" /></svg>
       </button>
@@ -448,7 +461,7 @@
       {#if customError}<p class="form-error" role="alert">{customError}</p>{/if}
       <div class="row-actions">
         <button type="button" class="secondary-button" onclick={() => (customOpen = false)}>Cancel</button>
-        <button type="submit" class="primary-button">Schedule</button>
+        <button type="submit" class="primary-button" disabled={sendBlocked}>Schedule</button>
       </div>
     </form>
   {/if}

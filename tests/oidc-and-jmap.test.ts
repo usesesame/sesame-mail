@@ -487,3 +487,21 @@ function outgoing(patch: Partial<OutgoingMessage> = {}): OutgoingMessage {
     ...patch,
   }
 }
+
+it('shares discovery within a session and retries after a failed first activation', async () => {
+  let requests = 0
+  const fetcher = async () => {
+    requests++
+    if (requests === 1) return new Response(null, { status: 500 })
+    return Response.json({ apiUrl: '/jmap/', primaryAccounts: { 'urn:ietf:params:jmap:mail': `acct-${requests}` } })
+  }
+  const client = new JmapClient('https://mail.example.test', 'first', fetcher)
+  const failed = await Promise.allSettled([client.discover(), client.discover()])
+  expect(requests).toBe(1)
+  expect(failed.map(result => result.status)).toEqual(['rejected', 'rejected'])
+  expect(client.accountId).toBeNull()
+  const other = new JmapClient('https://mail.example.test', 'second', fetcher)
+  const sessions = await Promise.all([client.discover(), client.discover(), other.discover()])
+  expect(sessions.map(session => session.accountId)).toEqual(['acct-2', 'acct-2', 'acct-3'])
+  expect(requests).toBe(3)
+})

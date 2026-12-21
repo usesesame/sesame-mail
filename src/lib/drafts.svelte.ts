@@ -150,6 +150,31 @@ export const SEALED_WARNING = 'This draft was saved encrypted.'
 export const REATTACH_MESSAGE = 'Attach this file again.'
 export const KEY_CHANGED_AGAIN_MESSAGE = 'The key changed again. Check it before you confirm.'
 
+const OVER_LIMIT = 'Over limit'
+const ACCEPTED = 'Accepted for sending.'
+
+export function attachmentState(draft: ComposeDraft): DraftAttachment['status'] {
+  if (draft.attachments.some((att) => att.status === 'failed')) return 'failed'
+  return draft.attachments.some((att) => att.status === 'uploading') ? 'uploading' : 'ready'
+}
+
+function attachmentProblem(draft: ComposeDraft): string {
+  const state = attachmentState(draft)
+  if (state === 'failed') {
+    if (draft.attachments.some(att => att.error === OVER_LIMIT)) return ATTACHMENT_SIZE_MESSAGE
+    return 'Remove the failed file and attach it again.'
+  }
+  if (state === 'uploading') return 'Wait for attachments to finish uploading.'
+  return ''
+}
+
+function savedState(draft: ComposeDraft): ComposeDraft['saveState'] {
+  const state = attachmentState(draft)
+  if (state === 'failed') return 'error'
+  if (state === 'uploading' || draft.version !== draft.savedVersion) return 'idle'
+  return 'saved'
+}
+
 function changeList(changes: ReadonlyArray<{ address: string; pinned: string; fingerprint: string }>): string {
   return changes
     .map((change) => `${change.address.toLowerCase()} ${change.pinned} ${change.fingerprint}`)
@@ -218,6 +243,10 @@ export class DraftManager {
 
   get hasPendingSends(): boolean {
     return this.pendingSendCount > 0
+  }
+
+  get hasUnsavedAttachments(): boolean {
+    return this.visible.some((draft) => draft.attachments.length > 0 && (!draft.serverId || savedState(draft) !== 'saved'))
   }
 
   get visible(): ComposeDraft[] {
@@ -291,7 +320,7 @@ export class DraftManager {
   openReply(message: MailMessage, from: string, recipients?: { to: string[]; cc: string[] }): ComposeDraft {
     const existing = this.visible.find((draft) => draft.replyToId === message.id)
     if (existing) {
-      existing.state = 'open'
+      this.setLayout(existing.key, { state: 'open' })
       if (recipients && !existing.to.length && !existing.cc.length) {
         existing.to = [...recipients.to]
         existing.cc = [...recipients.cc]
@@ -368,7 +397,7 @@ export class DraftManager {
   openExisting(message: MailMessage): ComposeDraft {
     const existing = this.visible.find((draft) => draft.serverId === message.id)
     if (existing) {
-      existing.state = 'open'
+      this.setLayout(existing.key, { state: 'open' })
       return existing
     }
     const html = message.htmlBody ? serializeComposerHtml(message.htmlBody).html : plainTextToHtml(message.textBody)
@@ -408,7 +437,7 @@ export class DraftManager {
   openSealed(message: MailMessage, sealed: SealedDraft): ComposeDraft {
     const existing = this.visible.find((draft) => draft.serverId === message.id)
     if (existing) {
-      existing.state = 'open'
+      this.setLayout(existing.key, { state: 'open' })
       return existing
     }
     const { headers, body } = sealed
@@ -444,8 +473,9 @@ export class DraftManager {
     if (typeof patch.from === 'string' && patch.from !== draft.from) Object.assign(patch, this.swapSignature(draft, patch.from, patch))
     Object.assign(draft, patch)
     draft.version += 1
-    draft.error = ''
-    draft.saveState = 'idle'
+    const failed = attachmentState(draft) === 'failed'
+    draft.error = failed ? attachmentProblem(draft) : ''
+    draft.saveState = failed ? 'error' : 'idle'
     if ('to' in patch || 'cc' in patch || 'bcc' in patch) {
       draft.prompt = null
       void this.refreshSecurity(key)
@@ -683,7 +713,7 @@ export class DraftManager {
       }
       draft.serverId = id
       draft.savedVersion = version
-      draft.saveState = 'saved'
+      draft.saveState = savedState(draft)
       return
     }
     const gen = this.deps.guard.snapshot()
@@ -711,7 +741,7 @@ export class DraftManager {
         this.deps.local.upsertDraft(context ? this.sealedLocalMessage(current, id, armored) : this.localMessage(current, id, 'drafts'))
       }
       current.savedVersion = version
-      current.saveState = current.version === version ? 'saved' : 'idle'
+      current.saveState = savedState(current)
       const now = this.deps.e2ee?.context() ?? null
       if (current.closed !== 'discarded' && current.sealed && now?.ownUsable && (!context || fingerprintOf(context) !== fingerprintOf(now))) {
         current.savedVersion = version - 1
@@ -807,16 +837,22 @@ export class DraftManager {
 
   async close(key: string): Promise<void> {
     const draft = this.find(key)
-    if (!draft || draft.closed) return
+    if (!draft || draft.closed || draft.sending) return
+    const problem = attachmentProblem(draft)
+    if (problem) {
+      this.setLayout(key, { state: 'open' })
+      draft.error = problem
+      return
+    }
     if (isDraftEmpty(draft) && !draft.serverId) {
       this.remove(key)
       return
     }
     await this.flush(key)
     const current = this.find(key)
-    if (!current || current.closed) return
-    if (current.saveState === 'error') {
-      current.state = 'open'
+    if (!current || current.closed || current.sending) return
+    if (!current.serverId || current.saveState === 'error' || savedState(current) !== 'saved') {
+      this.setLayout(key, { state: 'open' })
       this.deps.notices.showError('The draft could not be saved, so it stays open.')
       return
     }
@@ -857,17 +893,25 @@ export class DraftManager {
   async attach(key: string, files: File[]): Promise<void> {
     const draft = this.find(key)
     if (!draft || draft.closed) return
-    let total = draft.attachments.reduce((sum, att) => sum + att.size, 0)
+    if (!files.length) return
+    let total = draft.attachments.reduce((sum, att) => att.status === 'failed' ? sum : sum + att.size, 0)
     const client = this.deps.client()
     const gen = this.deps.guard.snapshot()
+    const pending: { file: File; attKey: string }[] = []
     for (const file of files) {
+      const item = { key: randomKey(), name: cleanAttachmentName(file.name), type: cleanMimeType(file.type), size: file.size }
       if (total + file.size > MAX_ATTACHMENT_TOTAL_BYTES) {
-        this.deps.notices.showError(ATTACHMENT_SIZE_MESSAGE)
+        draft.attachments.push({ ...item, status: 'failed', error: OVER_LIMIT })
         continue
       }
       total += file.size
-      const attKey = randomKey()
-      draft.attachments.push({ key: attKey, name: cleanAttachmentName(file.name), type: cleanMimeType(file.type), size: file.size, status: 'uploading' })
+      draft.attachments.push({ ...item, status: 'uploading' })
+      pending.push({ file, attKey: item.key })
+    }
+    this.update(key, {})
+    for (const { file, attKey } of pending) {
+      if (!this.deps.guard.isCurrent(gen) || !this.find(key) || draft.closed) return
+      if (!draft.attachments.some((item) => item.key === attKey)) continue
       if (draft.sealed) {
         try {
           const data = new Uint8Array(await file.arrayBuffer())
@@ -880,11 +924,8 @@ export class DraftManager {
           att.status = 'ready'
           this.update(key, {})
         } catch {
-          const att = this.find(key)?.attachments.find((item) => item.key === attKey)
-          if (att) {
-            att.status = 'failed'
-            att.error = 'The file could not be read.'
-          }
+          if (!this.deps.guard.isCurrent(gen)) return
+          this.failAttachment(draft, attKey, 'Read failed')
         }
         continue
       }
@@ -906,15 +947,20 @@ export class DraftManager {
         att.size = uploaded.size
         att.status = 'ready'
         this.update(key, {})
-      } catch (err) {
+      } catch {
         if (!this.deps.guard.isCurrent(gen)) return
-        const att = this.find(key)?.attachments.find((item) => item.key === attKey)
-        if (att) {
-          att.status = 'failed'
-          att.error = err instanceof Error ? err.message : 'Upload failed.'
-        }
+        this.failAttachment(draft, attKey, 'Upload failed')
       }
     }
+  }
+
+  private failAttachment(draft: ComposeDraft, key: string, reason: string): void {
+    const file = draft.attachments.find((item) => item.key === key)
+    if (!file || draft.closed) return
+    file.status = 'failed'
+    file.error = reason
+    draft.saveState = 'error'
+    draft.error = attachmentProblem(draft)
   }
 
   removeAttachment(key: string, attKey: string): void {
@@ -942,6 +988,7 @@ export class DraftManager {
     const missing = attachments.some((att) => att.error === REATTACH_MESSAGE)
     const serverId = missing && !replace ? null : givenServerId
     const resave = unsaved || (usable && !draft.sealed && Boolean(serverId))
+    const savedVersion = serverId && serverId === draft.serverId ? draft.savedVersion : draft.version
     const restored: ComposeDraft = {
       ...draft,
       key: randomKey(),
@@ -952,8 +999,8 @@ export class DraftManager {
       state: 'open',
       sealed: draft.sealed || usable,
       attachments,
-      saveState: serverId && !resave ? 'saved' : 'idle',
-      savedVersion: resave ? draft.version - 1 : draft.version,
+      saveState: serverId && !resave && savedVersion === draft.version ? 'saved' : 'idle',
+      savedVersion: resave ? Math.min(savedVersion, draft.version - 1) : savedVersion,
       error,
       editorKey: draft.editorKey + 1,
     }
@@ -971,8 +1018,9 @@ export class DraftManager {
   private async sendNow(key: string, when: Date | undefined, options: { confirmPlain?: boolean }): Promise<void> {
     const draft = this.find(key)
     if (!draft || draft.sending || draft.closed) return
-    if (draft.attachments.some((att) => att.status === 'uploading')) {
-      draft.error = 'Wait for attachments to finish uploading.'
+    const problem = attachmentProblem(draft)
+    if (problem) {
+      draft.error = problem
       return
     }
     try {
@@ -997,6 +1045,8 @@ export class DraftManager {
       current.error = error
       current.prompt = prompt
     }
+    const attachmentError = attachmentProblem(current)
+    if (attachmentError) return stop(attachmentError)
     if (!plan || plan.recipients !== recipientsSignature(current.to, current.cc, current.bcc)) {
       stop('Recipients changed. Press Send again.')
       return
@@ -1106,7 +1156,7 @@ export class DraftManager {
         this.forgetBytesAfter(snapshot, undo * 1000)
       } else {
         this.forgetBytes(snapshot)
-        this.deps.notices.show('Message sent.')
+        this.deps.notices.show(ACCEPTED)
       }
       void this.deps.afterSend()
     } catch (err) {
@@ -1208,7 +1258,7 @@ export class DraftManager {
           .then(() => {
             if (!this.deps.guard.isCurrent(gen)) return
             this.forgetBytes(snapshot)
-            this.deps.notices.show('Message sent.')
+            this.deps.notices.show(ACCEPTED)
             void this.deps.afterSend()
           })
           .catch(fail)
@@ -1236,7 +1286,7 @@ export class DraftManager {
         this.forgetBytesAfter(snapshot, undo * 1000)
       } else {
         this.forgetBytes(snapshot)
-        this.deps.notices.show('Message sent.')
+        this.deps.notices.show(ACCEPTED)
       }
       void this.deps.afterSend()
     } catch (err) {
@@ -1343,7 +1393,7 @@ export class DraftManager {
           await this.track(client.sendDraft({ message, draftsMailboxId: ids.drafts, sentMailboxId: ids.sent, replaceId: draftId ?? undefined }))
           if (!this.deps.guard.isCurrent(gen)) return
           this.forgetBytes(snapshot)
-          this.deps.notices.show('Message sent.')
+          this.deps.notices.show(ACCEPTED)
           void this.deps.afterSend()
         } catch (err) {
           if (!this.deps.guard.isCurrent(gen)) return
@@ -1398,7 +1448,7 @@ export class DraftManager {
     }
     if (undo <= 0) {
       deliver()
-      this.deps.notices.show('Message sent.')
+      this.deps.notices.show('Saved to Sent.')
       return
     }
     let cancelled = false

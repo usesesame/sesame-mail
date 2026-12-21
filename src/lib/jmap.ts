@@ -624,6 +624,7 @@ export class JmapClient {
   private readonly accessToken: string
   private readonly fetchImpl: typeof fetch
   private session: JmapSession | null = null
+  private discovery: Promise<JmapSession> | null = null
 
   constructor(baseUrl: string, accessToken: string, fetchImpl?: typeof fetch) {
     this.baseUrl = assertSafeEndpoint(baseUrl)
@@ -637,6 +638,13 @@ export class JmapClient {
 
   async discover(): Promise<JmapSession> {
     if (this.session) return this.session
+    this.discovery ??= this.fetchSession().finally(() => {
+      this.discovery = null
+    })
+    return this.discovery
+  }
+
+  private async fetchSession(): Promise<JmapSession> {
     const fetcher = this.fetchImpl
     const sessionUrl = new URL('/jmap/session', this.baseUrl)
     let response = await fetcher(sessionUrl.toString(), {
@@ -1359,6 +1367,21 @@ export class JmapClient {
     }
   }
 
+  private async submit(calls: unknown[][], replaceId?: string) {
+    const uncertain = new SendFailedError(GROUP_MAYBE_SENT_MESSAGE, replaceId ?? null)
+    const responses = await this.callUnchecked(calls).catch(() => { throw uncertain })
+    return (method: string, tag: string, key: string): string | null => {
+      const results = responses.filter(([name, , id]) => name === method && id === tag)
+      if (results.length !== 1) throw uncertain
+      const result = results[0][1]
+      const created = (result?.created as Record<string, { id?: unknown }> | undefined)?.[key]
+      const refused = (result?.notCreated as Record<string, { type?: unknown }> | undefined)?.[key]
+      if (created === undefined && typeof refused?.type === 'string' && refused.type) return null
+      if (refused !== undefined || typeof created?.id !== 'string' || !isSafePathToken(created.id)) throw uncertain
+      return created.id
+    }
+  }
+
   async sendDraft(input: {
     message: OutgoingMessage
     draftsMailboxId: string
@@ -1380,7 +1403,7 @@ export class JmapClient {
       accountId: session.accountId,
       create: { d0: buildEmailCreate(clean, input.draftsMailboxId, { $draft: true, $seen: true }) },
     }
-    const responses = await this.callUnchecked([
+    const createdId = await this.submit([
       ['Email/set', setArgs, 's0'],
       [
         'EmailSubmission/set',
@@ -1408,16 +1431,13 @@ export class JmapClient {
         },
         'u0',
       ],
-    ])
-    const emailId = (responses.find((r) => r[0] === 'Email/set')?.[1]?.created as Record<string, { id?: unknown }> | undefined)
-      ?.d0?.id
-    const submissionId = (
-      responses.find((r) => r[0] === 'EmailSubmission/set')?.[1]?.created as Record<string, { id?: unknown }> | undefined
-    )?.sub0?.id
-    const draftId = typeof emailId === 'string' && emailId ? emailId : null
+    ], input.replaceId)
+    const draftId = createdId('Email/set', 's0', 'd0')
+    const submissionId = createdId('EmailSubmission/set', 'u0', 'sub0')
+    if (!draftId && submissionId) throw new SendFailedError(GROUP_MAYBE_SENT_MESSAGE, input.replaceId ?? null)
     if (!draftId) throw new SendFailedError('The message was not sent.', input.replaceId ?? null)
     if (input.replaceId && input.replaceId !== draftId) await this.destroyEmails([input.replaceId]).catch(() => undefined)
-    if (typeof submissionId !== 'string' || !submissionId) {
+    if (!submissionId) {
       throw new SendFailedError('The message was not sent. It is saved in Drafts.', draftId)
     }
     return { emailId: draftId, submissionId, sendAt }
@@ -1520,20 +1540,10 @@ export class JmapClient {
     if (!mainRcpt.length) {
       calls.push(['Email/set', { accountId: session.accountId, update: { '#m0': moveToSent } }, 'm1'])
     }
-    let responses: Array<[string, Record<string, unknown>, string]>
-    try {
-      responses = await this.callUnchecked(calls)
-    } catch {
-      throw new SendFailedError(GROUP_MAYBE_SENT_MESSAGE, null)
-    }
-    const imported = (responses.find((r) => r[0] === 'Email/import')?.[1]?.created as Record<string, { id?: unknown }> | undefined) ?? {}
-    const submitted =
-      (responses.find((r) => r[0] === 'EmailSubmission/set')?.[1]?.created as Record<string, { id?: unknown }> | undefined) ?? {}
-    const idOf = (entry: { id?: unknown } | undefined): string | null =>
-      typeof entry?.id === 'string' && isSafePathToken(entry.id) ? entry.id : null
-    const emailId = idOf(imported.m0)
-    const copyEmailIds = copies.map((_copy, index) => idOf(imported[`c${index}`]))
-    const submissionIds = Object.keys(create).map((key) => idOf(submitted[key]))
+    const createdId = await this.submit(calls, input.replaceId)
+    const emailId = createdId('Email/import', 'i0', 'm0')
+    const copyEmailIds = copies.map((_copy, index) => createdId('Email/import', 'i0', `c${index}`))
+    const submissionIds = Object.keys(create).map((key) => createdId('EmailSubmission/set', 'u0', key))
     const createdEmails = [emailId, ...copyEmailIds].filter((id): id is string => Boolean(id))
     const createdSubmissions = submissionIds.filter((id): id is string => Boolean(id))
     const complete = Boolean(emailId) && copyEmailIds.every(Boolean) && submissionIds.every(Boolean)
