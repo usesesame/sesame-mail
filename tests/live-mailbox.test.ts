@@ -97,6 +97,41 @@ function seenSets(): number {
 }
 
 describe('live mailbox', () => {
+  it('creates aliases without offering domain setup', async () => {
+    const alias = 'bookshop@mail.example.test'
+    server.route(`POST ${ACCOUNT_API}/v1/mail/aliases`, () => json({ id: 'books', address: alias, active: true }, 201))
+    await signIn()
+    await openSettings()
+    await fireEvent.click(screen.getByRole('button', { name: 'Addresses' }))
+    expect(screen.queryByRole('heading', { name: 'Custom domains' })).toBeNull()
+    expect(screen.queryByLabelText('Custom domain')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Add domain' })).toBeNull()
+    await fireEvent.input(screen.getByLabelText('Alias prefix'), { target: { value: 'bookshop' } })
+    await fireEvent.click(screen.getByRole('button', { name: 'New alias' }))
+    expect(await screen.findByRole('button', { name: `Turn off ${alias}` })).toBeTruthy()
+  })
+
+  it('shows existing domain records without offering setup or DNS instructions', async () => {
+    const customDomains = [
+      { id: 'a', domain: 'studio.example.test', status: 'verified' },
+      { id: 'b', domain: 'shop.example.test', status: 'pending_dns', verificationToken: 'fictional-record' },
+      { id: 'c', domain: 'office.example.test', status: 'suspended' },
+    ]
+    server.route(`GET ${ACCOUNT_API}/v1/mail/mailbox`, () =>
+      json({ primaryAddress: ADDRESS, aliases: [], customDomains, planTier: 'plus', quotaBytes: 25e9, usedBytes: 0 }),
+    )
+    await signIn()
+    await openSettings()
+    await fireEvent.click(screen.getByRole('button', { name: 'Addresses' }))
+    expect(screen.getByRole('heading', { name: 'Custom domains' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Add domain' })).toBeNull()
+    expect(screen.queryByLabelText('Custom domain')).toBeNull()
+    expect(screen.queryByText(/TXT record|fictional-record/)).toBeNull()
+    expect(screen.getByText('studio.example.test').parentElement?.textContent).toContain('Ownership verified')
+    expect(screen.getByText('shop.example.test').parentElement?.textContent).toContain('Ownership unverified')
+    expect(screen.getByText('office.example.test').parentElement?.textContent).toContain('Suspended')
+  })
+
   it('shows the server folders, Junk and custom folders, with counts from the server', async () => {
     await signIn()
     const labels = within(nav())

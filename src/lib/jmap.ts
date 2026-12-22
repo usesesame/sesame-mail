@@ -141,6 +141,25 @@ function envelopeRecipients(value: unknown): string[] {
 
 const SCHEDULED_MIN_LEAD_MS = 60_000
 
+function submissionAdvice(type: string, description: unknown): string | null {
+  if (typeof description !== 'string' || description.length > 300) return null
+  const paused = 'Outbound mail is temporarily paused for this mailbox'
+  const review = 'Sending paused. Ask for a review in Help.'
+  if (type === 'forbiddenMailFrom' && description === `Server rejected MAIL-FROM: 550 5.7.1 ${paused}`) return review
+  const prefix = 'Server rejected DATA: 550 5.7.1 '
+  if (type !== 'forbiddenToSend' || !description.startsWith(prefix)) return null
+  const reason = description.slice(prefix.length)
+  if (reason === paused) return review
+  if (reason === 'Verify your email address in Account before sending outside Sesame.') {
+    return 'Verify your email in Account security to send outside Sesame.'
+  }
+  const limit = /^Limit of ([1-9]\d{0,9}) external recipients in (60 minutes|24 hours)\. Try later or ask Support for a higher limit\.$/.exec(reason)
+  if (limit) return `Your limit is ${limit[1]} external ${limit[1] === '1' ? 'recipient' : 'recipients'} in ${limit[2]}. Try later or ask for more in Help.`
+  const burst = /^Sending paused\. This message exceeds the limit of ([1-9]\d{0,9}) external recipients in 60 minutes\. Contact Support for review\.$/.exec(reason)
+  if (burst) return `Sending paused. This message exceeded ${burst[1]} external recipients in 60 minutes. Ask for a review in Help.`
+  return null
+}
+
 export class SendFailedError extends Error {
   readonly draftId: string | null
 
@@ -1370,16 +1389,21 @@ export class JmapClient {
   private async submit(calls: unknown[][], replaceId?: string) {
     const uncertain = new SendFailedError(GROUP_MAYBE_SENT_MESSAGE, replaceId ?? null)
     const responses = await this.callUnchecked(calls).catch(() => { throw uncertain })
-    return (method: string, tag: string, key: string): string | null => {
+    let advice: string | null = null
+    const createdId = (method: string, tag: string, key: string): string | null => {
       const results = responses.filter(([name, , id]) => name === method && id === tag)
       if (results.length !== 1) throw uncertain
       const result = results[0][1]
       const created = (result?.created as Record<string, { id?: unknown }> | undefined)?.[key]
-      const refused = (result?.notCreated as Record<string, { type?: unknown }> | undefined)?.[key]
-      if (created === undefined && typeof refused?.type === 'string' && refused.type) return null
+      const refused = (result?.notCreated as Record<string, { type?: unknown; description?: unknown }> | undefined)?.[key]
+      if (created === undefined && typeof refused?.type === 'string' && refused.type) {
+        if (method === 'EmailSubmission/set') advice ??= submissionAdvice(refused.type, refused.description)
+        return null
+      }
       if (refused !== undefined || typeof created?.id !== 'string' || !isSafePathToken(created.id)) throw uncertain
       return created.id
     }
+    return { createdId, refusal: () => advice }
   }
 
   async sendDraft(input: {
@@ -1403,7 +1427,7 @@ export class JmapClient {
       accountId: session.accountId,
       create: { d0: buildEmailCreate(clean, input.draftsMailboxId, { $draft: true, $seen: true }) },
     }
-    const createdId = await this.submit([
+    const { createdId, refusal } = await this.submit([
       ['Email/set', setArgs, 's0'],
       [
         'EmailSubmission/set',
@@ -1438,7 +1462,7 @@ export class JmapClient {
     if (!draftId) throw new SendFailedError('The message was not sent.', input.replaceId ?? null)
     if (input.replaceId && input.replaceId !== draftId) await this.destroyEmails([input.replaceId]).catch(() => undefined)
     if (!submissionId) {
-      throw new SendFailedError('The message was not sent. It is saved in Drafts.', draftId)
+      throw new SendFailedError(refusal() ?? 'The message was not sent. It is saved in Drafts.', draftId)
     }
     return { emailId: draftId, submissionId, sendAt }
   }
@@ -1540,7 +1564,7 @@ export class JmapClient {
     if (!mainRcpt.length) {
       calls.push(['Email/set', { accountId: session.accountId, update: { '#m0': moveToSent } }, 'm1'])
     }
-    const createdId = await this.submit(calls, input.replaceId)
+    const { createdId, refusal } = await this.submit(calls, input.replaceId)
     const emailId = createdId('Email/import', 'i0', 'm0')
     const copyEmailIds = copies.map((_copy, index) => createdId('Email/import', 'i0', `c${index}`))
     const submissionIds = Object.keys(create).map((key) => createdId('EmailSubmission/set', 'u0', key))
@@ -1560,7 +1584,7 @@ export class JmapClient {
         if (!createdSubmissions.every((id) => Object.hasOwn(updated, id))) throw new SendFailedError(GROUP_MAYBE_SENT_MESSAGE, null)
       }
       if (createdEmails.length) await this.destroyEmails(createdEmails).catch(() => undefined)
-      throw new SendFailedError('The message was not sent.', input.replaceId ?? null)
+      throw new SendFailedError(refusal() ?? 'The message was not sent.', input.replaceId ?? null)
     }
     if (input.replaceId && input.replaceId !== emailId) await this.destroyEmails([input.replaceId]).catch(() => undefined)
     return {

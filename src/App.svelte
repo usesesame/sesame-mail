@@ -22,7 +22,6 @@
     withDemoMailboxIds,
     createDemoAliases,
     createDemoAppPasswords,
-    createDemoDomains,
     createDemoMessages,
     createDemoScheduled,
     createDemoStorage,
@@ -256,7 +255,7 @@
   let mailDialog = $state<MailDialog | null>(null)
   let moreOpen = $state(false)
   let aliases = $state<MailAlias[]>(isDemoMode ? createDemoAliases() : [])
-  let domains = $state<MailCustomDomain[]>(isDemoMode ? createDemoDomains() : [])
+  let domains = $state.raw<MailCustomDomain[]>([])
   let appPasswords = $state<MailAppPassword[]>(isDemoMode ? createDemoAppPasswords() : [])
   let selectedId = $state<string>(isDemoMode ? 'msg-shipment-1' : '')
   let searchQuery = $state('')
@@ -269,7 +268,6 @@
   let listDragging = $state(false)
   let newAliasLocalPart = $state('')
   let newAliasNote = $state('')
-  let newDomainName = $state('')
   let newPasswordLabel = $state('')
   let keyPassphrase = $state('')
   let privateKeyInput = $state('')
@@ -1931,35 +1929,6 @@
     newAliasLocalPart = ''
     newAliasNote = ''
     notices.show(`Created preview alias ${created.address}.`)
-  }
-
-  async function handleAddDomain(event: SubmitEvent): Promise<void> {
-    event.preventDefault()
-    const clean = newDomainName.trim().toLowerCase()
-    if (!clean || !clean.includes('.')) return
-    if (accountApi) {
-      const gen = guard.snapshot()
-      try {
-        const created = await accountApi.claimDomain(clean)
-        if (!guard.isCurrent(gen)) return
-        domains = [created, ...domains]
-        newDomainName = ''
-        notices.show(`Added TXT record challenge for ${clean}.`)
-      } catch (err) {
-        if (!guard.isCurrent(gen)) return
-        notices.showError(err instanceof Error ? err.message : 'Unable to claim domain.')
-      }
-      return
-    }
-    const created: MailCustomDomain = {
-      id: `dom-${randomHex(6)}`,
-      domain: clean,
-      status: 'pending_dns',
-      verificationToken: `sesame-verify=preview-${randomHex(8)}`,
-    }
-    domains = [created, ...domains]
-    newDomainName = ''
-    notices.show(`Added preview TXT record for ${clean}.`)
   }
 
   async function handleCreateAppPassword(event: SubmitEvent): Promise<void> {
@@ -3634,28 +3603,21 @@
                 </form>
               </div>
 
-              <h3 class="section-label">Custom domains</h3>
-              <div class="surface-list">
-                {#each domains as domain (domain.id)}
-                  <div class="list-row">
-                    <div>
-                      <div class="row-code">{domain.domain}</div>
-                      {#if domain.status === 'verified'}
-                        <p class="row-note">Verified</p>
-                      {:else}
-                        <p class="row-note">Add this TXT record to your DNS:</p>
-                        <p class="row-code row-wrap">{domain.verificationToken}</p>
-                      {/if}
+              {#if domains.length > 0}
+                <h3 class="section-label">Custom domains</h3>
+                <div class="surface-list">
+                  {#each domains as domain (domain.id)}
+                    <div class="list-row">
+                      <div>
+                        <div class="row-code row-wrap">{domain.domain}</div>
+                        <p class="row-note">
+                          {domain.status === 'verified' ? 'Ownership verified' : domain.status === 'suspended' ? 'Suspended' : 'Ownership unverified'}
+                        </p>
+                      </div>
                     </div>
-                  </div>
-                {:else}
-                  <p class="list-empty">No custom domains.</p>
-                {/each}
-                <form class="inline-form" onsubmit={(e) => void handleAddDomain(e)}>
-                  <input type="text" bind:value={newDomainName} placeholder="example.test" aria-label="Custom domain" required />
-                  <button type="submit" class="secondary-button">Add domain</button>
-                </form>
-              </div>
+                  {/each}
+                </div>
+              {/if}
             {:else if settingsSection === 'encryption'}
               <h2 class="settings-title">Encryption</h2>
               <div class="surface-list">

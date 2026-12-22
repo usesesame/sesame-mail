@@ -3223,6 +3223,38 @@ describe('Work overtaken by a lock, and state kept across refreshes', () => {
 })
 
 describe.each(['plain', 'encrypted'])('%s submission result', (mode) => {
+  it.each([
+    ['Outbound mail is temporarily paused for this mailbox', 'Sending paused. Ask for a review in Help.', 'MAIL-FROM'],
+    ['Outbound mail is temporarily paused for this mailbox', 'Sending paused. Ask for a review in Help.', 'DATA'],
+    ['Limit of 1 external recipients in 60 minutes. Try later or ask Support for a higher limit.', '1 external recipient in 60 minutes'],
+    ['Limit of 15 external recipients in 60 minutes. Try later or ask Support for a higher limit.', '15 external recipients in 60 minutes'],
+    ['Limit of 150 external recipients in 24 hours. Try later or ask Support for a higher limit.', '150 external recipients in 24 hours'],
+    ['Sending paused. This message exceeds the limit of 30 external recipients in 60 minutes. Contact Support for review.', 'Sending paused'],
+    ['Verify your email address in Account before sending outside Sesame.', 'Verify your email'],
+    ['Limit of 50 external recipients in 24 hours. Visit an unknown site.', 'The message was not sent.'],
+  ])('handles a refused submission %# with %s', async (reason, expected, stage = 'DATA') => {
+    const { client } = fakeEngine({
+      api: (methods) => defaultApi(methods).map((response) => {
+        const [name, , tag] = response as Call
+        if (name !== 'EmailSubmission/set') return response
+        const key = mode === 'plain' ? 'sub0' : 'sm'
+        const refusal = stage === 'MAIL-FROM'
+          ? { type: 'forbiddenMailFrom', description: `Server rejected MAIL-FROM: 550 5.7.1 ${reason}` }
+          : { type: 'forbiddenToSend', description: `Server rejected DATA: 550 5.7.1 ${reason}` }
+        return [name, { notCreated: { [key]: refusal } }, tag]
+      }),
+    })
+    const target = { draftsMailboxId: 'drafts', sentMailboxId: 'sent', replaceId: 'original' }
+    const send = mode === 'plain'
+      ? client.sendDraft({ ...target, message: { from: { name: '', email: OWN }, to: [LENA], cc: [], bcc: [], subject: 'Plans', html: '', text: 'Hello', attachments: [] } })
+      : client.sendEncryptedGroup({ ...target, from: OWN, main: { raw: 'fictional', rcptTo: [LENA] }, copies: [] })
+    await expect(send).rejects.toMatchObject({ message: expect.stringContaining(expected), draftId: expect.any(String) })
+    if (reason.endsWith('ask Support for a higher limit.')) {
+      await expect(send).rejects.toThrow('ask for more in Help.')
+    }
+    await expect(send).rejects.not.toThrow('unknown site')
+  })
+
   it.each(['lost', 'missing', 'invalid', 'conflicting', 'duplicate', 'mismatched'])('keeps the original draft on a %s response', async (fault) => {
     const { client, calls } = fakeEngine({
       api: (methods) => {
