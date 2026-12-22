@@ -90,6 +90,43 @@ afterEach(() => {
 })
 
 describe('conversations', () => {
+  it('returns from an older message to the row for its conversation', async () => {
+    server.messages = [mail('first', 'mb-in', 1, { threadId: 'plan' }), mail('latest', 'mb-in', 2, { threadId: 'plan' })]
+    await signIn('latest')
+    await fireEvent.click(row('latest')!)
+    await fireEvent.click(await within(pane()).findByText('Preview first'))
+    await fireEvent.click(pane().querySelector('.back-button')!)
+    await waitFor(() => expect(document.activeElement === row('latest')).toBe(true))
+    expect(row('latest')?.getAttribute('aria-current')).toBe('true')
+  })
+
+  it('resets the reader and closes stale actions when switching messages', async () => {
+    server.messages = [mail('first', 'mb-in', 1), mail('latest', 'mb-in', 2)]
+    await signIn('latest')
+    await fireEvent.click(within(pane()).getByRole('button', { name: 'More actions' }))
+    pane().scrollTop = 500
+    await fireEvent.click(row('first')!)
+    expect(pane().scrollTop).toBe(0)
+    expect(pane().querySelector('[role="menu"]')).toBeNull()
+    await fireEvent.click(within(pane()).getByRole('button', { name: 'Reply' }))
+    await waitFor(() => expect(document.activeElement?.matches('.inline-reply .editor')).toBe(true))
+  })
+
+  it('distinguishes older mail from mail received today and labels a blank subject', async () => {
+    const today = new Date()
+    const older = new Date(today)
+    older.setDate(today.getDate() - 3)
+    server.messages = [
+      mail('new', 'mb-in', 2, { receivedAt: today.toISOString() }),
+      mail('old', 'mb-in', 1, { receivedAt: older.toISOString(), subject: '' }),
+    ]
+    await signIn('new')
+    expect(row('new')?.querySelector('.message-time')?.textContent).toBe(today.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }))
+    expect(row('old')?.querySelector('.message-time')?.textContent).toBe(older.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: older.getFullYear() === today.getFullYear() ? undefined : 'numeric' }))
+    await fireEvent.click(row('old')!)
+    expect(pane().querySelector('h2')?.textContent).toBe('No subject')
+  })
+
   it('shows one row per conversation and leaves out its Trash copy', async () => {
     server.messages = [
       mail('a1', 'mb-in', 1, { threadId: 't-plan', keywords: {} }),
@@ -117,6 +154,26 @@ describe('conversations', () => {
 describe('bulk actions', () => {
   beforeEach(() => {
     server.messages = [mail('m1', 'mb-in', 4), mail('m2', 'mb-in', 3), mail('m3', 'mb-in', 2), mail('m4', 'mb-in', 1)]
+  })
+
+  it.each(['clear', 'uncheck', 'search'])('starts a new Shift selection after %s', async (action) => {
+    await signIn('m1')
+    await fireEvent.click(check('m1'))
+    if (action === 'clear') {
+      await fireEvent.click(screen.getByRole('button', { name: 'Clear selection' }))
+      expect(document.activeElement).toBe(check('m1'))
+    } else if (action === 'uncheck') {
+      await fireEvent.click(check('m1'))
+    } else {
+      const search = screen.getByRole('searchbox', { name: 'Search mail' })
+      await fireEvent.input(search, { target: { value: 'm3' } })
+      expect(screen.queryByRole('toolbar', { name: 'Selected conversations' })).toBeNull()
+      await fireEvent.input(search, { target: { value: '' } })
+    }
+    await fireEvent.click(check('m4'), { shiftKey: true })
+    expect(screen.getByText('1 selected')).toBeTruthy()
+    expect(check('m1').checked).toBe(false)
+    expect(check('m4').checked).toBe(true)
   })
 
   it('selects a range with shift, archives only those, creates Archive and undoes the move', async () => {
@@ -309,6 +366,26 @@ describe('reply all and forward', () => {
 })
 
 describe('keyboard shortcuts', () => {
+  it('reveals the next conversation after scrolling away from the selection', async () => {
+    const height = vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(300)
+    const bounds = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 320, 87))
+    try {
+      server.messages = Array.from({ length: 36 }, (_, i) => mail(`item${i}`, 'mb-in', 36 - i))
+      await signIn('item0')
+      const list = document.querySelector<HTMLElement>('.message-list')!
+      list.scrollTop = 2400
+      await fireEvent.scroll(list)
+      expect(row('item1')).toBeNull()
+      await fireEvent.keyDown(document.body, { key: 'j' })
+      await waitFor(() => expect(row('item1')?.getAttribute('aria-current')).toBe('true'))
+      expect(document.activeElement === row('item1')).toBe(true)
+      expect(list.scrollTop).toBeLessThanOrEqual(90)
+    } finally {
+      bounds.mockRestore()
+      height.mockRestore()
+    }
+  })
+
   it('moves, archives and opens help, and does nothing while typing or in a dialog', async () => {
     server.mailboxes!.push({ id: 'mb-arch', name: 'Archive', role: 'archive' })
     server.messages = [mail('k1', 'mb-in', 3), mail('k2', 'mb-in', 2), mail('k3', 'mb-in', 1)]

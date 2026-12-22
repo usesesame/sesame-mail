@@ -29,6 +29,13 @@
   const range = $derived(visibleRange({ scrollTop, viewport: height, pitch, count: items.length }))
   const shown = $derived(items.slice(range.start, range.end))
 
+  export function reveal(index: number): void {
+    if (!viewport?.clientHeight || !pitch || index < 0 || index >= items.length) return
+    if (index >= range.start && index < range.end) return
+    viewport.scrollTop = index * pitch
+    scrollTop = viewport.scrollTop
+  }
+
   $effect(() => {
     if (resetKey === lastKey) return
     lastKey = resetKey
@@ -41,7 +48,7 @@
     const element = viewport
     if (!element) return
     const measure = () => {
-      height = element.clientHeight
+      if (element.clientHeight > 0) height = element.clientHeight
     }
     measure()
     if (typeof ResizeObserver === 'undefined') return
@@ -54,7 +61,7 @@
     void shown
     if (pitch > 0 || !viewport) return
     const first = viewport.querySelector<HTMLElement>('[data-row]')
-    const measured = first?.offsetHeight ?? 0
+    const measured = first?.getBoundingClientRect().height ?? 0
     if (measured > 0) pitch = measured + GAP
   })
 
@@ -70,7 +77,12 @@
   {#if items.length === 0}
     {@render empty?.()}
   {:else}
-    <div class="message-window" style={`padding-top: ${range.before}px; padding-bottom: ${range.after}px`}>
+    <div
+      class="message-window"
+      style:min-height={pitch > 0 ? `${items.length * pitch - GAP}px` : undefined}
+      style:padding-top={`${range.before}px`}
+      style:padding-bottom={`${range.after}px`}
+    >
       {#each shown as item (item.id)}
         <div data-row>{@render row(item)}</div>
       {/each}

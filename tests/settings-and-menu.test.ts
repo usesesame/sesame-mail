@@ -218,6 +218,16 @@ describe('sending identity', () => {
 })
 
 describe('account menu', () => {
+  it('uses the mailbox name in the sidebar and keeps the full address in the menu', async () => {
+    const address = 'avery.longname@mail-test.example.invalid'
+    const { props } = menuProps({ name: '', address })
+    render(AccountMenu, props)
+    const trigger = screen.getByRole('button', { name: 'Account menu for ' + address })
+    expect(within(trigger).getByText('avery.longname')).toBeTruthy()
+    await fireEvent.click(trigger)
+    expect(screen.getByText(address)).toBeTruthy()
+  })
+
   it('opens from the trigger and lists settings, account, theme, help and sign out', async () => {
     const { props } = menuProps()
     render(AccountMenu, { props })
@@ -227,7 +237,7 @@ describe('account menu', () => {
     expect(trigger.getAttribute('aria-expanded')).toBe('true')
     expect(screen.getByText('mira@mail.example.test')).toBeTruthy()
     expect(screen.getByText('2.1 GB of 15 GB used')).toBeTruthy()
-    const manage = screen.getByRole('menuitem', { name: 'Manage your Sesame account' })
+    const manage = screen.getByRole('menuitem', { name: 'Manage account' })
     expect(manage.getAttribute('href')).toBe('https://account.example.test/account')
     expect(manage.getAttribute('target')).toBe('_blank')
     expect(manage.getAttribute('rel')).toContain('noopener')
@@ -248,7 +258,7 @@ describe('account menu', () => {
     const settings = screen.getByRole('menuitem', { name: 'Settings' })
     expect(document.activeElement).toBe(settings)
     await fireEvent.keyDown(settings, { key: 'ArrowDown' })
-    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Manage your Sesame account' }))
+    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Manage account' }))
     await fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'End' })
     expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Sign out' }))
     await fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'ArrowDown' })
@@ -307,7 +317,7 @@ describe('account menu', () => {
     const { props } = menuProps({ links: null, onSignOut: undefined, name: '' })
     render(AccountMenu, { props })
     await fireEvent.click(screen.getByRole('button', { name: 'Account menu for mira@mail.example.test' }))
-    expect(screen.queryByRole('menuitem', { name: 'Manage your Sesame account' })).toBeNull()
+    expect(screen.queryByRole('menuitem', { name: 'Manage account' })).toBeNull()
     expect(screen.queryByRole('menuitem', { name: 'Help' })).toBeNull()
     expect(screen.queryByRole('menuitem', { name: 'Sign out' })).toBeNull()
   })
@@ -403,7 +413,7 @@ describe('mail app settings', () => {
     const trigger = screen.getAllByRole('button', { name: /Account menu/ })[0]
     await fireEvent.click(trigger)
     expect(screen.queryByRole('menuitem', { name: 'Sign out' })).toBeNull()
-    expect(screen.queryByRole('menuitem', { name: 'Manage your Sesame account' })).toBeNull()
+    expect(screen.queryByRole('menuitem', { name: 'Manage account' })).toBeNull()
   })
 
   it('opens a message on its own screen and goes back to the list', async () => {

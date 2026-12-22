@@ -4,7 +4,7 @@ import type { ScheduledSend } from './jmap'
 import type { PinApi } from './keyPins'
 import type { JmapMailboxRecord } from './mailboxes'
 import type { WkdResult } from './wkd'
-import type { MailAlias, MailAppPassword, MailCustomDomain, MailMessage, StorageSnapshot } from './types'
+import type { MailAlias, MailAppPassword, MailMessage, StorageSnapshot } from './types'
 
 export const DEMO_ACCOUNT_ADDRESS = 'mira@mail.example.test'
 
@@ -186,17 +186,6 @@ export function createDemoAliases(): MailAlias[] {
       note: 'City Transit',
       active: false,
       createdAt: '2026-10-03T08:12:00Z',
-    },
-  ]
-}
-
-export function createDemoDomains(): MailCustomDomain[] {
-  return [
-    {
-      id: 'dom-1',
-      domain: 'mira-studio.example.test',
-      status: 'verified',
-      verificationToken: 'sesame-verify=demo-verified-token',
     },
   ]
 }

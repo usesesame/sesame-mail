@@ -22,7 +22,6 @@
     withDemoMailboxIds,
     createDemoAliases,
     createDemoAppPasswords,
-    createDemoDomains,
     createDemoMessages,
     createDemoScheduled,
     createDemoStorage,
@@ -256,7 +255,7 @@
   let mailDialog = $state<MailDialog | null>(null)
   let moreOpen = $state(false)
   let aliases = $state<MailAlias[]>(isDemoMode ? createDemoAliases() : [])
-  let domains = $state<MailCustomDomain[]>(isDemoMode ? createDemoDomains() : [])
+  let domains = $state.raw<MailCustomDomain[]>([])
   let appPasswords = $state<MailAppPassword[]>(isDemoMode ? createDemoAppPasswords() : [])
   let selectedId = $state<string>(isDemoMode ? 'msg-shipment-1' : '')
   let searchQuery = $state('')
@@ -269,7 +268,6 @@
   let listDragging = $state(false)
   let newAliasLocalPart = $state('')
   let newAliasNote = $state('')
-  let newDomainName = $state('')
   let newPasswordLabel = $state('')
   let keyPassphrase = $state('')
   let privateKeyInput = $state('')
@@ -627,10 +625,18 @@
     viewHeadingEl?.focus()
   }
 
+  let messageList = $state<{ reveal: (index: number) => void }>()
+
+  async function focusSelectedRow(): Promise<void> {
+    await tick()
+    messageList?.reveal(rowIndex())
+    await focusAfterRender('.message-row[aria-current="true"]')
+  }
+
   function closeMessage(): void {
-    const id = selectedId
     messageOpen = false
-    void focusAfterRender(`[data-message-id="${CSS.escape(id)}"]`)
+    moreOpen = false
+    void focusSelectedRow()
   }
 
   function closeSettingsSection(): void {
@@ -643,7 +649,7 @@
   }
 
   function openFolder(folder: SmartView | 'scheduled', aliasId = ''): void {
-    checked = new Set()
+    clearChecks()
     activeView = folder
     activeAliasId = folder === 'alias' ? aliasId : ''
     messageOpen = false
@@ -651,7 +657,7 @@
   }
 
   function openMailFolder(folderId: string): void {
-    checked = new Set()
+    clearChecks()
     activeView = 'folder'
     activeFolderId = folderId
     activeAliasId = ''
@@ -875,6 +881,15 @@
     return filteredMessages[0] ?? null
   })
 
+  const readingId = $derived(selectedMessage?.id)
+  let readingPane = $state<HTMLElement>()
+
+  $effect(() => {
+    void readingId
+    moreOpen = false
+    if (readingPane) readingPane.scrollTop = 0
+  })
+
   const selectedStarred = $derived(selectedMessage?.keywords?.includes('$flagged') ?? false)
 
   function hiddenFolder(message: MailMessage): boolean {
@@ -1061,16 +1076,24 @@
     return currentFolder ? folderLabel(currentFolder) : 'Inbox'
   }
 
-  function formatTime(iso: string): string {
+  let today = $state(new Date())
+
+  $effect(() => {
+    const midnight = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1)
+    const timer = window.setTimeout(() => { today = new Date() }, midnight.getTime() - Date.now())
+    return () => window.clearTimeout(timer)
+  })
+
+  function formatTime(iso: string, full = false): string {
     const parsed = new Date(iso)
     if (Number.isNaN(parsed.getTime())) return iso
-    return parsed.toISOString().slice(11, 16)
-  }
-
-  function initials(name: string): string {
-    const words = name.trim().split(/\s+/).filter(Boolean)
-    if (words.length >= 2) return `${words[0][0]}${words[1][0]}`.toUpperCase()
-    return (words[0]?.slice(0, 2) || 'SM').toUpperCase()
+    if (full) return parsed.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+    if (parsed.toDateString() === today.toDateString()) {
+      return parsed.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+    }
+    return parsed.toLocaleDateString(undefined, {
+      month: 'short', day: 'numeric', year: parsed.getFullYear() === today.getFullYear() ? undefined : 'numeric',
+    })
   }
 
   function oidcConfig(): OidcConfig {
@@ -1277,6 +1300,7 @@
     cancelingScheduled = []
     scheduledLoadSeq += 1
     selectedId = ''
+    clearChecks()
     keySession.close()
     keyFingerprint = ''
     keyPublished = false
@@ -1410,12 +1434,26 @@
     return inFolder.length ? inFolder : [selectedMessage.id]
   }
 
+  function clearChecks(): void {
+    checkAnchor = ''
+    checked = new Set()
+  }
+
+  async function clearSelection(event: MouseEvent): Promise<void> {
+    const first = document.querySelector<HTMLInputElement>('.row-check:checked')
+    clearChecks()
+    if (event.detail !== 0) return
+    await tick()
+    if (first?.isConnected) first.focus()
+    else searchInputEl?.focus()
+  }
+
   function toggleCheck(item: ListRow, event: MouseEvent): void {
     const on = !checked.has(item.id)
     const keys = event.shiftKey && checkAnchor ? rangeIds(listRows.map((entry) => entry.id), checkAnchor, item.id) : [item.id]
     const kept = [...checked].filter((key) => !keys.includes(key))
-    checkAnchor = item.id
     checked = new Set(on ? [...kept, ...keys] : kept)
+    checkAnchor = checked.size ? item.id : ''
   }
 
   function openRow(item: ListRow, event?: MouseEvent): void {
@@ -1438,7 +1476,7 @@
   }
 
   function settleMove(result: MoveResult, title: string): void {
-    checked = new Set()
+    clearChecks()
     if (result.failed.length) notices.showError(`${plural(result.failed.length, 'message', 'messages')} could not be moved.`)
     if (!result.moved.length) return
     notices.show(title, {
@@ -1505,7 +1543,7 @@
       const result = await actions.destroyForever(current.ids)
       if (!guard.isCurrent(gen)) return
       mailDialog = null
-      checked = new Set()
+      clearChecks()
       leaveMessage(result.destroyed, openId)
       if (result.failed.length) notices.showError(`${plural(result.failed.length, 'message', 'messages')} could not be deleted.`)
       else notices.show(result.destroyed.length === 1 ? 'Deleted forever.' : `${result.destroyed.length} messages deleted forever.`)
@@ -1768,7 +1806,7 @@
       replyTo(message)
       return
     }
-    drafts.openReply(message, replyFrom(message), { to: recipients.to, cc: recipients.cc })
+    replyTo(message, { to: recipients.to, cc: recipients.cc })
     if (recipients.dropped) notices.showError(`Reply all is limited to 50 recipients. ${plural(recipients.dropped, 'address was', 'addresses were')} left out.`)
   }
 
@@ -1790,7 +1828,7 @@
     const index = rowIndex()
     const next = listRows[Math.min(listRows.length - 1, Math.max(0, index < 0 ? 0 : index + delta))]
     selectedId = next.row.latest.id
-    void focusAfterRender(`[data-message-id="${CSS.escape(next.row.latest.id)}"]`)
+    void focusSelectedRow()
   }
 
   function runShortcut(shortcut: Shortcut): void {
@@ -1891,35 +1929,6 @@
     newAliasLocalPart = ''
     newAliasNote = ''
     notices.show(`Created preview alias ${created.address}.`)
-  }
-
-  async function handleAddDomain(event: SubmitEvent): Promise<void> {
-    event.preventDefault()
-    const clean = newDomainName.trim().toLowerCase()
-    if (!clean || !clean.includes('.')) return
-    if (accountApi) {
-      const gen = guard.snapshot()
-      try {
-        const created = await accountApi.claimDomain(clean)
-        if (!guard.isCurrent(gen)) return
-        domains = [created, ...domains]
-        newDomainName = ''
-        notices.show(`Added TXT record challenge for ${clean}.`)
-      } catch (err) {
-        if (!guard.isCurrent(gen)) return
-        notices.showError(err instanceof Error ? err.message : 'Unable to claim domain.')
-      }
-      return
-    }
-    const created: MailCustomDomain = {
-      id: `dom-${randomHex(6)}`,
-      domain: clean,
-      status: 'pending_dns',
-      verificationToken: `sesame-verify=preview-${randomHex(8)}`,
-    }
-    domains = [created, ...domains]
-    newDomainName = ''
-    notices.show(`Added preview TXT record for ${clean}.`)
   }
 
   async function handleCreateAppPassword(event: SubmitEvent): Promise<void> {
@@ -2335,13 +2344,14 @@
     return aliasFrom && fromOptions.includes(aliasFrom) ? aliasFrom : accountAddress || fromOptions[0] || ''
   }
 
-  function replyTo(message: MailMessage): void {
-    drafts.openReply(message, replyFrom(message))
+  function replyTo(message: MailMessage, recipients?: { to: string[]; cc: string[] }): void {
+    const draft = drafts.openReply(message, replyFrom(message), recipients)
+    void focusAfterRender(`[data-composer="${CSS.escape(draft.key)}"] .editor`)
   }
 
   onMount(() => {
     function onBeforeUnload(event: BeforeUnloadEvent): void {
-      if (!drafts.hasPendingSends) return
+      if (!drafts.hasPendingSends && !drafts.hasUnsavedAttachments) return
       event.preventDefault()
     }
     window.addEventListener('beforeunload', onBeforeUnload)
@@ -2878,6 +2888,7 @@
           class="mail-layout"
           class:message-open={messageOpen && selectedMessage}
           class:dragging={listDragging}
+          class:selecting={checked.size > 0}
           style={`--list-width: ${preferences.listWidth}px`}
           aria-label="Messages"
         >
@@ -2891,6 +2902,7 @@
                 bind:this={searchInputEl}
                 type="search"
                 bind:value={searchQuery}
+                oninput={clearChecks}
                 placeholder="Search mail"
                 aria-label="Search mail"
               />
@@ -2905,7 +2917,7 @@
               {@const inJunk = isJunkView(checkedIds('folder'))}
               <div class="bulk-bar" role="toolbar" aria-label="Selected conversations">
                 <span class="bulk-count">{checked.size} selected</span>
-                <button type="button" class="icon-button" title="Clear selection" aria-label="Clear selection" onclick={() => (checked = new Set())}>
+                <button type="button" class="icon-button" title="Clear selection" aria-label="Clear selection" onclick={clearSelection}>
                   {@render actionIcon('close')}
                 </button>
                 <div class="toolbar">
@@ -2938,6 +2950,7 @@
             {/if}
 
             <MessageList
+              bind:this={messageList}
               items={listRows}
               hasMore={folderHasMore}
               resetKey={`${activeView}:${currentFolderId}:${activeAliasId}:${searchQuery}`}
@@ -2945,32 +2958,33 @@
             >
               {#snippet row(item: ListRow)}
                 {@const msg = item.row.latest}
-                <div class="message-item" class:checked={checked.has(item.id)}>
-                  <input
-                    type="checkbox"
-                    class="row-check"
-                    aria-label={`Select ${msg.subject || 'No subject'}`}
-                    checked={checked.has(item.id)}
-                    onclick={(event) => toggleCheck(item, event)}
-                  />
+                {@const current = selectedMessage && item.row.ids.includes(selectedMessage.id)}
+                <div class="message-item">
+                  <label class="row-selector">
+                    <input
+                      type="checkbox"
+                      class="row-check"
+                      aria-label={`Select ${msg.subject || 'No subject'}`}
+                      checked={checked.has(item.id)}
+                      onclick={(event) => toggleCheck(item, event)}
+                    />
+                  </label>
                   <button
                     type="button"
                     class="message-row"
                     data-message-id={msg.id}
-                    class:selected={selectedMessage ? item.row.ids.includes(selectedMessage.id) : false}
+                    class:selected={current}
+                    aria-current={current ? 'true' : undefined}
                     class:unread={item.row.unread > 0}
                     onclick={(event) => openRow(item, event)}
                   >
                     <div class="message-row-top">
-                      {#if item.row.unread > 0}
-                        <span class="unread-dot" aria-label="Unread"></span>
-                      {/if}
                       <span class="message-sender">
                         {#if msg.mailbox === 'drafts'}
                           <span class="draft-mark">Draft</span>
                           {msg.to.map((r) => r.email).join(', ') || 'No recipients'}
                         {:else}
-                          {msg.from.name}
+                          {msg.from.name || msg.from.email}
                         {/if}
                       </span>
                       {#if item.row.count > 1}
@@ -2979,7 +2993,10 @@
                       {#if item.row.flagged}
                         <span class="row-star" aria-label="Starred">{@render actionIcon('starred')}</span>
                       {/if}
-                      <span class="message-time">{formatTime(msg.receivedAt)}</span>
+                      {#if item.row.unread > 0}
+                        <span class="unread-dot" aria-label="Unread"></span>
+                      {/if}
+                      <time class="message-time" datetime={msg.receivedAt} title={formatTime(msg.receivedAt, true)}>{formatTime(msg.receivedAt)}</time>
                     </div>
                     <div class="message-subject">{msg.subject || 'No subject'}</div>
                     <div class="message-preview">{msg.preview}</div>
@@ -3008,22 +3025,21 @@
             onpointerdown={splitterPointerdown}
           ></div>
 
-          <article class="reading-pane">
+          <article class="reading-pane" bind:this={readingPane}>
             {#if selectedMessage}
-              <button type="button" class="back-button" onclick={closeMessage}>
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="m15 18-6-6 6-6" />
-                </svg>
-                {viewTitle(activeView)}
-              </button>
               <div class="reading-head">
-                <h2>{selectedMessage.subject}</h2>
                 <div class="toolbar">
-                  <button type="button" class="icon-button" title="Reply" aria-label="Reply" onclick={() => replyTo(selectedMessage)}>
+                  <button type="button" class="back-button" aria-label={searching ? 'Back to search' : `Back to ${viewTitle(activeView)}`} onclick={closeMessage}>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M20 12H4m7 7-7-7 7-7" />
+                    </svg>
+                  </button>
+                  <button type="button" class="icon-button reply-action" title="Reply" aria-label="Reply" onclick={() => replyTo(selectedMessage)}>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <polyline points="9 17 4 12 9 7" />
                       <path d="M20 18v-2a4 4 0 0 0-4-4H4" />
                     </svg>
+                    <span>Reply</span>
                   </button>
                   <button type="button" class="icon-button" title="Reply all" aria-label="Reply all" onclick={() => replyAllTo(selectedMessage)}>
                     {@render actionIcon('replyAll')}
@@ -3031,7 +3047,7 @@
                   <button type="button" class="icon-button" title="Forward" aria-label="Forward" onclick={() => forward(selectedMessage)}>
                     {@render actionIcon('forward')}
                   </button>
-                  <button type="button" class="icon-button" title="Archive" aria-label="Archive" onclick={() => void archive(openIds('folder'))}>
+                  <button type="button" class="icon-button archive-action" title="Archive" aria-label="Archive" onclick={() => void archive(openIds('folder'))}>
                     {@render actionIcon('archive')}
                   </button>
                   <button
@@ -3086,6 +3102,7 @@
                 </div>
               </div>
 
+              <h2 class="reading-subject">{selectedMessage.subject || 'No subject'}</h2>
               {#if threadMessages.length > 1}
                 <ol class="thread-list" aria-label="Conversation">
                   {#each threadMessages as item (item.id)}
@@ -3099,7 +3116,7 @@
                       >
                         <span class="thread-from">{item.from.name || item.from.email}</span>
                         <span class="thread-preview">{item.preview}</span>
-                        <span class="thread-time">{formatTime(item.receivedAt)}</span>
+                        <time class="thread-time" datetime={item.receivedAt} title={formatTime(item.receivedAt, true)}>{formatTime(item.receivedAt)}</time>
                       </button>
                     </li>
                   {/each}
@@ -3107,12 +3124,13 @@
               {/if}
 
               <div class="reading-meta">
-                <div class="avatar">{initials(selectedMessage.from.name)}</div>
                 <div class="meta-lines">
                   <div class="meta-row">
                     <div class="meta-from">
-                      <strong>{selectedMessage.from.name}</strong>
-                      <span>{selectedMessage.from.email}</span>
+                      <strong>{selectedMessage.from.name || selectedMessage.from.email}</strong>
+                      {#if selectedMessage.from.name && selectedMessage.from.name !== selectedMessage.from.email}
+                        <span>{selectedMessage.from.email}</span>
+                      {/if}
                     </div>
                     <div class="meta-right">
                       {#if selectedMessage.security.encrypted && selectedMessage.security.decrypted}
@@ -3129,7 +3147,7 @@
                           </svg>
                         </button>
                       {/if}
-                      <span>{formatTime(selectedMessage.receivedAt)}</span>
+                      <time datetime={selectedMessage.receivedAt}>{formatTime(selectedMessage.receivedAt, true)}</time>
                     </div>
                   </div>
 
@@ -3283,16 +3301,6 @@
                     sendLater={sendCaps.futureRelease}
                     sendLaterLimitSeconds={sendCaps.sendLaterLimitSeconds}
                   />
-                </div>
-              {:else if selectedMessage.mailbox !== 'sent'}
-                <div class="reply-bar">
-                  <button type="button" class="secondary-button" onclick={() => replyTo(selectedMessage)}>
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <polyline points="9 17 4 12 9 7" />
-                      <path d="M20 18v-2a4 4 0 0 0-4-4H4" />
-                    </svg>
-                    Reply
-                  </button>
                 </div>
               {/if}
             {:else}
@@ -3595,28 +3603,21 @@
                 </form>
               </div>
 
-              <h3 class="section-label">Custom domains</h3>
-              <div class="surface-list">
-                {#each domains as domain (domain.id)}
-                  <div class="list-row">
-                    <div>
-                      <div class="row-code">{domain.domain}</div>
-                      {#if domain.status === 'verified'}
-                        <p class="row-note">Verified</p>
-                      {:else}
-                        <p class="row-note">Add this TXT record to your DNS:</p>
-                        <p class="row-code row-wrap">{domain.verificationToken}</p>
-                      {/if}
+              {#if domains.length > 0}
+                <h3 class="section-label">Custom domains</h3>
+                <div class="surface-list">
+                  {#each domains as domain (domain.id)}
+                    <div class="list-row">
+                      <div>
+                        <div class="row-code row-wrap">{domain.domain}</div>
+                        <p class="row-note">
+                          {domain.status === 'verified' ? 'Ownership verified' : domain.status === 'suspended' ? 'Suspended' : 'Ownership unverified'}
+                        </p>
+                      </div>
                     </div>
-                  </div>
-                {:else}
-                  <p class="list-empty">No custom domains.</p>
-                {/each}
-                <form class="inline-form" onsubmit={(e) => void handleAddDomain(e)}>
-                  <input type="text" bind:value={newDomainName} placeholder="example.test" aria-label="Custom domain" required />
-                  <button type="submit" class="secondary-button">Add domain</button>
-                </form>
-              </div>
+                  {/each}
+                </div>
+              {/if}
             {:else if settingsSection === 'encryption'}
               <h2 class="settings-title">Encryption</h2>
               <div class="surface-list">

@@ -60,6 +60,9 @@ describe('Sesame Mail UI', () => {
     await openSettings()
     await fireEvent.click(screen.getByRole('button', { name: 'Addresses' }))
     expect(screen.getByRole('heading', { name: 'Aliases' })).toBeTruthy()
+    expect(screen.queryByRole('heading', { name: 'Custom domains' })).toBeNull()
+    expect(screen.queryByLabelText('Custom domain')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Add domain' })).toBeNull()
   })
 
   it('keeps remote images out of the DOM until showImages is explicitly enabled', () => {

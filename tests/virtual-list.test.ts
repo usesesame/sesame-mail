@@ -1,6 +1,6 @@
-import { cleanup, render } from '@testing-library/svelte'
+import { cleanup, fireEvent, render } from '@testing-library/svelte'
 import { createRawSnippet } from 'svelte'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import MessageList from '../src/lib/components/MessageList.svelte'
 import { MailStore } from '../src/lib/mailStore'
 import type { MailMessage } from '../src/lib/types'
@@ -35,6 +35,30 @@ describe('message list window', () => {
     expect(end.end).toBe(50_000)
     expect(nearEnd(end, 50_000)).toBe(true)
     expect(nearEnd(middle, 50_000)).toBe(false)
+  })
+
+  it('keeps the measured scroll range while replacing rows and releases it in a smaller folder', async () => {
+    const height = vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(366)
+    const bounds = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 320, 88.25))
+    try {
+      const items = Array.from({ length: 184 }, (_, i) => message(i))
+      const row = createRawSnippet((item: () => { id: string }) => ({ render: () => `<button>${item().id}</button>` }))
+      const { container, rerender } = render(MessageList, { props: { items, row } })
+      const list = container.querySelector<HTMLElement>('.message-list')!
+      const window = container.querySelector<HTMLElement>('.message-window')!
+      const extent = 184 * 91.25 - 3
+      expect(window.style.minHeight).toBe(`${extent}px`)
+      list.scrollTop = extent + 64 - list.clientHeight
+      await fireEvent.scroll(list)
+      expect(window.lastElementChild?.textContent).toBe('m183')
+      expect(window.style.minHeight).toBe(`${extent}px`)
+      await rerender({ items: [items[0]], row, resetKey: 'short' })
+      expect(list.scrollTop).toBe(0)
+      expect(window.style.minHeight).toBe('88.25px')
+    } finally {
+      bounds.mockRestore()
+      height.mockRestore()
+    }
   })
 
   it('renders a folder of 50,000 messages with a bounded number of rows within the time budget', () => {
