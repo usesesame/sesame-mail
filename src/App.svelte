@@ -1335,12 +1335,32 @@
   }
 
   function selectMessage(msg: MailMessage): void {
-    if (msg.mailbox === 'drafts') {
-      if (msg.pgpArmor || msg.pgpBlobId) void openSealedDraft(msg)
-      else drafts.openExisting(msg)
+    if (msg.mailbox === 'drafts') void openDraft(msg)
+    else showMessage(msg)
+  }
+
+  async function openDraft(msg: MailMessage): Promise<void> {
+    if (drafts.visible.some((draft) => draft.serverId === msg.id)) {
+      drafts.openExisting(msg)
       return
     }
-    showMessage(msg)
+    const loaded = await withText(msg)
+    if (!loaded) return
+    if (loaded.mailbox !== 'drafts') return
+    if (loaded.pgpArmor || loaded.pgpBlobId) await openSealedDraft(loaded)
+    else drafts.openExisting(loaded)
+  }
+
+  async function withText(msg: MailMessage): Promise<MailMessage | null> {
+    if (msg.bodyLoaded || msg.pgpArmor || msg.pgpBlobId || !jmapClient) return msg
+    const gen = guard.snapshot()
+    const keyGen = e2eeContext?.gen
+    await workspace.loadBodies([msg.id])
+    if (!guard.isCurrent(gen) || (keyGen !== undefined && e2eeContext?.gen !== keyGen)) return null
+    const loaded = store.get(msg.id)
+    if (loaded?.bodyLoaded) return loaded
+    notices.showError("Couldn't load this message. Try again.")
+    return null
   }
 
   function showMessage(msg: MailMessage): void {
@@ -1803,14 +1823,16 @@
   function replyAllTo(message: MailMessage): void {
     const recipients = replyAllRecipients(message, [...ownAddresses()])
     if (!recipients.to.length && !recipients.cc.length) {
-      replyTo(message)
+      void replyTo(message)
       return
     }
-    replyTo(message, { to: recipients.to, cc: recipients.cc })
+    void replyTo(message, { to: recipients.to, cc: recipients.cc })
     if (recipients.dropped) notices.showError(`Reply all is limited to 50 recipients. ${plural(recipients.dropped, 'address was', 'addresses were')} left out.`)
   }
 
-  function forward(message: MailMessage): void {
+  async function forward(selected: MailMessage): Promise<void> {
+    const message = await withText(selected)
+    if (!message) return
     const files = (message.decryptedAttachments ?? []).flatMap((file) => {
       const bytes = decryptedFiles.get(file.id)
       return bytes ? [{ name: file.name, type: file.type, bytes }] : []
@@ -1868,9 +1890,9 @@
       return markUnread(allIds)
     }
     if (!message || message.mailbox === 'drafts') return
-    if (shortcut === 'reply') return replyTo(message)
+    if (shortcut === 'reply') return void replyTo(message)
     if (shortcut === 'replyAll') return replyAllTo(message)
-    if (shortcut === 'forward') return forward(message)
+    if (shortcut === 'forward') return void forward(message)
   }
 
   async function turnOffAlias(aliasId: string): Promise<void> {
@@ -2344,7 +2366,9 @@
     return aliasFrom && fromOptions.includes(aliasFrom) ? aliasFrom : accountAddress || fromOptions[0] || ''
   }
 
-  function replyTo(message: MailMessage, recipients?: { to: string[]; cc: string[] }): void {
+  async function replyTo(selected: MailMessage, recipients?: { to: string[]; cc: string[] }): Promise<void> {
+    const message = await withText(selected)
+    if (!message || selectedMessage?.id !== message.id) return
     const draft = drafts.openReply(message, replyFrom(message), recipients)
     void focusAfterRender(`[data-composer="${CSS.escape(draft.key)}"] .editor`)
   }

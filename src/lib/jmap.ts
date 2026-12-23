@@ -198,7 +198,7 @@ export interface JmapEmailRecord {
   subject?: string
   preview?: string
   textBody?: Array<{ partId: string }>
-  htmlBody?: Array<{ partId: string }>
+  htmlBody?: Array<{ partId: string; type?: string }>
   attachments?: JmapBodyPart[]
   bodyStructure?: JmapBodyPart
   bodyValues?: Record<string, { value: string }>
@@ -904,7 +904,8 @@ export class JmapClient {
     let pgpArmor: string | undefined
     if (withBody) {
       const textPartId = item.textBody?.[0]?.partId
-      const htmlPartId = item.htmlBody?.[0]?.partId
+      const htmlPart = item.htmlBody?.[0]
+      const htmlPartId = htmlPart?.type?.toLowerCase() === 'text/plain' ? undefined : htmlPart?.partId
       textBody = (textPartId && item.bodyValues?.[textPartId]?.value) || serverPreview
       rawHtml = htmlPartId ? item.bodyValues?.[htmlPartId]?.value : undefined
       const trimmedText = textBody.trim()

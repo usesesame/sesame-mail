@@ -2,8 +2,9 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/sv
 import type * as OpenPGP from 'openpgp'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
+import { DraftManager } from '../src/lib/drafts.svelte'
 import { KeySession } from '../src/lib/keySession'
-import { ACCOUNT_API, ADDRESS, FakeServer, endLiveSession, json, startLiveSession } from './support/liveServer'
+import { ACCOUNT_API, ADDRESS, FakeServer, JMAP, endLiveSession, json, startLiveSession } from './support/liveServer'
 import { openSettings } from './support/ui'
 
 const keys = vi.hoisted(() => ({
@@ -294,4 +295,50 @@ describe('keys in a signed-in mailbox', () => {
     expect(mbox).not.toContain('Gone note')
   })
 
+})
+
+describe('a stored draft with an unlocked key', () => {
+  it.each(['stays unlocked', 'is locked'])('waits for the draft text when the key %s', async (outcome) => {
+    published = FP_A
+    server.messages = [{
+      id: 'm-1', blobId: 'b-1', mailboxIds: { 'mb-drafts': true }, keywords: { $draft: true, $seen: true },
+      from: [{ name: null, email: ADDRESS }], to: [{ name: null, email: 'lena@example.test' }], subject: 'Plans', preview: 'First line',
+      receivedAt: '2026-12-20T10:00:00Z', textBody: [{ partId: '1', type: 'text/plain' }], htmlBody: [{ partId: '1', type: 'text/plain' }],
+      bodyValues: { '1': { value: 'First line\nSecond line' } },
+    }]
+    let release = (): void => undefined
+    const held = new Promise<void>((resolve) => { release = resolve })
+    server.route(`POST ${JMAP}/jmap/api`, async (_url, _init, body) => {
+      const [name, args] = (body as { methodCalls: [string, { fetchTextBodyValues?: boolean }][] }).methodCalls[0]
+      if (name === 'Email/get' && args.fetchTextBodyValues) await held
+      return server.handleJmap(body)
+    })
+    const opened = vi.spyOn(DraftManager.prototype, 'openExisting')
+    const saved = vi.spyOn(DraftManager.prototype, 'flush')
+    await signIn()
+    await openEncryption()
+    await unlockA()
+    await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+    await fireEvent.click(screen.getAllByRole('button', { name: /^Drafts/ })[0])
+    await waitFor(() => expect(document.querySelector('[data-message-id="m-1"]')).toBeTruthy())
+    await fireEvent.click(document.querySelector('[data-message-id="m-1"]') as HTMLElement)
+    if (outcome === 'is locked') {
+      await openEncryption()
+      await fireEvent.click(screen.getByRole('button', { name: 'Lock key' }))
+      await waitFor(() => expect(screen.queryByText('Unlocked')).toBeNull())
+    }
+    expect(opened).not.toHaveBeenCalled()
+    expect(saved).not.toHaveBeenCalled()
+    release()
+    if (outcome === 'is locked') {
+      for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(opened).not.toHaveBeenCalled()
+    } else {
+      await waitFor(() => expect(opened).toHaveBeenCalledTimes(1))
+      expect(opened.mock.calls[0][0].textBody).toBe('First line\nSecond line')
+      expect(document.querySelector('[data-composer]')?.textContent).toContain('Second line')
+    }
+    opened.mockRestore()
+    saved.mockRestore()
+  })
 })

@@ -1,7 +1,9 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
-import { ACCOUNT_API, ADDRESS, FakeServer, ISSUER, endLiveSession, json, startLiveSession } from './support/liveServer'
+import { DraftManager } from '../src/lib/drafts.svelte'
+import { NoticeCenter } from '../src/lib/notices.svelte'
+import { ACCOUNT_API, ADDRESS, FakeServer, ISSUER, JMAP, endLiveSession, json, startLiveSession } from './support/liveServer'
 import { openSettings } from './support/ui'
 
 let server: FakeServer
@@ -102,6 +104,166 @@ describe('signed-in mail', () => {
     expect(message.from).toStrictEqual([{ email }])
     expect(JSON.stringify(message.bodyValues)).toContain('Hello from the team')
     expect(JSON.stringify(message.bodyValues)).not.toContain('Personal signature')
+  })
+
+  describe('messages whose text has not loaded', () => {
+    const text = 'First line\nSecond line\n\nLast <line>'
+    const stored = (mailbox: string): Record<string, unknown> => ({
+      id: 'm-1',
+      blobId: 'b-1',
+      mailboxIds: { [mailbox]: true },
+      keywords: { $seen: true, ...(mailbox === 'mb-drafts' ? { $draft: true } : {}) },
+      from: [{ name: 'Mira Kalne', email: mailbox === 'mb-drafts' ? ADDRESS : 'lena@example.test' }],
+      to: [{ name: null, email: mailbox === 'mb-drafts' ? 'lena@example.test' : ADDRESS }],
+      subject: 'Plans',
+      preview: 'First line',
+      receivedAt: '2026-12-20T10:00:00Z',
+      textBody: [{ partId: '1', type: 'text/plain' }],
+      htmlBody: [{ partId: '1', type: 'text/plain' }],
+      bodyValues: { '1': { value: text } },
+    })
+    const wantsBody = (body: unknown): boolean => {
+      const [name, args] = (body as { methodCalls: [string, { fetchTextBodyValues?: boolean }][] }).methodCalls[0]
+      return name === 'Email/get' && args.fetchTextBodyValues === true
+    }
+
+    function onBody(answer: (reply: () => Promise<Response>) => Promise<Response>): void {
+      server.route(`POST ${JMAP}/jmap/api`, async (_url, _init, body) =>
+        wantsBody(body) ? answer(() => server.handleJmap(body)) : server.handleJmap(body))
+    }
+
+    async function signOut(): Promise<void> {
+      await fireEvent.click(document.querySelector('button[aria-label^="Account menu"]') as HTMLElement)
+      await fireEvent.click(await waitFor(() => screen.getByRole('menuitem', { name: 'Sign out' })))
+      expect(document.querySelector('[data-composer]')).toBeNull()
+    }
+
+    async function clickRow(folder?: RegExp): Promise<void> {
+      if (folder) await fireEvent.click(screen.getAllByRole('button', { name: folder })[0])
+      await waitFor(() => expect(document.querySelector('[data-message-id="m-1"]')).toBeTruthy())
+      await fireEvent.click(document.querySelector('[data-message-id="m-1"]') as HTMLElement)
+    }
+
+    it('opens a stored draft once with all its lines, only after they arrive', async () => {
+      server.messages = [stored('mb-drafts')]
+      let release = (): void => undefined
+      const held = new Promise<void>((resolve) => { release = resolve })
+      onBody(async (reply) => { await held; return reply() })
+      await signIn()
+      await clickRow(/^Drafts/)
+      await clickRow()
+      await settle()
+      expect(document.querySelector('[data-composer]')).toBeNull()
+      expect(emailSetCalls()).toBe(0)
+      release()
+      await waitFor(() => expect(document.querySelectorAll('[data-composer]')).toHaveLength(1))
+      await fireEvent.click(screen.getByRole('button', { name: 'Plain text' }))
+      expect((document.querySelector('[data-composer] textarea') as HTMLTextAreaElement).value).toBe(text)
+      await signOut()
+    })
+
+    it('keeps the stored draft closed and unchanged when its text cannot load', async () => {
+      server.messages = [stored('mb-drafts')]
+      onBody(async () => json({}, 503))
+      await signIn()
+      await clickRow(/^Drafts/)
+      expect(await screen.findByText("Couldn't load this message. Try again.")).toBeTruthy()
+      expect(document.querySelector('[data-composer]')).toBeNull()
+      expect(emailSetCalls()).toBe(0)
+      expect(server.messages).toHaveLength(1)
+      server.overrides.clear()
+      await clickRow()
+      await waitFor(() => expect(document.querySelector('[data-composer]')?.textContent).toContain('Second line'))
+      await signOut()
+    })
+
+    it('does not open a draft that arrives after signing out', async () => {
+      server.messages = [stored('mb-drafts')]
+      let release = (): void => undefined
+      const held = new Promise<void>((resolve) => { release = resolve })
+      onBody(async (reply) => { await held; return reply() })
+      await signIn()
+      await clickRow(/^Drafts/)
+      const opened = vi.spyOn(DraftManager.prototype, 'openExisting')
+      const failed = vi.spyOn(NoticeCenter.prototype, 'showError')
+      await signOut()
+      release()
+      await settle()
+      expect(opened).not.toHaveBeenCalled()
+      expect(failed).not.toHaveBeenCalled()
+      opened.mockRestore()
+      failed.mockRestore()
+    })
+
+    it('drops an early reply when another message is selected first', async () => {
+      server.messages = [stored('mb-in'), { ...stored('mb-in'), id: 'm-2', blobId: 'b-2', subject: 'Other' }]
+      let release = (): void => undefined
+      const held = new Promise<void>((resolve) => { release = resolve })
+      onBody(async (reply) => { await held; return reply() })
+      await signIn()
+      await clickRow()
+      await fireEvent.click(await screen.findByRole('button', { name: 'Reply' }))
+      await fireEvent.click(document.querySelector('[data-message-id="m-2"]') as HTMLElement)
+      release()
+      await waitFor(() => expect(document.querySelector('.reading-body')?.textContent).toContain('Second line'))
+      await clickRow()
+      await settle()
+      expect(document.querySelector('[data-composer]')).toBeNull()
+      await signOut()
+    })
+
+    it('shows a draft that is already open without loading it again', async () => {
+      await signIn()
+      await compose('lena@example.test')
+      await waitFor(() => expect(document.querySelector('.save-state')?.textContent).toBe('Saved'), { timeout: 4000 })
+      await fireEvent.click(screen.getByRole('button', { name: 'Minimise' }))
+      expect(document.querySelector('[data-composer]')).toBeNull()
+      onBody(async () => json({}, 503))
+      const failed = vi.spyOn(NoticeCenter.prototype, 'showError')
+      await fireEvent.click(screen.getAllByRole('button', { name: /^Drafts/ })[0])
+      await waitFor(() => expect(document.querySelector('[data-message-id]')).toBeTruthy())
+      await fireEvent.click(document.querySelector('[data-message-id]') as HTMLElement)
+      await waitFor(() => expect(document.querySelector('[data-composer]')).toBeTruthy())
+      expect(failed).not.toHaveBeenCalled()
+      failed.mockRestore()
+      await signOut()
+    })
+
+    it('does not open a draft moved to Trash while it loads', async () => {
+      server.messages = [stored('mb-drafts')]
+      let release = (): void => undefined
+      const held = new Promise<void>((resolve) => { release = resolve })
+      onBody(async (reply) => { await held; return reply() })
+      await signIn()
+      await clickRow(/^Drafts/)
+      const opened = vi.spyOn(DraftManager.prototype, 'openExisting')
+      await fireEvent.click(screen.getByRole('checkbox', { name: /Plans|Select/ }))
+      await fireEvent.click(screen.getByRole('button', { name: 'Move selected to trash' }))
+      release()
+      await waitFor(() => expect(server.messages[0].mailboxIds).toHaveProperty('mb-trash'))
+      await settle()
+      expect(opened).not.toHaveBeenCalled()
+      opened.mockRestore()
+      await signOut()
+    })
+
+    it.each(['Reply', 'Forward'])('quotes the full text when %s is pressed early', async (name) => {
+      server.messages = [stored('mb-in')]
+      let release = (): void => undefined
+      const held = new Promise<void>((resolve) => { release = resolve })
+      onBody(async (reply) => { await held; return reply() })
+      await signIn()
+      await clickRow()
+      await fireEvent.click(await screen.findByRole('button', { name }))
+      await settle()
+      expect(document.querySelector('[data-composer]')).toBeNull()
+      release()
+      await fireEvent.click(await waitFor(() => screen.getByText('Show quoted text'), { timeout: 4000 }))
+      const quote = document.querySelector('.quote-preview')?.textContent ?? ''
+      expect(quote).toContain(name === 'Reply' ? '> Second line' : '\nSecond line\n')
+      expect(quote).toContain('Last <line>')
+      await signOut()
+    })
   })
 
   it('sends once when Send is pressed twice', async () => {

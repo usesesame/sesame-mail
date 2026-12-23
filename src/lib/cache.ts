@@ -4,7 +4,7 @@ import { decryptBytes, encryptBytes } from './pgp'
 import type { PageState, SyncPersistence, SyncSnapshot, SyncStates } from './sync'
 import type { MailMessage } from './types'
 
-export const CACHE_SCHEMA = 1
+export const CACHE_SCHEMA = 2
 export const SEGMENT_COUNT = 128
 export const BODY_BUDGET_BYTES = 64 * 1024 * 1024
 export const MAX_CACHE_FAILURES = 3
