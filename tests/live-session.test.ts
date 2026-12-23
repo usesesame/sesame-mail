@@ -57,6 +57,55 @@ describe('signed-in mail', () => {
     })
   })
 
+  it.each([
+    { mode: 'rich' }, { mode: 'plain' }, { mode: 'converted' }, { mode: 'missing' },
+    { mode: 'single newline', space: '' },
+    { mode: 'final newline', space: '\n' },
+    { mode: 'blank paragraph', space: '\n\n' },
+    { mode: 'trailing space', space: ' ' },
+  ])('keeps primary details off an alias after editing in the $mode case', async ({ mode, space }) => {
+    const email = 'work@mail.example.test'
+    server.identities[0].textSignature = "Personal signature\nMira's <team> & friends"
+    if (mode !== 'missing') server.identities.push({ id: 'id-2', email, name: '', textSignature: '' })
+    server.route(`GET ${ACCOUNT_API}/v1/mail/mailbox`, () => json({
+      primaryAddress: ADDRESS,
+      aliases: [{ id: 'al-1', address: email, note: 'Work', active: true, createdAt: '2026-12-01T10:00:00Z' }],
+      customDomains: [], planTier: 'free', quotaBytes: 15e9, usedBytes: 1e9,
+    }))
+    await signIn()
+    await compose('lena@example.test')
+    const from = document.querySelector('[data-composer] select') as HTMLSelectElement
+    expect(document.querySelector('[data-composer]')?.textContent).toContain('Personal signature')
+    if (space !== undefined) {
+      await fireEvent.click(screen.getByRole('button', { name: 'Plain text' }))
+      const area = document.querySelector('[data-composer] textarea') as HTMLTextAreaElement
+      await fireEvent.input(area, { target: { value: `Hello from the team\n${area.value}${space}` } })
+    } else {
+      const editor = document.querySelector('[data-composer] [contenteditable="true"]') as HTMLElement
+      editor.querySelector('p')!.textContent = 'Hello from the team'
+      await fireEvent.input(editor)
+      if (mode === 'plain' || mode === 'converted') await fireEvent.click(screen.getByRole('button', { name: 'Plain text' }))
+    }
+    if (mode === 'converted' || space !== undefined) await fireEvent.click(screen.getByRole('button', { name: 'Rich text' }))
+    await fireEvent.change(from, { target: { value: email } })
+    expect(document.querySelector('[data-composer]')?.textContent).not.toContain('Personal signature')
+    if (mode === 'missing') {
+      await fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+      expect((await screen.findAllByText(/This address cannot send mail/)).length).toBeGreaterThan(0)
+      expect(server.submissions).toHaveLength(0)
+      return
+    }
+    await fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(server.submissions).toHaveLength(1))
+    const request = server.calls.find(({ body }) =>
+      (body as { methodCalls?: unknown[][] } | undefined)?.methodCalls?.[1]?.[0] === 'EmailSubmission/set')
+    const calls = (request?.body as { methodCalls: [string, { create: { d0: { from: unknown; bodyValues: unknown } } }][] }).methodCalls
+    const message = calls[0][1].create.d0
+    expect(message.from).toStrictEqual([{ email }])
+    expect(JSON.stringify(message.bodyValues)).toContain('Hello from the team')
+    expect(JSON.stringify(message.bodyValues)).not.toContain('Personal signature')
+  })
+
   describe('messages whose text has not loaded', () => {
     const text = 'First line\nSecond line\n\nLast <line>'
     const stored = (mailbox: string): Record<string, unknown> => ({

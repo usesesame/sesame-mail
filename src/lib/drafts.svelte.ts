@@ -4,6 +4,8 @@ import {
   plainTextToHtml,
   serializeComposerHtml,
   signatureHtml,
+  swapSignatureHtml,
+  swapSignatureText,
   type ComposedBody,
 } from './composeHtml'
 import {
@@ -72,6 +74,7 @@ export interface ComposeDraft {
   html: string
   plain: boolean
   plainText: string
+  signature: string | null
   attachments: DraftAttachment[]
   quote: ComposedBody | null
   includeQuote: boolean
@@ -89,6 +92,7 @@ export interface ComposeDraft {
   error: string
   editorKey: number
   sealed: boolean
+  reopened: boolean
   security: ComposeSecurity
   quotesEncrypted: boolean
   prompt: 'key-change' | 'plain-confirm' | null
@@ -106,7 +110,7 @@ export interface DraftDeps {
   client(): JmapClient | null
   mailboxIds(): Record<MailboxRole, string>
   displayName(from: string): string
-  signature(from: string): string
+  signature(from: string): string | null
   defaultFrom(): string
   undoSeconds(): number
   canHold(): boolean
@@ -259,7 +263,7 @@ export class DraftManager {
 
   private base(patch: Partial<ComposeDraft>): ComposeDraft {
     const from = patch.from ?? this.deps.defaultFrom()
-    const signature = signatureHtml(this.deps.signature(from))
+    const signature = this.deps.signature(from)?.trim() ?? ''
     return {
       key: randomKey(),
       serverId: null,
@@ -269,9 +273,10 @@ export class DraftManager {
       bcc: [],
       showCc: false,
       subject: '',
-      html: `<p><br></p>${signature}`,
+      html: `<p><br></p>${signatureHtml(signature)}`,
       plain: false,
       plainText: '',
+      signature,
       attachments: [],
       quote: null,
       includeQuote: true,
@@ -286,6 +291,7 @@ export class DraftManager {
       error: '',
       editorKey: 0,
       sealed: Boolean(this.deps.e2ee?.context()?.ownUsable),
+      reopened: false,
       security: { recipients: '', view: { state: 'empty' } },
       quotesEncrypted: false,
       prompt: null,
@@ -404,6 +410,8 @@ export class DraftManager {
     const opened = this.add(
       this.base({
         serverId: message.id,
+        signature: this.deps.signature(message.from.email)?.trim() ?? null,
+        reopened: true,
         from: message.from.email,
         to: message.to.map((item) => item.email),
         cc: (message.cc ?? []).map((item) => item.email),
@@ -450,6 +458,8 @@ export class DraftManager {
     return this.add(
       this.base({
         serverId: message.id,
+        signature: this.deps.signature(headers.from)?.trim() ?? null,
+        reopened: true,
         from: headers.from,
         to: headers.to,
         cc: headers.cc,
@@ -484,20 +494,16 @@ export class DraftManager {
   }
 
   private swapSignature(draft: ComposeDraft, from: string, patch: Partial<ComposeDraft>): Partial<ComposeDraft> {
-    const before = this.deps.signature(draft.from).trim()
-    const after = this.deps.signature(from).trim()
+    const before = draft.signature ?? this.deps.signature(draft.from)?.trim() ?? ''
+    const after = this.deps.signature(from)?.trim() ?? ''
     if (before === after) return {}
-    const html = patch.html ?? draft.html
-    const plainText = patch.plainText ?? draft.plainText
-    const oldHtml = signatureHtml(before)
-    const newHtml = signatureHtml(after)
-    const oldPlain = before ? `-- \n${before}` : ''
-    const newPlain = after ? `-- \n${after}` : ''
-    const swapped: Partial<ComposeDraft> = {}
-    if (oldHtml && html.includes(oldHtml)) swapped.html = html.replace(oldHtml, () => newHtml)
-    else if (!oldHtml && newHtml) swapped.html = `${html}${newHtml}`
-    if (oldPlain && plainText.includes(oldPlain)) swapped.plainText = plainText.replace(oldPlain, () => newPlain)
-    else if (!oldPlain && newPlain && draft.plain) swapped.plainText = `${plainText.replace(/\s+$/, '')}\n\n${newPlain}`
+    const swap = { before, after, holdsQuote: draft.reopened }
+    const nextHtml = swapSignatureHtml(patch.html ?? draft.html, swap)
+    const nextText = swapSignatureText(patch.plainText ?? draft.plainText, swap)
+    if ((draft.plain ? nextText : nextHtml) === null) return { signature: before }
+    const swapped: Partial<ComposeDraft> = { signature: after }
+    if (nextHtml !== null) swapped.html = nextHtml
+    if (nextText !== null) swapped.plainText = nextText
     if (swapped.html !== undefined) swapped.editorKey = (patch.editorKey ?? draft.editorKey) + 1
     return swapped
   }

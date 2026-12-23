@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { plainTextToHtml, serializeComposerHtml } from '../src/lib/composeHtml'
 import { DraftManager, type DraftDeps } from '../src/lib/drafts.svelte'
 import { JmapClient } from '../src/lib/jmap'
 import { NoticeCenter } from '../src/lib/notices.svelte'
@@ -16,6 +17,7 @@ import {
   vacationInput,
 } from '../src/lib/serverSettings'
 import { SessionGuard } from '../src/lib/sessionGuard'
+import type { SealedDraft } from '../src/lib/mime'
 import type { MailMessage } from '../src/lib/types'
 import { FakeServer, JMAP } from './support/liveServer'
 
@@ -292,7 +294,7 @@ describe('signature per address', () => {
       client: () => null,
       mailboxIds: () => ({ inbox: 'mb-in', sent: 'mb-sent', drafts: 'mb-drafts', archive: 'mb-arch', trash: 'mb-trash' }),
       displayName: (from) => (from.startsWith('work') ? 'Mira at Work' : 'Mira'),
-      signature: (from) => signatures[from] ?? '',
+      signature: (from) => signatures[from] ?? null,
       defaultFrom: () => 'mira@mail.example.test',
       undoSeconds: () => 10,
       canHold: () => true,
@@ -308,12 +310,12 @@ describe('signature per address', () => {
   it('starts with the signature of the From address and swaps it when From changes', () => {
     const drafts = manager({ 'mira@mail.example.test': 'Mira', 'work@mail.example.test': 'Mira\nTeam lead' })
     const draft = drafts.openNew()
-    expect(draft.html).toContain('<p data-signature>-- <br>Mira</p>')
+    expect(draft.html).toContain('<p>-- <br>Mira</p>')
     drafts.update(draft.key, { html: `<p>Hello</p>${draft.html}` })
     const key = drafts.find(draft.key)!.editorKey
     drafts.update(draft.key, { from: 'work@mail.example.test' })
     const after = drafts.find(draft.key)!
-    expect(after.html).toBe('<p>Hello</p><p><br></p><p data-signature>-- <br>Mira<br>Team lead</p>')
+    expect(after.html).toBe('<p>Hello</p><p><br></p><p>-- <br>Mira<br>Team lead</p>')
     expect(after.editorKey).toBe(key + 1)
     expect(drafts.outgoing(after).from).toEqual({ name: 'Mira at Work', email: 'work@mail.example.test' })
     drafts.update(draft.key, { from: 'other@mail.example.test' })
@@ -326,15 +328,234 @@ describe('signature per address', () => {
       { id: 'r1', mailbox: 'inbox', unread: false, from: { name: 'Kai', email: 'kai@example.test' }, to: [], receivedAt: new Date(2026, 11, 1).toISOString(), subject: 'Plans', preview: '', textBody: 'Hi', security: { encrypted: false, decrypted: true, signed: false, verified: false } },
       'work@mail.example.test',
     )
-    expect(reply.html).toContain('<p data-signature>-- <br>Work</p>')
+    expect(reply.html).toContain('<p>-- <br>Work</p>')
     expect(reply.html).not.toContain('Mira')
+  })
+
+  it.each(['Hi\n\n--\nMira, edited', 'A line ending in --\nMira', 'Hi\n\n-- \nMira, edited'])('preserves written text on a sender change: %s', (plainText) => {
+    const drafts = manager({ 'mira@mail.example.test': 'Mira', 'work@mail.example.test': 'Work' })
+    const draft = drafts.openNew()
+    drafts.update(draft.key, { plain: true, plainText })
+    drafts.update(draft.key, { from: 'work@mail.example.test' })
+    expect(drafts.outgoing(drafts.find(draft.key)!).text).toBe(plainText)
+  })
+
+  const signed = "Mira's <team>\nLead & friends"
+  const shown = 'Mira&#39;s &lt;team&gt;'
+  it.each([
+    ['its own paragraph', `<p>Hello</p><p>-- <br>${shown}<br>Lead &amp; friends</p>`],
+    ['the same paragraph', `<p>Hello<br>-- <br>${shown}<br>Lead &amp; friends</p>`],
+    ['one block per line', `<div>Hello</div><div>--</div><div>${shown}</div><div>Lead &amp; friends</div>`],
+    ['an empty bold line after it', `<p>Hello</p><p>--<br>${shown}<br>Lead &amp; friends</p><p><strong><br></strong></p>`],
+    ['bold text', `<p>Hello</p><p><strong>-- <br>${shown}</strong><br>Lead\u00a0&amp; friends</p>`],
+    ['a blank line inside it', `<p>Hello</p><p>-- <br>${shown}</p><p><br></p><p>Lead &amp; friends</p>`],
+    ['a postscript after it', `<p>Hello</p><p>-- <br>${shown}<br>Lead &amp; friends</p><p>PS Bring a coat</p>`],
+    ['a postscript in the same paragraph', `<p>Hello<br>-- <br>${shown}<br>Lead &amp; friends<br>PS Bring a coat</p>`],
+    ['a quoted reply after it', `<p>Hello</p><p>-- <br>${shown}<br>Lead &amp; friends</p><blockquote><p>Quoted note</p></blockquote>`],
+  ])('replaces the signature in rich text with %s', (_, html) => {
+    const before = serializeComposerHtml(html).text
+    for (const next of ['Work', '']) {
+      const drafts = manager({ 'mira@mail.example.test': signed, 'work@mail.example.test': next })
+      const { key } = drafts.openNew()
+      drafts.update(key, { html })
+      drafts.update(key, { from: 'work@mail.example.test' })
+      const { text } = drafts.outgoing(drafts.find(key)!)
+      expect(text).toMatch(/^Hello$/m)
+      expect(text).not.toMatch(/Mira|friends/)
+      expect(text.match(/^--$/gm) ?? []).toHaveLength(next ? 1 : 0)
+      const written = (value: string) => value.split('\n').filter((line) => line && !['--', 'Work', "Mira's <team>", 'Lead & friends'].includes(line.replaceAll('\u00a0', ' ')))
+      expect(written(text)).toEqual(written(before))
+      if (!next) continue
+      const lines = text.split('\n').filter(Boolean)
+      expect(lines.slice(0, 3)).toEqual(['Hello', '--', 'Work'])
+      drafts.update(key, { from: 'mira@mail.example.test' })
+      expect(drafts.outgoing(drafts.find(key)!).text.split('\n').filter(Boolean).slice(0, 4)).toEqual(['Hello', '--', ...signed.split('\n')])
+    }
+  })
+
+  it.each([
+    ['Hello\n\n-- \nMira\n\nPS Bring a coat', 'Hello\n\n-- \nWork\n\nPS Bring a coat'],
+    ['Hello\n--\nMira  \n\n', 'Hello\n-- \nWork'],
+    ['Hello\n\n-- \nMira\n\n> -- \n> Mira', 'Hello\n\n-- \nWork\n\n> -- \n> Mira'],
+  ])('replaces the signature in plain text: %j', (plainText, expected) => {
+    const drafts = manager({ 'mira@mail.example.test': 'Mira', 'work@mail.example.test': 'Work' })
+    const { key } = drafts.openNew()
+    drafts.update(key, { plain: true, plainText })
+    drafts.update(key, { from: 'work@mail.example.test' })
+    expect(drafts.outgoing(drafts.find(key)!).text).toBe(expected)
+  })
+
+  it.each([
+    '<p>Hello</p><blockquote><p>-- <br>Mira</p></blockquote>',
+    '<p>Hello</p><p>A line ending in --<br>Mira</p>',
+    '<p>Hello</p><p>-- <br>Mira K</p>',
+    '<p>Hello</p><p>Mira</p>',
+  ])('keeps rich text that is not the signature: %s', (html) => {
+    const drafts = manager({ 'mira@mail.example.test': 'Mira', 'work@mail.example.test': 'Work' })
+    const { key } = drafts.openNew()
+    drafts.update(key, { html })
+    drafts.update(key, { from: 'work@mail.example.test' })
+    expect(drafts.find(key)!.html).toBe(html)
+  })
+
+  it.each(['Mira\nNew line', ''])('removes the inserted signature after Settings changes it to %j', (changed) => {
+    const signatures: Record<string, string> = { 'mira@mail.example.test': 'Mira\nPersonal', 'work@mail.example.test': '' }
+    const drafts = manager(signatures)
+    const rich = drafts.openNew()
+    drafts.update(rich.key, { html: rich.html.replace('<br>', 'Hello') })
+    const plain = drafts.openNew()
+    drafts.update(plain.key, { plain: true, plainText: 'Hello\n\n-- \nMira\nPersonal' })
+    signatures['mira@mail.example.test'] = changed
+    for (const { key } of [rich, plain]) {
+      drafts.update(key, { from: 'work@mail.example.test' })
+      expect(drafts.outgoing(drafts.find(key)!).text).toBe('Hello')
+      drafts.update(key, { from: 'mira@mail.example.test' })
+      expect(drafts.outgoing(drafts.find(key)!).text.replace(/-- $/m, '--')).toBe(changed ? `Hello\n\n--\n${changed}` : 'Hello')
+    }
+  })
+
+  const forwardedText = 'Forwarded message\nFrom: mira@mail.example.test\nSubject: Lunch\n\nLunch at noon\n\n--\nMira'
+  const forwardedHtml = '<p>Forwarded message<br>From: mira@mail.example.test<br>Subject: Lunch</p><blockquote><p>Lunch at noon</p><p>-- <br>Mira</p></blockquote>'
+  const storedDraft = (body: { textBody: string; htmlBody?: string }): MailMessage => ({
+    id: 'd1', mailbox: 'drafts', unread: false, from: { name: '', email: 'mira@mail.example.test' }, to: [], receivedAt: new Date(2026, 11, 1).toISOString(), subject: 'Fwd: Lunch', preview: '', security: { encrypted: false, decrypted: true, signed: false, verified: false }, ...body,
+  })
+
+  const openStored = {
+    stored: (drafts: DraftManager, textBody: string) => drafts.openExisting(storedDraft({ textBody })),
+    encrypted: (drafts: DraftManager, text: string) => drafts.openSealed(storedDraft({ textBody: '' }), {
+      headers: { from: 'mira@mail.example.test', to: [], cc: [], bcc: [], subject: 'Fwd: Lunch', quotesEncrypted: false },
+      body: { text, html: '', attachments: [] },
+    } as unknown as SealedDraft),
+  }
+
+  for (const kind of ['stored', 'encrypted'] as const) {
+    for (const plain of [false, true]) {
+      const reopen = (signatures: Record<string, string>, text: string) => {
+        const drafts = manager(signatures)
+        const { key, html } = openStored[kind](drafts, text)
+        if (plain) drafts.update(key, { plain, plainText: serializeComposerHtml(html).text })
+        return { drafts, key, text: () => drafts.outgoing(drafts.find(key)!).text.replace(/-- $/gm, '--') }
+      }
+
+      it.each(['Mira New', ''])(`removes the old signature of a reopened ${kind} draft with plain ${plain} after Settings changes it to %j`, (changed) => {
+        const signatures: Record<string, string> = { 'mira@mail.example.test': 'Mira', 'work@mail.example.test': 'Work' }
+        const draft = reopen(signatures, 'Hi\n\n--\nMira')
+        signatures['mira@mail.example.test'] = changed
+        draft.drafts.update(draft.key, { from: 'none@mail.example.test' })
+        expect(draft.text()).toBe('Hi')
+        draft.drafts.update(draft.key, { from: 'work@mail.example.test' })
+        expect(draft.text()).toBe('Hi\n\n--\nWork')
+      })
+
+      it(`keeps an edited or removed signature of a reopened ${kind} draft with plain ${plain}`, () => {
+        for (const body of ['Hi\n\n--\nMira, edited', 'Hi']) {
+          for (const route of [['none', 'mira'], ['work', 'none', 'work']]) {
+            const draft = reopen({ 'mira@mail.example.test': 'Mira', 'work@mail.example.test': 'Work' }, body)
+            for (const name of route) draft.drafts.update(draft.key, { from: `${name}@mail.example.test` })
+            expect(draft.text()).toBe(body)
+          }
+        }
+      })
+
+      it(`leaves the forwarded mail of a reopened ${kind} draft with plain ${plain} alone`, () => {
+        const draft = reopen({ 'mira@mail.example.test': 'Mira', 'work@mail.example.test': 'Work' }, `FYI\n\n--\nMira\n\n${forwardedText}`)
+        for (const name of ['none', 'work']) draft.drafts.update(draft.key, { from: `${name}@mail.example.test` })
+        expect(draft.text()).toBe(`FYI\n\n--\nWork\n\n${forwardedText}`)
+      })
+    }
+  }
+
+  for (const format of ['text', 'html', 'plain mode'] as const) {
+    it.each([
+      ['mira', 'none', 'work', 'none'],
+      ['none', 'work', 'none', 'mira', 'other'],
+      ['work', 'other', 'none', 'mira', 'none'],
+    ])(`keeps one matching signature above a reopened forward in ${format}: %s, %s, %s, %s`, (...route) => {
+      const signatures: Record<string, string> = { mira: 'Mira', work: 'Work\nTeam', other: 'Other', none: '' }
+      const drafts = manager(Object.fromEntries(Object.entries(signatures).map(([name, value]) => [`${name}@mail.example.test`, value])))
+      const draft = drafts.openExisting(storedDraft({
+        textBody: `FYI\n\n-- \nMira\n\n${forwardedText}`,
+        ...(format === 'html' ? { htmlBody: `<p>FYI</p><p>-- <br>Mira</p>${forwardedHtml}` } : {}),
+      }))
+      if (format === 'plain mode') drafts.update(draft.key, { plain: true, plainText: serializeComposerHtml(draft.html).text })
+      const quoted = drafts.outgoing(draft).text.split('Forwarded message')[1]
+      for (const name of route) {
+        drafts.update(draft.key, { from: `${name}@mail.example.test` })
+        const [own, rest] = drafts.outgoing(drafts.find(draft.key)!).text.split('Forwarded message')
+        expect(own.split('\n').map((line) => line.trim()).filter(Boolean)).toEqual(['FYI', ...(signatures[name] ? ['--', ...signatures[name].split('\n')] : [])])
+        expect(rest).toBe(quoted)
+      }
+    })
+  }
+
+  it.each([false, true])('removes the signature under a pasted forward or a written heading with plain %s', (plain) => {
+    for (const above of [forwardedText.replace('Mira', 'Lena'), 'Forwarded message\nSee below']) {
+      const drafts = manager({ 'mira@mail.example.test': 'Mira', 'work@mail.example.test': '' })
+      const { key } = drafts.openNew()
+      const body = `${above}\n\n--\nMira`
+      drafts.update(key, plain ? { plain, plainText: body } : { html: plainTextToHtml(body) })
+      drafts.update(key, { from: 'work@mail.example.test' })
+      expect(drafts.outgoing(drafts.find(key)!).text).toBe(above)
+    }
+    const drafts = manager({ 'mira@mail.example.test': 'Mira', 'work@mail.example.test': '' })
+    const { key } = drafts.openExisting(storedDraft({ textBody: 'Forwarded message\nSee below\n\n--\nMira' }))
+    drafts.update(key, { from: 'work@mail.example.test' })
+    expect(drafts.outgoing(drafts.find(key)!).text).toBe('Forwarded message\nSee below')
+  })
+
+  it.each([false, true])('changes only the writer signature above a pasted forward with plain %s', (plain) => {
+    for (const [name, signature] of [['work', '\n\n--\nWork'], ['none', '']]) {
+      const drafts = manager({ 'mira@mail.example.test': 'Mira', 'work@mail.example.test': 'Work' })
+      const { key } = drafts.openNew()
+      const body = `See below\n\n--\nMira\n\n${forwardedText}`
+      drafts.update(key, plain ? { plain, plainText: body } : { html: plainTextToHtml(body) })
+      drafts.update(key, { from: `${name}@mail.example.test` })
+      expect(drafts.outgoing(drafts.find(key)!).text.replace(/-- $/gm, '--').replace(/\n{3,}/g, '\n\n')).toBe(`See below${signature}\n\n${forwardedText}`)
+    }
+  })
+
+  it.each(['stored', 'encrypted'] as const)('adds the chosen signature to a reopened %s draft that had none after Settings adds one', (kind) => {
+    const signatures: Record<string, string> = { 'mira@mail.example.test': '', 'work@mail.example.test': 'Work' }
+    const drafts = manager(signatures)
+    const { key } = openStored[kind](drafts, 'Hello')
+    signatures['mira@mail.example.test'] = 'Mira'
+    drafts.update(key, { from: 'work@mail.example.test' })
+    expect(drafts.outgoing(drafts.find(key)!).text).toBe('Hello\n\n--\nWork')
+  })
+
+  it.each([false, true])('adds no second signature after an edited one with plain %s', (plain) => {
+    const drafts = manager({ 'mira@mail.example.test': 'Mira', 'work@mail.example.test': '' })
+    const { key } = drafts.openNew()
+    const body = 'Hi\n\n--\nMira, edited'
+    drafts.update(key, plain ? { plain, plainText: body } : { html: plainTextToHtml(body) })
+    drafts.update(key, { from: 'work@mail.example.test' })
+    drafts.update(key, { from: 'mira@mail.example.test' })
+    expect(drafts.outgoing(drafts.find(key)!).text).toBe(body)
+  })
+
+  it('adds no second signature to an edited draft reopened before the addresses load', () => {
+    const signatures: Record<string, string> = {}
+    const drafts = manager(signatures)
+    const { key } = drafts.openExisting(storedDraft({ textBody: 'Hi\n\n--\nMira, edited' }))
+    signatures['mira@mail.example.test'] = 'Mira'
+    for (const name of ['none', 'mira']) drafts.update(key, { from: `${name}@mail.example.test` })
+    expect(drafts.outgoing(drafts.find(key)!).text).toBe('Hi\n\n--\nMira, edited')
+  })
+
+  it('removes the signature of a draft reopened before the addresses load', () => {
+    const signatures: Record<string, string> = {}
+    const drafts = manager(signatures)
+    const { key } = drafts.openExisting(storedDraft({ textBody: 'Hi\n\n--\nMira' }))
+    signatures['mira@mail.example.test'] = 'Mira'
+    drafts.update(key, { from: 'work@mail.example.test' })
+    expect(drafts.outgoing(drafts.find(key)!).text).toBe('Hi')
   })
 
   it('leaves a signature the user edited alone', () => {
     const drafts = manager({ 'mira@mail.example.test': 'Mira', 'work@mail.example.test': 'Work' })
     const draft = drafts.openNew()
-    drafts.update(draft.key, { html: '<p>Hi</p><p data-signature>-- <br>Mira, edited</p>' })
+    drafts.update(draft.key, { html: '<p>Hi</p><p>-- <br>Mira, edited</p>' })
     drafts.update(draft.key, { from: 'work@mail.example.test' })
-    expect(drafts.find(draft.key)!.html).toBe('<p>Hi</p><p data-signature>-- <br>Mira, edited</p>')
+    expect(drafts.find(draft.key)!.html).toBe('<p>Hi</p><p>-- <br>Mira, edited</p>')
   })
 })
