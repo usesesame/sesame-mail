@@ -253,7 +253,7 @@ describe('encrypted mail cache', () => {
     keep.close()
   })
 
-  it('rebuilds a cache from another schema version', async () => {
+  it.each([1, CACHE_SCHEMA + 1])('rebuilds a cache from schema version %i', async (schema) => {
     const factory = new IDBFactory()
     const cache = await open(factory)
     await cache!.write({ upserts: [message('m1')], removals: [], mailboxes, states, pages })
@@ -261,7 +261,7 @@ describe('encrypted mail cache', () => {
     const name = await cacheName(ORIGIN, ACCOUNT)
     const db = await openIndexedDb(name, factory)
     const header = await db.readHeader()
-    await db.writeHeader({ ...header!, schema: CACHE_SCHEMA + 1 })
+    await db.writeHeader({ ...header!, schema })
     db.close()
     const again = await open(factory)
     expect(again!.snapshot).toBeNull()
