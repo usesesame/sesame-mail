@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { MailAccountApi } from '../src/lib/accountApi'
-import { JmapClient, type OutgoingMessage } from '../src/lib/jmap'
+import { buildEmailCreate, JmapClient, validateOutgoing, type OutgoingMessage } from '../src/lib/jmap'
 import {
   assertSafeEndpoint,
   buildAuthorizationRequest,
@@ -487,6 +487,21 @@ function outgoing(patch: Partial<OutgoingMessage> = {}): OutgoingMessage {
     ...patch,
   }
 }
+
+it('omits empty sender names on drafts and replies without changing the address', () => {
+  const email = 'studio@mail.example.test'
+  for (const name of ['', '   ', ' Mira K ']) {
+    for (const reply of [false, true]) {
+      const message = outgoing({ from: { name, email }, inReplyTo: reply ? ['original@example.test'] : undefined })
+      const clean = validateOutgoing(message, { requireRecipient: reply })
+      const payload = buildEmailCreate(clean, 'drafts', { $draft: true })
+      expect(payload.from).toStrictEqual([name.trim() ? { name: 'Mira K', email } : { email }])
+      if (reply) expect(payload.inReplyTo).toEqual(['original@example.test'])
+    }
+  }
+  expect(() => validateOutgoing(outgoing({ from: { email, name: 'Mira\r\nBcc: other@example.test' } }),
+    { requireRecipient: true })).toThrow('characters that cannot be sent')
+})
 
 it('shares discovery within a session and retries after a failed first activation', async () => {
   let requests = 0

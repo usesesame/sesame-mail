@@ -136,8 +136,114 @@ export function plainTextToHtml(text: string): string {
 
 export function signatureHtml(signature: string): string {
   const clean = signature.trim()
-  if (!clean) return ''
-  return `<p data-signature>-- <br>${escapeHtml(clean).replaceAll('\n', '<br>')}</p>`
+  return clean ? `<p>${nodesToHtml(signatureNodes(clean))}</p>` : ''
+}
+
+interface WrittenLine {
+  text: string
+  nodes: SanitizedNode[]
+}
+
+const QUOTED_LINE = '>'
+const FORWARD_HEADING = 'Forwarded message'
+
+function signatureNodes(signature: string): SanitizedNode[] {
+  return ['-- ', ...signature.split('\n')].flatMap((text, index): SanitizedNode[] =>
+    index ? [{ kind: 'br' }, { kind: 'text', text }] : [{ kind: 'text', text }])
+}
+
+function writtenLines(nodes: SanitizedNode[], lines: WrittenLine[] = [{ text: '', nodes: [] }]): WrittenLine[] {
+  const startLine = (text = '') => lines.push({ text, nodes: [] })
+  for (const node of nodes) {
+    const line = lines[lines.length - 1]
+    if (node.kind === 'text') {
+      line.text += node.text
+      line.nodes.push(node)
+    } else if (node.kind === 'br') {
+      line.nodes.push(node)
+      startLine()
+    } else if (node.kind === 'hr' || (node.kind === 'element' && node.tag === 'blockquote')) {
+      startLine(QUOTED_LINE)
+      startLine()
+    } else if (node.kind === 'a') {
+      writtenLines(node.children, lines)
+    } else if (node.kind === 'element') {
+      if (BLOCK_TAGS.has(node.tag)) startLine()
+      writtenLines(node.children, lines)
+      if (BLOCK_TAGS.has(node.tag)) startLine()
+    }
+  }
+  return lines
+}
+
+const cleanLine = (line: string): string => line.replace(/\s+/g, ' ').trim()
+
+function forwardStart(lines: string[]): number {
+  const written = lines.map((line, index) => ({ text: cleanLine(line), index })).filter((line) => line.text)
+  const found = written.findIndex((line, index) => line.text === FORWARD_HEADING && written[index + 1]?.text.startsWith('From: '))
+  return found < 0 ? lines.length : written[found].index
+}
+
+function findSignature(lines: string[], signature: string): { start: number; end: number } | null {
+  const wanted = ['--', ...signature.split('\n').map(cleanLine).filter(Boolean)]
+  const written = lines.map((line, index) => ({ text: cleanLine(line), index })).filter((line) => line.text)
+  for (let first = written.length - wanted.length; first >= 0; first -= 1) {
+    if (wanted.every((text, offset) => written[first + offset].text === text)) {
+      return { start: written[first].index, end: written[first + wanted.length - 1].index }
+    }
+  }
+  return null
+}
+
+export interface SignatureSwap {
+  before: string
+  after: string
+  holdsQuote: boolean
+}
+
+export function swapSignatureText(text: string, { before, after, holdsQuote }: SignatureSwap): string | null {
+  const lines = text.split('\n')
+  const forward = forwardStart(lines)
+  const end = holdsQuote ? forward : lines.length
+  const added = after ? ['-- ', ...after.split('\n')] : []
+  if (!before) {
+    const own = lines.slice(0, end).join('\n').trimEnd()
+    return [own, added.join('\n'), lines.slice(end).join('\n')].filter(Boolean).join('\n\n')
+  }
+  const found = findSignature(lines.slice(0, forward), before) ?? findSignature(lines.slice(0, end), before)
+  if (!found) return null
+  lines.splice(found.start, found.end - found.start + 1, ...added)
+  return lines.join('\n')
+}
+
+export function swapSignatureHtml(rawHtml: string, { before, after, holdsQuote }: SignatureSwap): string | null {
+  const { nodes } = sanitizeEmailHtml(rawHtml)
+  const lines = writtenLines(nodes)
+  const text = lines.map((line) => line.text)
+  const forward = forwardStart(text)
+  const end = holdsQuote ? forward : lines.length
+  if (!before) {
+    const heading = lines[end]?.nodes[0]
+    const at = heading ? nodes.findIndex((node) => containsNode(node, heading)) : nodes.length
+    return nodesToHtml(nodes.slice(0, at)) + signatureHtml(after) + nodesToHtml(nodes.slice(at))
+  }
+  const found = findSignature(text.slice(0, forward), before) ?? findSignature(text.slice(0, end), before)
+  if (!found) return null
+  const removed = lines.slice(found.start, found.end + 1).flatMap((line) => line.nodes)
+  if (after && removed[removed.length - 1].kind === 'br') removed.pop()
+  const [first] = removed
+  const old = new Set(removed)
+  const rewrite = (list: SanitizedNode[]): SanitizedNode[] => list.flatMap((node): SanitizedNode[] => {
+    if (old.has(node)) return node === first && after ? signatureNodes(after) : []
+    if (!('children' in node) || !node.children.length) return [node]
+    const children = rewrite(node.children)
+    return children.length ? [{ ...node, children }] : []
+  })
+  return nodesToHtml(rewrite(nodes))
+}
+
+function containsNode(node: SanitizedNode, wanted: SanitizedNode): boolean {
+  return node === wanted || ('children' in node && node.children.some((child) => containsNode(child, wanted)))
 }
 
 function quoteHeader(message: MailMessage): string {
@@ -164,7 +270,7 @@ export function buildForwardQuote(message: MailMessage): ComposedBody {
   const date = Number.isNaN(when.getTime()) ? message.receivedAt : when.toUTCString()
   const sender = message.from.name ? `${message.from.name} <${message.from.email}>` : message.from.email
   const lines = [
-    'Forwarded message',
+    FORWARD_HEADING,
     `From: ${sender}`,
     `Date: ${date}`,
     `Subject: ${message.subject}`,

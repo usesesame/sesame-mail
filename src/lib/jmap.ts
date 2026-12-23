@@ -426,7 +426,7 @@ export function buildEmailCreate(
   const email: Record<string, unknown> = {
     mailboxIds: { [mailboxId]: true },
     keywords,
-    from: [{ name: message.from.name, email: message.from.email }],
+    from: [message.from.name ? { name: message.from.name, email: message.from.email } : { email: message.from.email }],
     subject: message.subject,
     bodyValues: { text: { value: message.text } },
     textBody: [{ partId: 'text', type: 'text/plain' }],

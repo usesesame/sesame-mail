@@ -305,8 +305,8 @@
   const drafts: DraftManager = new DraftManager({
     client: () => jmapClient,
     mailboxIds: () => store.ids,
-    displayName: (from) => identityFor(from)?.name || displayName,
-    signature: (from) => identityFor(from)?.textSignature ?? signature,
+    displayName: (from) => isDemoMode ? displayName : identityFor(from)?.name ?? '',
+    signature: (from) => isDemoMode ? signature : identityFor(from)?.textSignature ?? null,
     defaultFrom: () => accountAddress || fromOptions[0] || '',
     undoSeconds: () => preferences.undoSendSeconds,
     canHold: () => sendCaps.futureRelease && preferences.undoSendSeconds <= sendCaps.sendLaterLimitSeconds,
