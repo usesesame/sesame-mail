@@ -13,6 +13,7 @@ import {
   MAX_ATTACHMENT_TOTAL_BYTES,
   SendCanceledError,
   SendFailedError,
+  refusedMessage,
   cleanAttachmentName,
   cleanMimeType,
   newGroupKeyword,
@@ -21,6 +22,7 @@ import {
   type JmapClient,
   type OutgoingAttachment,
   type OutgoingMessage,
+  type RefusedRecipient,
 } from './jmap'
 import {
   buildEncryptedSend,
@@ -1165,14 +1167,29 @@ export class DraftManager {
         this.forgetBytes(snapshot)
         this.deps.notices.show(ACCEPTED)
       }
+      this.reportRefused(result.refused)
       void this.deps.afterSend()
     } catch (err) {
       if (!this.deps.guard.isCurrent(gen)) return
       const draftId = err instanceof SendFailedError ? err.draftId : snapshot.serverId
       const text = err instanceof Error ? err.message : 'The message could not be sent.'
-      this.reopenPlain(snapshot, draftId ?? null, text)
+      this.reopenFailed(snapshot, draftId ?? null, text, err)
       this.deps.notices.showError(text)
     }
+  }
+
+  private reportRefused(refused: RefusedRecipient[]): void {
+    if (refused.length) this.deps.notices.showError(refusedMessage(refused, true))
+  }
+
+  private forgetRefused(refused: RefusedRecipient[]): void {
+    if (refused.length && this.deps.notices.error === refusedMessage(refused, true)) this.deps.notices.clearError()
+  }
+
+  private reopenFailed(snapshot: ComposeDraft, draftId: string | null, text: string, err: unknown): void {
+    if (err instanceof SendFailedError && err.stillInSent) this.reopen(snapshot, draftId, text, true)
+    else this.reopenPlain(snapshot, draftId, text)
+    if (err instanceof SendFailedError) void this.deps.afterSend()
   }
 
   private async sendEncrypted(
@@ -1262,10 +1279,11 @@ export class DraftManager {
           return
         }
         void submit()
-          .then(() => {
+          .then(({ refused }) => {
             if (!this.deps.guard.isCurrent(gen)) return
             this.forgetBytes(snapshot)
             this.deps.notices.show(ACCEPTED)
+            this.reportRefused(refused)
             void this.deps.afterSend()
           })
           .catch(fail)
@@ -1295,6 +1313,7 @@ export class DraftManager {
         this.forgetBytes(snapshot)
         this.deps.notices.show(ACCEPTED)
       }
+      this.reportRefused(result.refused)
       void this.deps.afterSend()
     } catch (err) {
       fail(err)
@@ -1331,6 +1350,7 @@ export class DraftManager {
         return
       }
       this.reopen(snapshot, result.emailId, '', true)
+      this.forgetRefused(result.refused)
       this.deps.notices.show('Sending undone.')
       void this.deps.afterSend()
     } catch (err) {
@@ -1342,7 +1362,7 @@ export class DraftManager {
 
   private async undo(
     client: JmapClient,
-    result: { emailId: string; submissionId: string },
+    result: { emailId: string; submissionId: string; refused: RefusedRecipient[] },
     snapshot: ComposeDraft,
     gen: number,
   ): Promise<void> {
@@ -1364,6 +1384,7 @@ export class DraftManager {
       }
       if (outcome === 'canceled-in-sent') this.reopen(snapshot, result.emailId, '', true)
       else this.reopenPlain(snapshot, result.emailId)
+      this.forgetRefused(result.refused)
       this.deps.notices.show('Sending undone.')
       void this.deps.afterSend()
     } catch (err) {
@@ -1397,15 +1418,16 @@ export class DraftManager {
       if (cancelled || !this.deps.guard.isCurrent(gen)) return
       void (async () => {
         try {
-          await this.track(client.sendDraft({ message, draftsMailboxId: ids.drafts, sentMailboxId: ids.sent, replaceId: draftId ?? undefined }))
+          const { refused } = await this.track(client.sendDraft({ message, draftsMailboxId: ids.drafts, sentMailboxId: ids.sent, replaceId: draftId ?? undefined }))
           if (!this.deps.guard.isCurrent(gen)) return
           this.forgetBytes(snapshot)
           this.deps.notices.show(ACCEPTED)
+          this.reportRefused(refused)
           void this.deps.afterSend()
         } catch (err) {
           if (!this.deps.guard.isCurrent(gen)) return
           const reopenedId = err instanceof SendFailedError ? err.draftId : draftId
-          this.reopenPlain(snapshot, reopenedId ?? null, err instanceof Error ? err.message : 'The message could not be sent.')
+          this.reopenFailed(snapshot, reopenedId ?? null, err instanceof Error ? err.message : 'The message could not be sent.', err)
           this.deps.notices.showError(err instanceof Error ? err.message : 'The message could not be sent.')
         }
       })()

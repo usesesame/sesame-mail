@@ -258,7 +258,7 @@ describe('attachment recovery', () => {
 
   it('keeps over-limit files visible until removed, without reading or uploading them', async () => {
     const uploadBlob = vi.fn(async () => blob)
-    const sendDraft = vi.fn(async () => ({ emailId: 'em-1', submissionId: 'sub-1' }))
+    const sendDraft = vi.fn(async () => ({ emailId: 'em-1', submissionId: 'sub-1', refused: [] }))
     const { manager } = managerWith({ uploadBlob, sendDraft })
     const large = new File([], 'photos.zip')
     Object.defineProperty(large, 'size', { value: MAX_ATTACHMENT_TOTAL_BYTES + 1 })
@@ -297,7 +297,7 @@ describe('attachment recovery', () => {
 
   it.each(['now', 'scheduled', 'confirmed'])('keeps a failed upload out of a %s send until the file is replaced', async mode => {
     const uploadBlob = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue(blob)
-    const sendDraft = vi.fn(async () => ({ emailId: 'em-1', submissionId: 'sub-1' }))
+    const sendDraft = vi.fn(async () => ({ emailId: 'em-1', submissionId: 'sub-1', refused: [] }))
     const saveDraft = vi.fn(async () => 'draft-1')
     const { manager } = managerWith({ uploadBlob, sendDraft, saveDraft })
     const draft = manager.openNew({ to: ['lena@example.test'], subject: 'Notes' })
@@ -468,13 +468,13 @@ describe('uploads', () => {
 
 describe('sending', () => {
   it('announces acceptance only when the server responds and keeps scheduled sends distinct', async () => {
-    const held = deferred<{ emailId: string; submissionId: string }>()
+    const held = deferred<{ emailId: string; submissionId: string; refused: never[] }>()
     const { manager, notices } = managerWith({ sendDraft: () => held.promise }, { undoSeconds: () => 0 })
     const compose = () => manager.openNew({ to: ['lena@example.test'], subject: 'Notes' })
     const sending = manager.send(compose().key)
     await flushAsync()
     expect(notices.notice).toBeNull()
-    held.resolve({ emailId: 'em-1', submissionId: 'sub-1' })
+    held.resolve({ emailId: 'em-1', submissionId: 'sub-1', refused: [] })
     await sending
     expect(notices.notice?.title).toBe('Accepted for sending.')
     await manager.send(compose().key, new Date(Date.now() + 3600000))
@@ -482,7 +482,7 @@ describe('sending', () => {
   })
 
   it('makes one submission when Send is pressed twice', async () => {
-    const held = deferred<{ emailId: string; submissionId: string }>()
+    const held = deferred<{ emailId: string; submissionId: string; refused: never[] }>()
     const sendDraft = vi.fn(() => held.promise)
     const { manager } = managerWith({ sendDraft } as Partial<JmapClient>)
     const draft = manager.openNew()
@@ -490,20 +490,20 @@ describe('sending', () => {
     const first = manager.send(draft.key)
     const second = manager.send(draft.key)
     await flushAsync()
-    held.resolve({ emailId: 'em-1', submissionId: 'sub-1' })
+    held.resolve({ emailId: 'em-1', submissionId: 'sub-1', refused: [] })
     await Promise.all([first, second])
     expect(sendDraft).toHaveBeenCalledTimes(1)
   })
 
   it('ignores a send that finishes after sign out', async () => {
-    const held = deferred<{ emailId: string; submissionId: string }>()
+    const held = deferred<{ emailId: string; submissionId: string; refused: never[] }>()
     const { manager, notices, guard, afterSend } = managerWith({ sendDraft: vi.fn(() => held.promise) } as Partial<JmapClient>)
     const draft = manager.openNew()
     manager.update(draft.key, { to: ['lena@example.test'], subject: 'Hi' })
     const sending = manager.send(draft.key)
     await flushAsync()
     guard.invalidate()
-    held.resolve({ emailId: 'em-1', submissionId: 'sub-1' })
+    held.resolve({ emailId: 'em-1', submissionId: 'sub-1', refused: [] })
     await sending
     expect(notices.notice).toBeNull()
     expect(afterSend).not.toHaveBeenCalled()
@@ -512,7 +512,7 @@ describe('sending', () => {
   it('does not cancel anything when Undo runs after sign out', async () => {
     const cancelSubmission = vi.fn(async () => 'canceled' as const)
     const { manager, notices, guard } = managerWith({
-      sendDraft: vi.fn(async () => ({ emailId: 'em-1', submissionId: 'sub-1' })),
+      sendDraft: vi.fn(async () => ({ emailId: 'em-1', submissionId: 'sub-1', refused: [] })),
       cancelSubmission,
     } as Partial<JmapClient>)
     const draft = manager.openNew()
@@ -541,7 +541,7 @@ describe('sending', () => {
     expect(calls.filter((batch) => batch[0][0] === 'Email/set')).toHaveLength(0)
     const result = await client.sendDraft({ ...target, holdUntil: new Date(now.getTime() + 3600_000 + 500) })
     expect(result.sendAt).toBe('2026-12-06T11:00:00Z')
-    const submission = calls.at(-1)?.find((call) => call[0] === 'EmailSubmission/set')?.[1] as {
+    const submission = calls.flat().find((call) => call[0] === 'EmailSubmission/set')?.[1] as {
       create: { sub0: { envelope: { mailFrom: { parameters: Record<string, string> } } } }
     }
     expect(submission.create.sub0.envelope.mailFrom.parameters).toEqual({ HOLDUNTIL: '2026-12-06T11:00:00Z' })
@@ -727,7 +727,7 @@ describe('reply all and forward', () => {
   })
 
   it('forwards the attachments of a plain message by blob id and downloads nothing', async () => {
-    const sendDraft = vi.fn(async () => ({ emailId: 'em-9', submissionId: 'sub-9' }))
+    const sendDraft = vi.fn(async () => ({ emailId: 'em-9', submissionId: 'sub-9', refused: [] }))
     const downloadBlob = vi.fn(async () => null)
     const uploadBlob = vi.fn()
     const { manager } = managerWith({ sendDraft, downloadBlob, uploadBlob } as Partial<JmapClient>)
@@ -919,7 +919,7 @@ describe('review fixes', () => {
     const cancel = deferred<'canceled'>()
     const { manager, notices } = managerWith({
       saveDraft: vi.fn(() => save.promise),
-      sendDraft: vi.fn(async () => ({ emailId: 'em-1', submissionId: 'sub-1' })),
+      sendDraft: vi.fn(async () => ({ emailId: 'em-1', submissionId: 'sub-1', refused: [] })),
       cancelSubmission: vi.fn(() => cancel.promise),
     } as Partial<JmapClient>)
     const draft = manager.openNew()
@@ -942,14 +942,14 @@ describe('review fixes', () => {
   })
 
   it('warns before leaving while a send request is still on its way', async () => {
-    const held = deferred<{ emailId: string; submissionId: string }>()
+    const held = deferred<{ emailId: string; submissionId: string; refused: never[] }>()
     const { manager } = managerWith({ sendDraft: vi.fn(() => held.promise) } as Partial<JmapClient>)
     const draft = manager.openNew()
     manager.update(draft.key, { to: ['lena@example.test'], subject: 'Hi' })
     const sending = manager.send(draft.key)
     await flushAsync()
     expect(manager.hasPendingSends).toBe(true)
-    held.resolve({ emailId: 'em-1', submissionId: 'sub-1' })
+    held.resolve({ emailId: 'em-1', submissionId: 'sub-1', refused: [] })
     await sending
     await flushAsync()
     expect(manager.hasPendingSends).toBe(false)
@@ -957,7 +957,7 @@ describe('review fixes', () => {
 
   it('reopens a message that came back from Sent as unsaved so it is saved again', async () => {
     const { manager, notices } = managerWith({
-      sendDraft: vi.fn(async () => ({ emailId: 'em-1', submissionId: 'sub-1' })),
+      sendDraft: vi.fn(async () => ({ emailId: 'em-1', submissionId: 'sub-1', refused: [] })),
       cancelSubmission: vi.fn(async () => 'canceled-in-sent' as const),
     } as Partial<JmapClient>)
     const draft = manager.openNew()
