@@ -23,7 +23,8 @@ describe('Sesame Mail UI', () => {
     await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
     await fireEvent.click(screen.getByRole('menuitem', { name: 'Unlock key' }))
     expect(screen.getByRole('heading', { name: 'Encryption' })).toBeTruthy()
-    await waitFor(() => expect(document.activeElement?.getAttribute('aria-label')).toBe('Armored private key'))
+    await waitFor(() => expect(document.activeElement?.getAttribute('aria-label')).toBeNull())
+    await waitFor(() => expect(document.activeElement?.textContent).toBe('Choose file'))
   })
 
   it('turns off an alias only after confirming and opens quiet encryption details only on lock click', async () => {
@@ -83,6 +84,7 @@ describe('Sesame Mail UI', () => {
     render(App)
     await openSettings()
     await fireEvent.click(screen.getByRole('button', { name: 'Encryption' }))
+    await fireEvent.click(screen.getByRole('button', { name: 'Paste the key instead' }))
     const keyField = screen.getByLabelText('Armored private key')
     expect(keyField.tagName).toBe('TEXTAREA')
     expect(keyField.getAttribute('autocomplete')).toBe('off')

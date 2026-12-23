@@ -4,7 +4,7 @@ import App from '../src/App.svelte'
 import { DraftManager } from '../src/lib/drafts.svelte'
 import { NoticeCenter } from '../src/lib/notices.svelte'
 import { ACCOUNT_API, ADDRESS, FakeServer, ISSUER, JMAP, endLiveSession, json, startLiveSession } from './support/liveServer'
-import { openSettings } from './support/ui'
+import { openSettings, newPassphrase } from './support/ui'
 
 let server: FakeServer
 
@@ -455,7 +455,12 @@ describe('opening a mailbox', () => {
     await screen.findByRole('heading', { name: 'Open your mailbox' })
     expect(screen.getByText(ADDRESS)).toBeTruthy()
     expect(screen.queryByRole('textbox')).toBeNull()
-    await fireEvent.click(screen.getByRole('button', { name: 'Open mailbox' }))
+    await newPassphrase(`${ADDRESS.split('@')[1]} tidewxy`, 'Open mailbox')
+    expect(screen.getByRole('alert').textContent).toContain('too easy to guess')
+    await newPassphrase('fictional words here', 'Open mailbox', 'fictional words her')
+    expect(screen.getByRole('alert').textContent).toContain("don't match")
+    expect(activations()).toEqual([])
+    await newPassphrase('fictional words here', 'Open mailbox')
     await waitFor(() => expect(screen.getAllByRole('button', { name: /Account menu/ }).length).toBeGreaterThan(0))
     expect(activations()).toEqual([{}])
   })
@@ -465,7 +470,7 @@ describe('opening a mailbox', () => {
     render(App)
     await screen.findByRole('heading', { name: 'Open your mailbox' })
     expect(screen.getByText('Your mailbox opens on your Sesame username.')).toBeTruthy()
-    await fireEvent.click(screen.getByRole('button', { name: 'Open mailbox' }))
+    await newPassphrase('fictional words here', 'Open mailbox')
     await screen.findByText('Choose a username in your Sesame account first. It becomes your Mail address.')
     const accountLink = screen.getByRole('link', { name: 'Open your account' })
     expect(accountLink.getAttribute('href')).toBe(`${ISSUER}/account`)
@@ -510,7 +515,7 @@ describe('sign out', () => {
     await signIn()
     await signOutFromMenu()
     expect(screen.getByRole('button', { name: 'Sign in with Sesame' })).toBeTruthy()
-    expect(navigation.urls).toHaveLength(1)
+    await waitFor(() => expect(navigation.urls).toHaveLength(1))
     const target = new URL(navigation.urls[0])
     expect(`${target.origin}${target.pathname}`).toBe(`${ISSUER}/oauth/end_session`)
     expect(target.searchParams.get('id_token_hint')).toBe('fictional.id.token')

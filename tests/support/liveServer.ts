@@ -40,6 +40,7 @@ export class FakeServer {
   blocked: Array<{ id: string; address: string }> = []
   scripts: Array<{ id: string; name: string; isActive: boolean }> = []
   settingsUsing: string[][] = []
+  keyBackup: { version: number; fingerprint: string | null; sealed: string | null } = { version: 0, fingerprint: null, sealed: null }
   private nextId = 1
 
   route(key: string, handler: Handler): void {
@@ -80,6 +81,15 @@ export class FakeServer {
         return json({ sub: 'pairwise-subject-1', email: 'mira@example.test' })
       case `GET ${ACCOUNT_API}/v1/mail/mailbox`:
         return json({ primaryAddress: ADDRESS, aliases: [], customDomains: [], planTier: 'free', quotaBytes: 15e9, usedBytes: 1e9 })
+      case `GET ${ACCOUNT_API}/v1/mail/key-backup`:
+        return json(this.keyBackup)
+      case `PUT ${ACCOUNT_API}/v1/mail/key-backup`:
+      case `DELETE ${ACCOUNT_API}/v1/mail/key-backup`: {
+        const input = body as { version: number; fingerprint?: string; sealed?: string }
+        if (input.version !== this.keyBackup.version) return json({ error: { code: 'mail_key_backup_changed' } }, 409)
+        this.keyBackup = { version: input.version + 1, fingerprint: input.fingerprint ?? null, sealed: input.sealed ?? null }
+        return json(this.keyBackup)
+      }
       case `GET ${ACCOUNT_API}/v1/mail/app-passwords`:
         return json({ appPasswords: [] })
       case `GET ${ACCOUNT_API}/v1/mail/preferences`:

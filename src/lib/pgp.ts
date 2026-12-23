@@ -77,6 +77,22 @@ export async function unlockPrivateKey(
   return openpgp.decryptKey({ privateKey: encrypted, passphrase })
 }
 
+export function exportOpenKey(key: OpenPGP.PrivateKey): string {
+  return key.armor()
+}
+
+export async function importOpenKey(armoredKey: string): Promise<OpenPGP.PrivateKey> {
+  const openpgp = await loadOpenPgp()
+  const key = await openpgp.readPrivateKey({ armoredKey })
+  if (!key.isDecrypted()) throw new Error('The kept key is still locked.')
+  return key
+}
+
+export async function lockKey(key: OpenPGP.PrivateKey, passphrase: string): Promise<string> {
+  const openpgp = await loadOpenPgp()
+  return (await openpgp.encryptKey({ privateKey: key, passphrase })).armor()
+}
+
 export async function encryptForRecipients(
   plaintext: string,
   recipientArmoredPublicKeys: string[],
@@ -297,6 +313,19 @@ export async function encryptWithPassphrase(text: string, passphrase: string): P
   const openpgp = await loadOpenPgp()
   const message = await openpgp.createMessage({ text })
   return String(await openpgp.encrypt({ message, passwords: [passphrase], format: 'armored' }))
+}
+
+export async function encryptKeyBackup(text: string, passphrase: string): Promise<string> {
+  const openpgp = await loadOpenPgp()
+  const message = await openpgp.createMessage({ text })
+  return String(
+    await openpgp.encrypt({
+      message,
+      passwords: [passphrase],
+      format: 'armored',
+      config: { aeadProtect: false, s2kType: openpgp.enums.s2k.argon2, s2kArgon2Params: { passes: 3, parallelism: 4, memoryExponent: 16 } },
+    }),
+  )
 }
 
 export async function decryptWithPassphrase(armoredMessage: string, passphrase: string): Promise<string> {

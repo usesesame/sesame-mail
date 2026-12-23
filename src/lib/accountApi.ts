@@ -18,6 +18,21 @@ export interface SealedKeyPins {
   sealed: string | null
 }
 
+export interface SealedKeyBackup {
+  version: number
+  fingerprint: string | null
+  sealed: string | null
+}
+
+export function parseSealedKeyBackup(raw: unknown): SealedKeyBackup {
+  const value = raw as Partial<Record<keyof SealedKeyBackup, unknown>> | null
+  const text = (item: unknown): item is string | null => item === null || typeof item === 'string'
+  if (!value || typeof value !== 'object' || !Number.isSafeInteger(value.version) || (value.version as number) < 0 || !text(value.fingerprint) || !text(value.sealed)) {
+    throw new Error('The key backup reply is malformed.')
+  }
+  return { version: value.version as number, fingerprint: value.fingerprint, sealed: value.sealed }
+}
+
 export class KeyPinConflictError extends Error {
   constructor() {
     super('Saved keys changed on another device.')
@@ -191,6 +206,18 @@ export class MailAccountApi {
       if (err instanceof AccountApiError && err.status === 409) throw new KeyPinConflictError()
       throw err
     }
+  }
+
+  async getKeyBackup(): Promise<SealedKeyBackup> {
+    return parseSealedKeyBackup(await this.request<unknown>('GET', '/v1/mail/key-backup'))
+  }
+
+  async putKeyBackup(version: number, fingerprint: string, sealed: string): Promise<SealedKeyBackup> {
+    return parseSealedKeyBackup(await this.request<unknown>('PUT', '/v1/mail/key-backup', { version, fingerprint, sealed }))
+  }
+
+  async removeKeyBackup(version: number): Promise<SealedKeyBackup> {
+    return parseSealedKeyBackup(await this.request<unknown>('DELETE', '/v1/mail/key-backup', { version }))
   }
 
   claimDomain(domain: string): Promise<MailCustomDomain> {

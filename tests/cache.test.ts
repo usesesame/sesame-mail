@@ -144,7 +144,7 @@ describe('encrypted mail cache', () => {
     expect(await rawDump(factory, await cacheName(ORIGIN, ACCOUNT))).not.toContain('Decrypted secret')
     const again = await open(factory)
     const stored = again!.snapshot!.messages[0]
-    expect(stored.preview).toBe('Encrypted message')
+    expect(stored.preview).toBe('Open to read')
     expect(stored.subject).toBe('[...]')
     expect(stored.outerSubject).toBeUndefined()
     expect(stored.security.decrypted).toBe(false)
@@ -191,7 +191,7 @@ describe('encrypted mail cache', () => {
     const stored = again!.snapshot!.messages[0]
     expect(stored.mailboxIds).toEqual(['b'])
     expect(stored.unread).toBe(false)
-    expect(stored.preview).toBe('Encrypted message')
+    expect(stored.preview).toBe('Open to read')
     again!.close()
   })
 

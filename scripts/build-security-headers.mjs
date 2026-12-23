@@ -27,7 +27,7 @@ export function securityHeaderLines(env) {
   const proxyOrigin = parseOrigin(env.VITE_SESAME_IMAGE_PROXY_ORIGIN)
   if (proxyOrigin) imageOrigins.add(proxyOrigin)
   return [
-    `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src ${[...imageOrigins].join(' ')}; connect-src ${[...connectOrigins].join(' ')}; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'`,
+    `Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src ${[...imageOrigins].join(' ')}; connect-src ${[...connectOrigins].join(' ')}; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'`,
     'Cross-Origin-Opener-Policy: same-origin',
     'Referrer-Policy: no-referrer',
     'X-Content-Type-Options: nosniff',

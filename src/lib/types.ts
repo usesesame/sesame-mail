@@ -1,5 +1,7 @@
 import type { HeaderInfo } from './mailHeaders'
 
+export const LOCKED_PREVIEW = 'Open to read'
+
 export type MailboxRole = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash'
 
 export type SystemRole = MailboxRole | 'junk' | 'snoozed'

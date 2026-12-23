@@ -87,6 +87,8 @@ test('vite build with every live setting and the demo build both succeed', () =>
 test('the image policy allows https images while connections stay on Sesame servers', async () => {
   const { securityHeaderLines } = await import('./build-security-headers.mjs')
   const policy = securityHeaderLines({ VITE_SESAME_JMAP_URL: 'https://engine.example.invalid', VITE_SESAME_ACCOUNT_API_URL: 'https://api.example.invalid' })[0]
+  assert.ok(policy.includes("; script-src 'self' 'wasm-unsafe-eval'; "))
+  assert.ok(!policy.includes("'unsafe-eval'"))
   assert.match(policy, /img-src 'self' https:;/)
   assert.match(policy, /connect-src 'self' https:\/\/engine\.example\.invalid https:\/\/api\.example\.invalid;/)
   assert.doesNotMatch(policy, /img-src[^;]*(?:data:|http:|\*)/)

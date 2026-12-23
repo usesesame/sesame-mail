@@ -1,3 +1,4 @@
+import { LOCKED_PREVIEW } from './types'
 import type * as OpenPGP from 'openpgp'
 import { normalizePinAddress, type KeyPinStore } from './keyPins'
 import { HIDDEN_SUBJECT, buildEncryptedMessage, buildProtectedInnerMime, buildSealedDraftMime, newMessageId, parseMime, parseSealedDraft, type MimeBody, type OuterHeaders, type SealedDraft } from './mime'
@@ -337,7 +338,7 @@ export function lockMessages<T extends { subject?: string; outerSubject?: string
           outerSubject: undefined,
           textBody: '',
           htmlBody: undefined,
-          preview: 'Encrypted message',
+          preview: LOCKED_PREVIEW,
           decryptedAttachments: undefined,
           security: { encrypted: false, decrypted: false, signed: false, verified: false },
         }

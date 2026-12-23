@@ -1305,6 +1305,91 @@ select:focus-visible {
   font-size: var(--type-1);
 }
 
+.key-unlock,
+.new-key {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.surface-list > .key-unlock,
+.surface-list > .new-key {
+  padding: 0 var(--space-5) var(--space-5);
+}
+
+.surface-list > .key-unlock + .list-row,
+.surface-list > .new-key + .list-row {
+  border-top: 1px solid var(--border-soft);
+}
+
+.key-unlock .row-note {
+  margin: 0;
+}
+
+.new-key .field .row-note {
+  margin: 0;
+  font-weight: var(--weight-regular);
+}
+
+.key-unlock > .text-link {
+  justify-self: start;
+  font-size: var(--type-2);
+}
+
+.key-unlock textarea {
+  font-family: var(--font-code);
+  font-size: var(--type-1);
+}
+
+.key-drop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px dashed var(--text-muted);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  font-size: var(--type-2);
+}
+
+.key-unlock.dragging .key-drop {
+  border-color: var(--focus-ring);
+  border-style: solid;
+  color: var(--text-heading);
+}
+
+.key-drop-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.key-pass {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: var(--space-2);
+}
+
+.new-key > .primary-button {
+  justify-self: start;
+}
+
+.auth-card .new-key > .primary-button {
+  justify-self: stretch;
+}
+
+.unlock-panel {
+  max-width: 34rem;
+}
+
+.unlock-panel h3 {
+  margin: 0 0 var(--space-2);
+  color: var(--text-heading);
+  font-size: var(--type-3);
+  font-weight: var(--weight-bold);
+}
+
 .switch {
   position: relative;
   width: 36px;
@@ -3136,6 +3221,11 @@ select:focus-visible {
 
   .list-row .segmented {
     justify-self: start;
+  }
+
+  .surface-list > .key-unlock,
+  .surface-list > .new-key {
+    padding: 0 var(--space-4) var(--space-4);
   }
 
   .inline-form,
