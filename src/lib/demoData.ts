@@ -5,6 +5,7 @@ import type { PinApi } from './keyPins'
 import type { JmapMailboxRecord } from './mailboxes'
 import type { WkdResult } from './wkd'
 import type { MailAlias, MailAppPassword, MailMessage, StorageSnapshot } from './types'
+import { LOCKED_PREVIEW } from './types'
 
 export const DEMO_ACCOUNT_ADDRESS = 'mira@mail.example.test'
 
@@ -266,7 +267,7 @@ export async function createDemoEncryption(): Promise<{
       to: [{ name: 'Mira', email: DEMO_ACCOUNT_ADDRESS }],
       receivedAt: '2026-12-06T16:40:00Z',
       subject: 'Door codes for Thursday',
-      preview: 'Encrypted message',
+      preview: LOCKED_PREVIEW,
       textBody: '',
       pgpArmor: String(armored),
       security: { encrypted: true, decrypted: false, signed: false, verified: false },

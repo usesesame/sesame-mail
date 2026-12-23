@@ -1,20 +1,27 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte'
+import { IDBFactory } from 'fake-indexeddb'
 import type * as OpenPGP from 'openpgp'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
 import { DraftManager } from '../src/lib/drafts.svelte'
+import { IDLE_LOCK_MS, IdleLock } from '../src/lib/idleLock'
 import { KeySession } from '../src/lib/keySession'
 import { ACCOUNT_API, ADDRESS, FakeServer, JMAP, endLiveSession, json, startLiveSession } from './support/liveServer'
-import { openSettings } from './support/ui'
+import { enterPassphrase, newPassphrase, openSettings, pasteKey } from './support/ui'
 
 const keys = vi.hoisted(() => ({
   generated: [] as Array<{ fingerprint: string; privateKeyArmored: string; publicKeyArmored: string }>,
   byArmor: new Map<string, string>(),
   decryptGate: Promise.resolve() as Promise<void>,
+  sealGate: Promise.resolve() as Promise<void>,
+  deviceGate: Promise.resolve() as Promise<void>,
   plaintext: '',
+  decrypts: 0,
+  seals: 0,
+  left: [] as string[],
 }))
 
-vi.mock('../src/lib/navigate', () => ({ navigateTo: () => undefined }))
+vi.mock('../src/lib/navigate', () => ({ navigateTo: (url: string) => { keys.left.push(url) } }))
 
 vi.mock('../src/lib/pgp', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/pgp')>()
@@ -31,12 +38,35 @@ vi.mock('../src/lib/pgp', async (importOriginal) => {
       return next
     },
     unlockPrivateKey: async (armored: string) => {
+      if (armored.includes('no passphrase')) throw new Error('Private key must be passphrase-protected.')
       const fingerprint = keys.byArmor.get(armored.trim())
       if (!fingerprint) throw new Error('Unable to unlock private key.')
       return fake(fingerprint)
     },
     checkOwnKey: async () => true,
+    encryptWithPassphrase: async (text: string, passphrase: string) => {
+      await keys.deviceGate
+      return btoa(JSON.stringify({ text, passphrase }))
+    },
+    encryptKeyBackup: async (text: string, passphrase: string) => {
+      keys.seals += 1
+      await keys.sealGate
+      return btoa(JSON.stringify({ text, passphrase }))
+    },
+    lockKey: async (key: OpenPGP.PrivateKey) => {
+      const armored = `-----BEGIN PGP PRIVATE KEY BLOCK-----\nrelocked ${key.getFingerprint()}\n-----END PGP PRIVATE KEY BLOCK-----`
+      keys.byArmor.set(armored, key.getFingerprint().toUpperCase())
+      return armored
+    },
+    decryptWithPassphrase: async (sealed: string, passphrase: string) => {
+      const record = JSON.parse(atob(sealed)) as { text: string; passphrase: string }
+      if (record.passphrase !== passphrase) throw new Error('Incorrect key passphrase')
+      return record.text
+    },
+    exportOpenKey: (key: OpenPGP.PrivateKey) => `open:${key.getFingerprint()}`,
+    importOpenKey: async (text: string) => fake(text.slice(5).toUpperCase()),
     decryptBytes: async () => {
+      keys.decrypts += 1
       await keys.decryptGate
       return { data: new TextEncoder().encode(keys.plaintext || 'Content-Type: text/plain; charset=utf-8\r\n\r\nsecret body 9901'), signed: false, verified: false }
     },
@@ -68,7 +98,12 @@ beforeEach(() => {
   keys.generated = []
   keys.byArmor = new Map([[ARMOR_A, FP_A]])
   keys.decryptGate = Promise.resolve()
+  keys.sealGate = Promise.resolve()
+  keys.deviceGate = Promise.resolve()
   keys.plaintext = ''
+  keys.decrypts = 0
+  keys.seals = 0
+  keys.left = []
   published = null
   mailboxFails = false
   server = new FakeServer()
@@ -94,14 +129,13 @@ async function openEncryption(): Promise<void> {
 }
 
 async function createKey(): Promise<void> {
-  await fireEvent.input(screen.getByLabelText('New key passphrase'), { target: { value: 'fictional passphrase 12' } })
-  await fireEvent.click(screen.getByRole('button', { name: 'Create and download key' }))
+  const replace = screen.queryByRole('button', { name: 'Replace key' })
+  if (replace) await fireEvent.click(replace)
+  await newPassphrase('fictional lantern copper tide', replace ? 'Create new key' : 'Create key')
 }
 
 async function unlockA(): Promise<void> {
-  await fireEvent.input(screen.getByLabelText('Armored private key'), { target: { value: ARMOR_A } })
-  await fireEvent.input(screen.getByLabelText('Unlock passphrase'), { target: { value: 'fictional passphrase 12' } })
-  await fireEvent.click(screen.getByRole('button', { name: 'Unlock' }))
+  await pasteKey(ARMOR_A, 'fictional passphrase 12')
 }
 
 async function menuItems(): Promise<string[]> {
@@ -119,7 +153,7 @@ describe('keys in a signed-in mailbox', () => {
     await openEncryption()
     await createKey()
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Key upload failed.'))
-    expect(screen.getByText('No key yet')).toBeTruthy()
+    expect(screen.getByText('Create your key')).toBeTruthy()
     expect(await menuItems()).not.toContain('Unlock key')
   })
 
@@ -151,9 +185,10 @@ describe('keys in a signed-in mailbox', () => {
     const staged = vi.spyOn(KeySession.prototype, 'stageSwitch')
     const locked = vi.spyOn(KeySession.prototype, 'lock')
     await createKey()
-    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain("Your new key is published but couldn't be unlocked here."))
-    await waitFor(() => expect(screen.getByLabelText('Armored private key')).toBeTruthy())
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain("Your new key is ready but couldn't be unlocked here."))
+    await waitFor(() => expect(screen.getByLabelText('Unlock passphrase')).toBeTruthy())
     expect(screen.queryByText('Unlocked')).toBeNull()
+    expect(screen.queryByText('Drop your key file here')).toBeNull()
     expect(staged).toHaveBeenCalledTimes(2)
     expect(locked).toHaveBeenCalledTimes(1)
     expect(staged.mock.invocationCallOrder[1]).toBeGreaterThan(locked.mock.invocationCallOrder[0])
@@ -191,9 +226,9 @@ describe('keys in a signed-in mailbox', () => {
     await waitFor(() => expect(Object.keys(window.localStorage)).toContain(`sesame-mail:pin-seq:${ADDRESS}`))
     await fireEvent.click(screen.getByRole('button', { name: 'Lock key' }))
     await waitFor(() => expect(screen.getAllByText('Key locked.').length).toBeGreaterThan(0))
-    expect(screen.getByLabelText('Armored private key')).toBeTruthy()
+    expect(screen.getByLabelText('Unlock passphrase')).toBeTruthy()
     expect(screen.queryByText(/Unlock your current key first/)).toBeNull()
-    expect(screen.getByText("Mail sent to your current key won't open with a new key.")).toBeTruthy()
+    expect(screen.getByText(/Only do this if someone else may have your key/)).toBeTruthy()
   })
 
   it('does not show a decrypted body on a message the server changed while it was decrypting', async () => {
@@ -220,7 +255,6 @@ describe('keys in a signed-in mailbox', () => {
     await fireEvent.click(screen.getAllByRole('button', { name: /^Inbox/ })[0])
     await waitFor(() => expect(document.querySelector('[data-message-id="m-secret"]')).toBeTruthy())
     await fireEvent.click(document.querySelector('[data-message-id="m-secret"]') as HTMLElement)
-    await fireEvent.click(await screen.findByRole('button', { name: 'Decrypt' }))
     server.messages = [encrypted('Kai')]
     await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
     await waitFor(() => expect(document.querySelector('[data-message-id="m-secret"]')?.textContent).toContain('Kai'))
@@ -253,7 +287,6 @@ describe('keys in a signed-in mailbox', () => {
     await waitFor(() => expect(document.querySelector('[data-message-id="m-hidden"]')).toBeTruthy())
     expect(document.querySelector('[data-message-id="m-hidden"]')?.textContent).toContain('[...]')
     await fireEvent.click(document.querySelector('[data-message-id="m-hidden"]') as HTMLElement)
-    await fireEvent.click(await screen.findByRole('button', { name: 'Decrypt' }))
     await waitFor(() => expect(document.body.textContent).toContain('secret body 9903'))
     expect(document.querySelector('[data-message-id="m-hidden"]')?.textContent).toContain('Quarterly plan')
     expect(document.querySelector('[data-message-id="m-hidden"]')?.textContent).not.toContain('[...]')
@@ -295,6 +328,672 @@ describe('keys in a signed-in mailbox', () => {
     expect(mbox).not.toContain('Gone note')
   })
 
+})
+
+describe('a key that stays open in this browser', () => {
+  const SEALED = {
+    id: 'm-secret', mailboxIds: { 'mb-in': true }, subject: 'Sealed note', from: [{ name: 'Lena', email: 'lena@example.test' }],
+    receivedAt: '2026-12-07T10:00:00Z', textBody: [{ partId: '1' }], keywords: { $seen: true },
+    bodyValues: { '1': { value: '-----BEGIN PGP MESSAGE-----\n\nwcBMA0fake9902\n-----END PGP MESSAGE-----' } },
+  }
+  const OTHER = { ...SEALED, id: 'm-plain', subject: 'Plain note', bodyValues: { '1': { value: 'plain body 9904' } } }
+  const PASS = 'fictional passphrase 12'
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 30))
+
+  beforeEach(() => {
+    published = FP_A
+    server.messages = [SEALED, OTHER]
+    vi.stubGlobal('indexedDB', new IDBFactory())
+  })
+
+  afterEach(settle)
+
+  async function reload(): Promise<void> {
+    await settle()
+    cleanup()
+    endLiveSession()
+    vi.stubGlobal('indexedDB', factory)
+    startLiveSession(server)
+    await signIn()
+  }
+
+  let factory: IDBFactory
+
+  async function start(): Promise<void> {
+    factory = globalThis.indexedDB
+    await signIn()
+  }
+
+  function keptKey(): Promise<unknown> {
+    return new Promise((resolve, reject) => {
+      const request = factory.open('sesame-mail-open-key', 1)
+      request.onupgradeneeded = () => request.result.createObjectStore('keys')
+      request.onerror = () => reject(request.error)
+      request.onsuccess = () => {
+        const read = request.result.transaction('keys').objectStore('keys').get('current')
+        read.onsuccess = () => {
+          request.result.close()
+          resolve(read.result)
+        }
+      }
+    })
+  }
+
+  async function openNote(id = 'm-secret'): Promise<void> {
+    await waitFor(() => expect(document.querySelector(`[data-message-id="${id}"]`)).toBeTruthy())
+    await fireEvent.click(document.querySelector(`[data-message-id="${id}"]`) as HTMLElement)
+  }
+
+  async function choose(name: string, text: string): Promise<void> {
+    const file = new File([text], name)
+    file.text = async () => text
+    await fireEvent.change(screen.getByLabelText('Key file'), { target: { files: [file] } })
+  }
+
+  async function unlocked(): Promise<void> {
+    await openNote()
+    await screen.findByText('Unlock your mail to read this')
+    await pasteKey(ARMOR_A, PASS)
+    await waitFor(() => expect(document.body.textContent).toContain('secret body 9901'))
+    await waitFor(() => expect(Object.keys(window.localStorage).some((name) => name.startsWith('sesame-mail:device-key:'))).toBe(true))
+  }
+
+  it('opens the message in place from a chosen key file, then opens mail by itself after a reload', async () => {
+    await start()
+    await openNote()
+    expect(await screen.findByText('Unlock your mail to read this')).toBeTruthy()
+    await choose('my-key.asc', ARMOR_A)
+    await screen.findByText('my-key.asc')
+    await enterPassphrase(PASS)
+    await waitFor(() => expect(document.body.textContent).toContain('secret body 9901'))
+    await reload()
+    await openNote()
+    await waitFor(() => expect(document.body.textContent).toContain('secret body 9901'))
+    expect(screen.queryByText('Unlock your mail to read this')).toBeNull()
+  })
+
+  it('takes a dropped key file and refuses other files with a reason', async () => {
+    await start()
+    await openNote()
+    const form = (await screen.findByLabelText('Key file')).closest('form') as HTMLFormElement
+    const drop = async (name: string, text: string): Promise<void> => {
+      const file = new File([text], name)
+      file.text = async () => text
+      await fireEvent.drop(form, { dataTransfer: { files: [file] } })
+    }
+    await drop('notes.txt', 'shopping list')
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain("That isn't a private key."))
+    expect((screen.getByRole('button', { name: 'Unlock' }) as HTMLButtonElement).disabled).toBe(true)
+    await drop('key.asc', ARMOR_A)
+    await screen.findByText('key.asc')
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(document.body.textContent).not.toContain('fictional key a')
+  })
+
+  it.each([
+    ['Lock key', async () => { await openEncryption(); await fireEvent.click(screen.getByRole('button', { name: 'Lock key' })) }],
+    ['the 15 minute lock', async () => { await openEncryption(); await fireEvent.click(screen.getByRole('switch', { name: 'Lock after 15 minutes' })) }],
+  ])('asks for the passphrase after a reload once %s was used', async (_name, act) => {
+    await start()
+    await unlocked()
+    await waitFor(async () => expect(await keptKey()).toBeTruthy())
+    await act()
+    await waitFor(async () => expect(await keptKey()).toBeUndefined())
+    await reload()
+    await openNote()
+    await screen.findByText('Unlock your mail to read this')
+    await settle()
+    expect(document.body.textContent).not.toContain('secret body 9901')
+    expect(screen.queryByText('Drop your key file here')).toBeNull()
+    await enterPassphrase(PASS)
+    await waitFor(() => expect(document.body.textContent).toContain('secret body 9901'))
+  })
+
+  it('needs the key file again after sign out', async () => {
+    await start()
+    await unlocked()
+    await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Sign out' }))
+    expect(document.body.textContent).not.toContain('secret body 9901')
+    await reload()
+    await openNote()
+    expect(await screen.findByText('Drop your key file here')).toBeTruthy()
+    await settle()
+    expect(document.body.textContent).not.toContain('secret body 9901')
+  })
+
+  it('does not reopen a key that was replaced on another device', async () => {
+    await start()
+    await unlocked()
+    published = FP_B
+    await reload()
+    await openNote()
+    await screen.findByText('Unlock your mail to read this')
+    await settle()
+    expect(document.body.textContent).not.toContain('secret body 9901')
+  })
+
+  it('does not keep the key when the 15 minute lock is on', async () => {
+    window.localStorage.setItem('sesame-mail.preferences', JSON.stringify({ lockWhenIdle: true }))
+    await start()
+    await unlocked()
+    await settle()
+    expect(await keptKey()).toBeUndefined()
+  })
+
+  it('keeps the 15 minute lock another tab turned on when this tab saves another setting', async () => {
+    await start()
+    const stored = () => JSON.parse(window.localStorage.getItem('sesame-mail.preferences') ?? '{}') as { lockWhenIdle?: boolean; sidebarCollapsed?: boolean }
+    window.localStorage.setItem('sesame-mail.preferences', JSON.stringify({ ...stored(), lockWhenIdle: true }))
+    const before = stored().sidebarCollapsed ?? false
+    await fireEvent.click(screen.getByRole('button', { name: /sidebar/i }))
+    await waitFor(() => expect(stored().sidebarCollapsed).toBe(!before))
+    expect(stored().lockWhenIdle).toBe(true)
+    await openEncryption()
+    await waitFor(() => expect(screen.getByRole('switch', { name: 'Lock after 15 minutes' }).getAttribute('aria-checked')).toBe('true'))
+    window.localStorage.setItem('sesame-mail.preferences', JSON.stringify({ ...stored(), lockWhenIdle: false }))
+    await openSettings()
+    await fireEvent.click(screen.getByRole('button', { name: /^Appearance|^General/ }))
+    await fireEvent.click(screen.getByRole('radio', { name: 'Dark' }))
+    expect(stored().lockWhenIdle).toBe(false)
+    window.localStorage.setItem('sesame-mail.preferences', JSON.stringify({ ...stored(), lockWhenIdle: true }))
+    await fireEvent.click(screen.getByRole('radio', { name: 'Light' }))
+    expect(stored().lockWhenIdle).toBe(true)
+    await openEncryption()
+    expect(screen.getByRole('switch', { name: 'Lock after 15 minutes' }).getAttribute('aria-checked')).toBe('true')
+    await fireEvent.click(screen.getByRole('switch', { name: 'Lock after 15 minutes' }))
+    expect(stored().lockWhenIdle).toBe(false)
+  })
+
+  it('keeps the 15 minute lock on when the browser refuses to save settings', async () => {
+    await start()
+    await openEncryption()
+    const refuse = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('full', 'QuotaExceededError') })
+    try {
+      await fireEvent.click(screen.getByRole('switch', { name: 'Lock after 15 minutes' }))
+      await fireEvent.click(screen.getByRole('button', { name: /sidebar/i }))
+      expect(screen.getByRole('switch', { name: 'Lock after 15 minutes' }).getAttribute('aria-checked')).toBe('true')
+    } finally {
+      refuse.mockRestore()
+    }
+  })
+
+  it('says in the message when the account could not be checked for a key', async () => {
+    const path = `GET ${ACCOUNT_API}/v1/mail/key-backup`
+    server.route(path, () => json({ error: { code: 'unavailable' } }, 503))
+    await start()
+    await openNote()
+    expect(await screen.findByText("We couldn't check your account for your key.")).toBeTruthy()
+    server.overrides.delete(path)
+    await fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(screen.queryByText("We couldn't check your account for your key.")).toBeNull())
+    expect(await screen.findByText('Drop your key file here')).toBeTruthy()
+  })
+
+  it('does not keep a new key that was locked while its account copy was still saving', async () => {
+    let release!: () => void
+    keys.sealGate = new Promise<void>((resolve) => { release = resolve })
+    published = null
+    keys.generated.push(keyPair(FP_B))
+    server.route(`PUT ${ACCOUNT_API}/v1/mail/pgp-key`, () => {
+      published = FP_B
+      return json(profile())
+    })
+    await start()
+    await openEncryption()
+    await newPassphrase('fictional lantern copper tide', 'Create key')
+    await waitFor(() => expect(keys.seals).toBe(1))
+    await fireEvent.click(await screen.findByRole('button', { name: 'Lock key' }))
+    await screen.findByText('Locked')
+    release()
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Your key is ready.'))
+    await settle()
+    expect(await keptKey()).toBeUndefined()
+  })
+
+  it('erases the kept key before it leaves for the sign out page', async () => {
+    await start()
+    await unlocked()
+    await waitFor(async () => expect(await keptKey()).toBeTruthy())
+    const blocked = await new Promise<IDBDatabase>((resolve) => {
+      const request = factory.open('sesame-mail-open-key', 1)
+      request.onsuccess = () => resolve(request.result)
+    })
+    const store = blocked.transaction('keys', 'readwrite').objectStore('keys')
+    let hold = true
+    const spin = (): void => { store.get('current').onsuccess = () => { if (hold) spin() } }
+    spin()
+    await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Sign out' }))
+    await settle()
+    expect(keys.left).toEqual([])
+    hold = false
+    await waitFor(() => expect(keys.left).toHaveLength(1))
+    expect(await keptKey()).toBeUndefined()
+    blocked.close()
+  })
+
+  it('leaves no locked copy when sign out happens while it was being saved', async () => {
+    let release!: () => void
+    keys.deviceGate = new Promise<void>((resolve) => { release = resolve })
+    await start()
+    await openNote()
+    await screen.findByText('Unlock your mail to read this')
+    await pasteKey(ARMOR_A, PASS)
+    await waitFor(() => expect(document.body.textContent).toContain('secret body 9901'))
+    await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Sign out' }))
+    release()
+    await settle()
+    expect(Object.keys(window.localStorage).filter((name) => name.startsWith('sesame-mail:device-key:'))).toEqual([])
+  })
+
+  it('still opens mail for this visit when the browser refuses to keep the key', async () => {
+    vi.stubGlobal('indexedDB', { open: () => { throw new Error('blocked') } })
+    await start()
+    await unlocked()
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('drops text that finishes decrypting after another message was opened or the key was locked', async () => {
+    let release!: () => void
+    keys.decryptGate = new Promise<void>((resolve) => { release = resolve })
+    await start()
+    await openNote()
+    await screen.findByText('Unlock your mail to read this')
+    await pasteKey(ARMOR_A, PASS)
+    await screen.findByText('Opening your message...')
+    await openNote('m-plain')
+    await openEncryption()
+    await fireEvent.click(await screen.findByRole('button', { name: 'Lock key' }))
+    release()
+    await settle()
+    await fireEvent.click(screen.getAllByRole('button', { name: /^Inbox/ })[0])
+    await openNote()
+    await screen.findByText('Unlock your mail to read this')
+    expect(document.body.textContent).not.toContain('secret body 9901')
+  })
+
+  it('waits for the saved sender keys before it opens a message by itself', async () => {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    server.route(`GET ${ACCOUNT_API}/v1/mail/key-pins`, async () => {
+      await held
+      return json({ version: 0, sealed: null })
+    })
+    await start()
+    await openNote()
+    await screen.findByText('Unlock your mail to read this')
+    await pasteKey(ARMOR_A, PASS)
+    await screen.findByText('Opening your message...')
+    await settle()
+    expect(keys.decrypts).toBe(0)
+    release()
+    await waitFor(() => expect(document.body.textContent).toContain('secret body 9901'))
+    expect(keys.decrypts).toBe(1)
+  })
+
+  it('deletes the kept key when the key is replaced, even if the new one does not open', async () => {
+    keys.generated.push(keyPair(FP_B))
+    server.route(`PUT ${ACCOUNT_API}/v1/mail/pgp-key`, () => {
+      published = FP_B
+      mailboxFails = true
+      return json(profile())
+    })
+    await start()
+    await unlocked()
+    await waitFor(async () => expect(await keptKey()).toBeTruthy())
+    await openEncryption()
+    await createKey()
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain("couldn't be unlocked here"))
+    expect(await keptKey()).toBeUndefined()
+  })
+
+  it('refuses a key file that has no passphrase and stores nothing', async () => {
+    await start()
+    await openNote()
+    await screen.findByText('Unlock your mail to read this')
+    await pasteKey(ARMOR_A.replace('fictional key a', 'no passphrase'), PASS)
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('This key file has no passphrase'))
+    expect(await keptKey()).toBeUndefined()
+    expect(Object.keys(window.localStorage).filter((name) => name.startsWith('sesame-mail:device-key:'))).toEqual([])
+  })
+
+  it.each([true, false])('locks after 15 quiet minutes only when that is turned on: %s', async (on) => {
+    const started = vi.spyOn(IdleLock.prototype, 'start')
+    await start()
+    await unlocked()
+    if (on) {
+      await openEncryption()
+      await fireEvent.click(screen.getByRole('switch', { name: 'Lock after 15 minutes' }))
+      await fireEvent.click(screen.getAllByRole('button', { name: /^Inbox/ })[0])
+      await openNote()
+    }
+    const lock = started.mock.contexts[0] as IdleLock
+    const later = Date.now() + IDLE_LOCK_MS + 1000
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(later)
+    lock.check()
+    clock.mockRestore()
+    started.mockRestore()
+    await settle()
+    expect(document.body.textContent?.includes('secret body 9901')).toBe(!on)
+    expect(screen.queryByText('Unlock your mail to read this') !== null).toBe(on)
+  })
+
+  it('keeps the kept key when it could not be checked, and opens it on the next visit', async () => {
+    await start()
+    await unlocked()
+    await waitFor(async () => expect(await keptKey()).toBeTruthy())
+    let calls = 0
+    server.route(`GET ${ACCOUNT_API}/v1/mail/mailbox`, () => (++calls === 2 ? json({ error: { code: 'unavailable' } }, 503) : json(profile())))
+    await reload()
+    await openNote()
+    await screen.findByText('Unlock your mail to read this')
+    expect(await keptKey()).toBeTruthy()
+    await reload()
+    await openNote()
+    await waitFor(() => expect(document.body.textContent).toContain('secret body 9901'))
+  })
+
+  it('says a changed message was not opened, instead of blaming the key', async () => {
+    keys.decryptGate = Promise.reject(new Error('Error decrypting message: Modification detected.'))
+    keys.decryptGate.catch(() => undefined)
+    await start()
+    await openNote()
+    await screen.findByText('Unlock your mail to read this')
+    await pasteKey(ARMOR_A, PASS)
+    expect(await screen.findByText("This message was changed or damaged, so it wasn't opened.")).toBeTruthy()
+  })
+
+  it('explains in the message, not in a notice, when it was locked with another key', async () => {
+    await start()
+    await unlocked()
+    keys.decryptGate = Promise.reject(new Error('Error decrypting message: Session key decryption failed.'))
+    keys.decryptGate.catch(() => undefined)
+    await reload()
+    await openNote()
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toBe("This message was locked with a different key, so it can't open."))
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy()
+    keys.decryptGate = Promise.resolve()
+    await fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(document.body.textContent).toContain('secret body 9901'))
+  })
+
+  it('says an unsigned message is stored encrypted, not that the sender encrypted it', async () => {
+    await start()
+    await unlocked()
+    await fireEvent.click(screen.getByRole('button', { name: 'Encryption details' }))
+    expect(await screen.findByText('The message text is stored encrypted with your key.')).toBeTruthy()
+    expect(document.body.textContent).not.toContain('encrypted and signed')
+  })
+})
+
+describe('a key backup in the account', () => {
+  const PASS = 'fictional lantern copper tide'
+  const BACKUP = `${ACCOUNT_API}/v1/mail/key-backup`
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 30))
+  const uploads = () => server.calls.filter((call) => call.method === 'PUT' && call.url === BACKUP)
+  const seal = (over: Record<string, unknown> = {}, passphrase = PASS) =>
+    btoa(JSON.stringify({ text: JSON.stringify({ v: 1, account: ADDRESS, fingerprint: FP_A, key: ARMOR_A, ...over }), passphrase }))
+
+  async function newDevice(): Promise<void> {
+    await settle()
+    cleanup()
+    endLiveSession()
+    window.localStorage.clear()
+    startLiveSession(server)
+    await signIn()
+    await openEncryption()
+  }
+
+  beforeEach(() => {
+    published = FP_A
+  })
+
+  it('is saved when a key is made and opens mail elsewhere with the passphrase alone', async () => {
+    published = null
+    keys.generated.push(keyPair(FP_B))
+    server.route(`PUT ${ACCOUNT_API}/v1/mail/pgp-key`, () => {
+      published = FP_B
+      return json(profile())
+    })
+    await signIn()
+    await openEncryption()
+    await newPassphrase('fictional tide', 'Create key')
+    expect(screen.getByRole('alert').textContent).toContain('at least 16 characters')
+    await newPassphrase('aaaabbbbaaaabbbbaaaa', 'Create key')
+    expect(screen.getByRole('alert').textContent).toContain('too easy to guess')
+    await newPassphrase(`${ADDRESS} 1234567890`, 'Create key')
+    expect(screen.getByRole('alert').textContent).toContain('too easy to guess')
+    expect(published).toBeNull()
+    await newPassphrase(PASS, 'Create key')
+    await waitFor(() => expect(server.keyBackup.fingerprint).toBe(FP_B))
+    expect(JSON.stringify(uploads()[0].body)).not.toContain('PRIVATE KEY')
+    await screen.findByText('On. Your passphrase is all you need on a new device.')
+    await newDevice()
+    await screen.findByText('Locked')
+    await screen.findByLabelText('Unlock passphrase')
+    expect(screen.queryByText('Drop your key file here')).toBeNull()
+    await enterPassphrase('fictional wrong copper tide')
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Wrong passphrase.'))
+    await enterPassphrase(PASS)
+    await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+  })
+
+  it('turns on for an existing key with a new strong passphrase and off again', async () => {
+    await signIn()
+    await openEncryption()
+    await screen.findByText('Off. Unlock your key to turn this on.')
+    await unlockA()
+    await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+    expect(uploads()).toHaveLength(0)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Turn on' }))
+    await newPassphrase('short words', 'Save')
+    await newPassphrase(PASS, 'Save', `${PASS}s`)
+    expect(uploads()).toHaveLength(0)
+    await newPassphrase(PASS, 'Save')
+    await waitFor(() => expect(server.keyBackup.version).toBe(1))
+    await fireEvent.click(await screen.findByRole('button', { name: 'Lock key' }))
+    await screen.findByText('Locked')
+    await enterPassphrase(PASS)
+    await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: 'Turn off' }))
+    expect(server.keyBackup.sealed).toBeTruthy()
+    expect(screen.getByText("You'll need your key file on a new device and after you sign out.")).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: 'Turn off' }))
+    await waitFor(() => expect(server.keyBackup).toEqual({ version: 2, fingerprint: null, sealed: null }))
+    await screen.findByRole('button', { name: 'Turn on' })
+    await fireEvent.click(screen.getByRole('button', { name: 'Lock key' }))
+    await enterPassphrase(PASS)
+    await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+  })
+
+  it.each([
+    ['another account', seal({ account: 'other@mail.example.test' }), FP_A],
+    ['another key inside', seal({ fingerprint: FP_B }), FP_A],
+    ['damaged content', 'not a sealed key', FP_A],
+  ])('does not open a backup with %s, and the key file still works', async (_name, sealed, fingerprint) => {
+    server.keyBackup = { version: 3, fingerprint, sealed }
+    await signIn()
+    await openEncryption()
+    await screen.findByLabelText('Unlock passphrase')
+    await enterPassphrase(PASS)
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Wrong passphrase.'))
+    await fireEvent.click(screen.getByRole('button', { name: 'Use a key file instead' }))
+    await waitFor(() => expect(screen.getByText('Drop your key file here')).toBeTruthy())
+    await unlockA()
+    await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+  })
+
+  it('asks for the key file when the backup is for a key that is no longer published', async () => {
+    server.keyBackup = { version: 3, fingerprint: FP_B, sealed: seal() }
+    await signIn()
+    await openEncryption()
+    expect(await screen.findByText('Drop your key file here')).toBeTruthy()
+  })
+
+  it('says so when a new key was not saved for other devices', async () => {
+    published = null
+    keys.generated.push(keyPair(FP_B))
+    server.route(`PUT ${ACCOUNT_API}/v1/mail/pgp-key`, () => {
+      published = FP_B
+      return json(profile())
+    })
+    server.route(`PUT ${BACKUP}`, () => json({ error: { code: 'unavailable' } }, 503))
+    await signIn()
+    await openEncryption()
+    await newPassphrase(PASS, 'Create key')
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain("it isn't saved for other devices yet"))
+    expect(screen.getByText('Unlocked')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Turn on' })).toBeTruthy()
+  })
+
+  it('says both when a new key neither opened nor reached the account', async () => {
+    published = null
+    keys.generated.push(keyPair(FP_B))
+    server.route(`PUT ${ACCOUNT_API}/v1/mail/pgp-key`, () => {
+      published = FP_B
+      mailboxFails = true
+      return json(profile())
+    })
+    server.route(`PUT ${BACKUP}`, () => json({ error: { code: 'unavailable' } }, 503))
+    await signIn()
+    await openEncryption()
+    await newPassphrase(PASS, 'Create key')
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain("couldn't be unlocked here"))
+    expect(screen.getByRole('alert').textContent).toContain("isn't saved for other devices yet")
+  })
+
+  it('says so when a first key was not saved for other devices', async () => {
+    let opened = false
+    published = null
+    keys.generated.push(keyPair(FP_B))
+    server.route(`GET ${ACCOUNT_API}/v1/mail/mailbox`, () => (opened ? json(profile()) : json({ error: { code: 'mail_not_found', message: 'Not found.' } }, 404)))
+    server.route(`POST ${ACCOUNT_API}/v1/mail/mailbox`, () => {
+      opened = true
+      return json(profile(), 201)
+    })
+    server.route(`PUT ${ACCOUNT_API}/v1/mail/pgp-key`, () => {
+      published = FP_B
+      return json(profile())
+    })
+    server.route(`PUT ${BACKUP}`, () => json({ error: { code: 'unavailable' } }, 503))
+    render(App)
+    await screen.findByRole('heading', { name: 'Open your mailbox' })
+    await newPassphrase(PASS, 'Open mailbox')
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain("it isn't saved for other devices yet"))
+    expect(uploads()).toHaveLength(1)
+  })
+
+  describe('after the key was replaced on another device', () => {
+    const REPLACED = 'Your key was replaced on another device. Enter the passphrase you chose there.'
+    const ARMOR_B = keyPair(FP_B).privateKeyArmored
+
+    async function replacedElsewhere(passphrase: string): Promise<void> {
+      await signIn()
+      await openEncryption()
+      await pasteKey(ARMOR_A, PASS)
+      await waitFor(() => expect(Object.keys(window.localStorage).some((name) => name.startsWith('sesame-mail:device-key:'))).toBe(true))
+      await settle()
+      cleanup()
+      endLiveSession()
+      published = FP_B
+      keys.byArmor.set(ARMOR_B, FP_B)
+      server.keyBackup = { version: 2, fingerprint: FP_B, sealed: seal({ fingerprint: FP_B, key: ARMOR_B }, passphrase) }
+      startLiveSession(server)
+      await signIn()
+      await openEncryption()
+      await screen.findByText('On. Your passphrase is all you need on a new device.')
+    }
+
+    it('opens the new key when it has the same passphrase, and keeps it here', async () => {
+      await replacedElsewhere(PASS)
+      await enterPassphrase(PASS)
+      await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+      await settle()
+      cleanup()
+      endLiveSession()
+      server.keyBackup = { version: 3, fingerprint: null, sealed: null }
+      startLiveSession(server)
+      await signIn()
+      await openEncryption()
+      await screen.findByText('Off. Unlock your key to turn this on.')
+      await screen.findByRole('button', { name: 'Use a key file instead' })
+      await enterPassphrase(PASS)
+      await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+    })
+
+    it('says the account was not checked when the new passphrase cannot be tried', async () => {
+      await replacedElsewhere('another copper lantern tide')
+      cleanup()
+      endLiveSession()
+      server.route(`GET ${BACKUP}`, () => json({ error: { code: 'unavailable' } }, 503))
+      startLiveSession(server)
+      await signIn()
+      await openEncryption()
+      await screen.findByText("Couldn't check this right now.")
+      await screen.findByRole('button', { name: 'Use a key file instead' })
+      await enterPassphrase('another copper lantern tide')
+      await waitFor(() => expect(screen.getByRole('alert').textContent).toContain("we couldn't check your account"))
+    })
+
+    it('asks for the new passphrase when the old one is typed', async () => {
+      await replacedElsewhere('another copper lantern tide')
+      await enterPassphrase(PASS)
+      await waitFor(() => expect(screen.getByRole('alert').textContent).toContain(REPLACED))
+      await enterPassphrase('another copper lantern tide')
+      await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+    })
+  })
+
+  it('keeps the key file way open when the backup cannot be checked', async () => {
+    server.route(`GET ${BACKUP}`, () => json({ error: { code: 'unavailable' } }, 503))
+    await signIn()
+    await openEncryption()
+    expect(await screen.findByText("Couldn't check this right now.")).toBeTruthy()
+    expect(screen.getByText('Drop your key file here')).toBeTruthy()
+    server.overrides.delete(`GET ${BACKUP}`)
+    server.keyBackup = { version: 1, fingerprint: FP_A, sealed: seal() }
+    await fireEvent.click(screen.getAllByRole('button', { name: 'Try again' })[0])
+    await waitFor(() => expect(screen.queryByText('Drop your key file here')).toBeNull())
+  })
+
+  it('uploads nothing after sign out while the key was being locked', async () => {
+    let release!: () => void
+    keys.sealGate = new Promise<void>((resolve) => { release = resolve })
+    await signIn()
+    await openEncryption()
+    await unlockA()
+    await fireEvent.click(await screen.findByRole('button', { name: 'Turn on' }))
+    await newPassphrase(PASS, 'Save')
+    await settle()
+    await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Sign out' }))
+    release()
+    await settle()
+    expect(uploads()).toHaveLength(0)
+    expect(Object.keys(window.localStorage).filter((name) => name.startsWith('sesame-mail:device-key:'))).toEqual([])
+    expect(screen.getByRole('button', { name: 'Sign in with Sesame' })).toBeTruthy()
+  })
+
+  it('opens nothing after sign out while the backup was still loading', async () => {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    server.keyBackup = { version: 1, fingerprint: FP_A, sealed: seal() }
+    server.route(`GET ${BACKUP}`, async () => {
+      await held
+      return json(server.keyBackup)
+    })
+    await signIn()
+    await openEncryption()
+    expect(await screen.findByText('Opening your key...')).toBeTruthy()
+    await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Sign out' }))
+    release()
+    await settle()
+    expect(screen.getByRole('button', { name: 'Sign in with Sesame' })).toBeTruthy()
+    expect(screen.queryByLabelText('Unlock passphrase')).toBeNull()
+  })
 })
 
 describe('a stored draft with an unlocked key', () => {

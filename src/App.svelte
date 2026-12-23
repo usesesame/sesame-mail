@@ -14,7 +14,7 @@
   import { DraftManager, formatSendTime, partlyCanceledMessage } from './lib/drafts.svelte'
   import { NoticeCenter } from './lib/notices.svelte'
   import { slidingSelection } from './lib/slidingSelection'
-  import { AccountApiError, MailAccountApi, type ServerMailPreferences } from './lib/accountApi'
+  import { AccountApiError, MailAccountApi, type SealedKeyBackup, type ServerMailPreferences } from './lib/accountApi'
   import { buildAccountLinks, formatBytes, formatStorage } from './lib/accountLinks'
   import {
     DEMO_ACCOUNT_ADDRESS,
@@ -69,15 +69,22 @@
   import {
     formatFingerprint,
     generateLocalKeyPair,
+    exportOpenKey,
+    importOpenKey,
+    lockKey as lockWithPassphrase,
     unlockPrivateKey,
   } from './lib/pgp'
   import { lockMessages, openSealedDraftMessage, revealSubject, sameEncryptedSource, readEncryptedMessage, type E2eeContext, type OpenedMessage } from './lib/e2ee'
   import { formatPinMark, parsePinMark, type PinMarks, type PinStoreState } from './lib/keyPins'
-  import { KeySession, MAILBOX_NOT_READY_MESSAGE, type PinCarryStore } from './lib/keySession'
+  import { KEY_NOT_PUBLISHED_MESSAGE, KeySession, MAILBOX_NOT_READY_MESSAGE, normalizeFingerprint, type PinCarryStore } from './lib/keySession'
   import type { MimeBody } from './lib/mime'
   import { FileVault } from './lib/fileVault'
   import { forgetDeviceKey, hasDeviceKey, openDeviceKey, saveDeviceKey } from './lib/deviceKey'
   import { IdleLock } from './lib/idleLock'
+  import { OpenKeyStore } from './lib/openKey'
+  import { backupMatches, openKeyBackup, sealKeyBackup, type KeyBackupState } from './lib/keyBackup'
+  import KeyUnlock from './lib/components/KeyUnlock.svelte'
+  import NewKeyForm from './lib/components/NewKeyForm.svelte'
   import { lookupWkdKey } from './lib/wkd'
   import { readRuntimeConfig } from './lib/runtimeConfig'
   import { DEMO_CHANGED_ADDRESS, createDemoEncryption, createDemoPinApi, demoWkdLookup } from './lib/demoData'
@@ -170,7 +177,6 @@
   let session = $state<OidcSession | null>(null)
   let needsMailboxActivation = $state(false)
   let claimNeedsUsername = $state(false)
-  let claimPassphrase = $state('')
   let claimBusy = $state(false)
   let claimError = $state('')
   let accountAddress = $state(isDemoMode ? DEMO_ACCOUNT_ADDRESS : '')
@@ -269,13 +275,23 @@
   let newAliasLocalPart = $state('')
   let newAliasNote = $state('')
   let newPasswordLabel = $state('')
-  let keyPassphrase = $state('')
-  let privateKeyInput = $state('')
-  let unlockKeyEl = $state<HTMLTextAreaElement | null>(null)
-  let unlockPassEl = $state<HTMLInputElement | null>(null)
-  let unlockPassphrase = $state('')
-  let keepKeyOnDevice = $state(false)
+  const openKeys = new OpenKeyStore()
+  let unlockForm = $state<{ focus: () => void } | null>(null)
+  let reopeningKey = $state(false)
+  let replacingKey = $state(false)
+  let openingMessage = $state('')
+  let openedAttempt = ''
+  let openProblem = $state('')
   let deviceKeyStored = $state(false)
+  let keyBackup = $state<KeyBackupState>('none')
+  let sealedBackup = $state.raw<SealedKeyBackup | null>(null)
+  let useKeyFile = $state(false)
+  let addingBackup = $state(false)
+  let confirmBackupOff = $state(false)
+  let changingBackup = $state(false)
+  const hasLockedCopy = $derived(deviceKeyStored || keyBackup === 'saved')
+  const passphraseIsEnough = $derived(hasLockedCopy && !useKeyFile)
+  const findingKey = $derived(reopeningKey || (keyBackup === 'loading' && !deviceKeyStored))
   let unlockedPrivateKey = $state.raw<OpenPGP.PrivateKey | null>(null)
   let e2eeContext = $state.raw<E2eeContext | null>(null)
   let pinState = $state<PinStoreState | 'none'>('none')
@@ -469,12 +485,13 @@
   }
 
   async function lockKey(): Promise<void> {
+    void openKeys.clear()
     if (!(await keySession.lock())) return
     showSecurityDetail = false
     notices.show('Key locked.')
   }
 
-  const NEW_KEY_NOT_UNLOCKED_MESSAGE = "Your new key is published but couldn't be unlocked here. Unlock it in Settings with the backup that downloaded."
+  const NEW_KEY_NOT_UNLOCKED_MESSAGE = "Your new key is ready but couldn't be unlocked here. Enter its passphrase to try again."
   const resolvedTheme = $derived(resolveTheme(preferences.theme, prefersDark))
   const pinNote = $derived(
     pinState === 'rollback'
@@ -502,11 +519,21 @@
     }
   })
 
+  let preferencesStored = true
+
+  function storePreferences(next: MailPreferences): void {
+    preferences = next
+    preferencesStored = savePreferences(preferenceStorage, next)
+  }
+
+  function sharedLock(): Pick<MailPreferences, 'lockWhenIdle'> {
+    return { lockWhenIdle: (preferenceStorage && preferencesStored ? loadPreferences(preferenceStorage) : preferences).lockWhenIdle }
+  }
+
   function updatePreferences(patch: Partial<MailPreferences>): void {
     const previous = preferences
-    preferences = { ...preferences, ...patch }
+    storePreferences({ ...preferences, ...sharedLock(), ...patch })
     if (preferences.remoteImages === 'never') imagesShownFor = new Set()
-    savePreferences(preferenceStorage, preferences)
     if (accountApi && ('remoteImages' in patch || 'smartCards' in patch || 'composeMode' in patch || 'undoSendSeconds' in patch)) {
       const api = accountApi
       const gen = guard.snapshot()
@@ -515,17 +542,17 @@
   }
 
   function applyServerPreferences(server: ServerMailPreferences): void {
-    preferences = {
+    storePreferences({
       ...preferences,
+      ...sharedLock(),
       remoteImages: server.remoteImages,
       smartCards: server.summaryCards,
       composeMode: server.composeMode ?? preferences.composeMode,
       undoSendSeconds: server.undoSendSeconds ?? preferences.undoSendSeconds,
-    }
+    })
     serverHasComposePrefs = server.composeMode !== undefined && server.undoSendSeconds !== undefined
     serverPrefsVersion = server.version
     if (preferences.remoteImages === 'never') imagesShownFor = new Set()
-    savePreferences(preferenceStorage, preferences)
   }
 
   async function saveServerPreferences(api: MailAccountApi, gen: number, previous: MailPreferences): Promise<void> {
@@ -560,14 +587,14 @@
         if (!guard.isCurrent(gen)) return
         serverPrefsVersion = null
       }
-      preferences = {
+      storePreferences({
         ...preferences,
+        ...sharedLock(),
         remoteImages: previous.remoteImages,
         smartCards: previous.smartCards,
         composeMode: previous.composeMode,
         undoSendSeconds: previous.undoSendSeconds,
-      }
-      savePreferences(preferenceStorage, preferences)
+      })
       notices.showError('Mail settings could not be saved. Try again.')
     }
   }
@@ -615,8 +642,7 @@
   async function openUnlock(): Promise<void> {
     openSettings('encryption')
     await tick()
-    const target = deviceKeyStored ? unlockPassEl : unlockKeyEl
-    target?.focus()
+    unlockForm?.focus()
   }
 
   async function openSettingsFromMenu(): Promise<void> {
@@ -674,7 +700,7 @@
   function setListWidth(next: number, persist: boolean): void {
     const width = clampListWidth(next)
     preferences = { ...preferences, listWidth: width }
-    if (persist) savePreferences(preferenceStorage, preferences)
+    if (persist) storePreferences({ ...preferences, ...sharedLock() })
   }
 
   function splitterKeydown(event: KeyboardEvent): void {
@@ -703,7 +729,7 @@
       target.removeEventListener('pointermove', move)
       target.removeEventListener('pointerup', up)
       target.removeEventListener('pointercancel', up)
-      savePreferences(preferenceStorage, preferences)
+      storePreferences({ ...preferences, ...sharedLock() })
     }
     target.addEventListener('pointermove', move)
     target.addEventListener('pointerup', up)
@@ -711,8 +737,7 @@
   }
 
   function toggleSidebar(): void {
-    preferences = { ...preferences, sidebarCollapsed: !preferences.sidebarCollapsed }
-    savePreferences(preferenceStorage, preferences)
+    storePreferences({ ...preferences, ...sharedLock(), sidebarCollapsed: !preferences.sidebarCollapsed })
   }
 
   function openSettings(section?: SettingsSection): void {
@@ -1150,6 +1175,7 @@
     if (profile.pgpFingerprint) {
       keyFingerprint = formatFingerprint(profile.pgpFingerprint)
       keyPublished = true
+      void loadKeyBackup()
     }
 
     const [pwList, mailResult, identityResult, prefsResult] = await Promise.allSettled([
@@ -1192,6 +1218,7 @@
         mailResult.reason instanceof Error ? mailResult.reason.message : 'Mail engine is syncing your mailbox.',
       )
     }
+    void reopenKey(profile.primaryAddress)
     try {
       const caps = await jmapClient.capabilities()
       if (!guard.isCurrent(gen)) return
@@ -1202,14 +1229,8 @@
     }
   }
 
-  async function handleClaimMailbox(event: SubmitEvent): Promise<void> {
-    event.preventDefault()
-    if (!session || !accountApi) return
-    const passphrase = claimPassphrase.trim()
-    if (passphrase.length > 0 && passphrase.length < 12) {
-      claimError = 'Passphrase must be at least 12 characters, or leave it blank to set up later.'
-      return
-    }
+  async function handleClaimMailbox(passphrase: string): Promise<boolean> {
+    if (!session || !accountApi) return false
     claimBusy = true
     claimError = ''
     const api = accountApi
@@ -1218,31 +1239,35 @@
     let keyNotice = ''
     try {
       const activated = await api.activateMailbox()
-      if (!guard.isCurrent(gen)) return
+      if (!guard.isCurrent(gen)) return false
       mailboxActivated = true
-      if (passphrase.length >= 12) {
-        try {
-          const pair = await generateLocalKeyPair('Sesame Mail', activated.primaryAddress, passphrase)
-          const unlocked = await unlockPrivateKey(pair.privateKeyArmored, passphrase)
-          if (!guard.isCurrent(gen)) return
-          downloadFile(pair.privateKeyArmored, 'sesame-mail-private-key.asc', 'application/pgp-keys')
-          await api.registerPublicKey(pair.publicKeyArmored)
-          if (!guard.isCurrent(gen)) return
-          keyFingerprint = formatFingerprint(pair.fingerprint)
-          keyPublished = true
-          void activateKey(unlocked, activated.primaryAddress)
-        } catch (keyErr) {
-          if (!guard.isCurrent(gen)) return
-          keyNotice =
-            keyErr instanceof Error
-              ? `Mailbox created, but OpenPGP key setup did not finish: ${keyErr.message}`
-              : 'Mailbox created, but OpenPGP key setup did not finish. Create a key in Settings under Encryption.'
-        }
+      accountAddress = activated.primaryAddress
+      try {
+        const pair = await generateLocalKeyPair('Sesame Mail', activated.primaryAddress, passphrase)
+        const unlocked = await unlockPrivateKey(pair.privateKeyArmored, passphrase)
+        if (!guard.isCurrent(gen)) return false
+        downloadFile(pair.privateKeyArmored, 'sesame-mail-private-key.asc', 'application/pgp-keys')
+        await api.registerPublicKey(pair.publicKeyArmored)
+        if (!guard.isCurrent(gen)) return false
+        keyFingerprint = formatFingerprint(pair.fingerprint)
+        keyPublished = true
+        void activateKey(unlocked, activated.primaryAddress).then((result) => {
+          if (result === 'open') keepOpenKey(unlocked, activated.primaryAddress)
+        })
+        await keepLockedKey(activated.primaryAddress, pair.privateKeyArmored, passphrase, gen)
+        if (!guard.isCurrent(gen)) return false
+        const backedUp = await saveKeyBackup(activated.primaryAddress, pair.privateKeyArmored, passphrase)
+        if (!guard.isCurrent(gen)) return false
+        if (!backedUp) keyNotice = BACKUP_NOT_SAVED_MESSAGE
+      } catch (keyErr) {
+        if (!guard.isCurrent(gen)) return false
+        keyNotice = `Your mailbox is open, but your key isn't ready. Create it in Settings under Encryption. ${keyErr instanceof Error ? keyErr.message : ''}`.trim()
       }
       await hydrateLiveWorkspace(session)
       if (keyNotice) notices.showError(keyNotice)
+      return true
     } catch (err) {
-      if (!guard.isCurrent(gen)) return
+      if (!guard.isCurrent(gen)) return false
       if (mailboxActivated) {
         needsMailboxActivation = false
         notices.showError(err instanceof Error ? err.message : 'Mailbox created, but sync is pending.')
@@ -1253,10 +1278,12 @@
         claimError = err instanceof Error ? err.message : 'Unable to create mailbox.'
       }
     } finally {
-      claimPassphrase = ''
       claimBusy = false
     }
+    return false
   }
+
+  const SIGN_OUT_WAIT_MS = 1000
 
   function signOut(): void {
     let endSessionUrl: string | null = null
@@ -1271,15 +1298,29 @@
     } catch {
       endSessionUrl = null
     }
-    signOutLive()
-    if (endSessionUrl) navigateTo(endSessionUrl)
+    const erased = signOutLive()
+    if (!endSessionUrl) return
+    const target = endSessionUrl
+    void Promise.race([erased, new Promise((resolve) => setTimeout(resolve, SIGN_OUT_WAIT_MS))]).then(() => navigateTo(target))
   }
 
-  function signOutLive(): void {
+  function signOutLive(): Promise<unknown> {
     const signedOutAccount = accountAddress
-    if (signedOutAccount && preferenceStorage) void forgetDeviceKey(preferenceStorage, signedOutAccount)
+    const erased = Promise.all([
+      signedOutAccount && preferenceStorage ? forgetDeviceKey(preferenceStorage, signedOutAccount) : undefined,
+      openKeys.clear(),
+    ])
     deviceKeyStored = false
-    keepKeyOnDevice = false
+    keyBackup = 'none'
+    sealedBackup = null
+    useKeyFile = false
+    addingBackup = false
+    confirmBackupOff = false
+    changingBackup = false
+    reopeningKey = false
+    replacingKey = false
+    openingMessage = ''
+    openedAttempt = ''
     guard.invalidate()
     serverPrefsVersion = null
     prefsSaveChain = Promise.resolve()
@@ -1304,10 +1345,6 @@
     keySession.close()
     keyFingerprint = ''
     keyPublished = false
-    claimPassphrase = ''
-    keyPassphrase = ''
-    privateKeyInput = ''
-    unlockPassphrase = ''
     notices.reset()
     drafts.reset()
     sendCaps = { futureRelease: false, sendLaterLimitSeconds: 0, uploads: false }
@@ -1332,6 +1369,7 @@
     settingsSectionOpen = false
     aliasPendingOff = ''
     imagesShownFor = new Set()
+    return erased
   }
 
   function selectMessage(msg: MailMessage): void {
@@ -1364,6 +1402,7 @@
   }
 
   function showMessage(msg: MailMessage): void {
+    if (selectedId !== msg.id) openedAttempt = ''
     selectedId = msg.id
     messageOpen = true
     showSecurityDetail = false
@@ -2012,45 +2051,56 @@
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
-  async function handleGenerateKey(event: SubmitEvent): Promise<void> {
-    event.preventDefault()
+  async function createKey(passphrase: string): Promise<boolean> {
     const gen = guard.snapshot()
     const account = isDemoMode ? DEMO_ACCOUNT_ADDRESS : accountAddress
     if (!account) {
       notices.showError(MAILBOX_NOT_READY_MESSAGE)
-      return
+      return false
     }
     try {
-      const pair = await generateLocalKeyPair('Sesame Mail', account, keyPassphrase)
-      const unlocked = await unlockPrivateKey(pair.privateKeyArmored, keyPassphrase)
-      if (!guard.isCurrent(gen)) return
+      const pair = await generateLocalKeyPair('Sesame Mail', account, passphrase)
+      const unlocked = await unlockPrivateKey(pair.privateKeyArmored, passphrase)
+      if (!guard.isCurrent(gen)) return false
       downloadFile(pair.privateKeyArmored, 'sesame-mail-private-key.asc', 'application/pgp-keys')
-      keyPassphrase = ''
       const api = accountApi
       if (api) {
         await keySession.stageSwitch(unlocked)
-        if (!guard.isCurrent(gen)) return
+        if (!guard.isCurrent(gen)) return false
         await api.registerPublicKey(pair.publicKeyArmored)
-        if (!guard.isCurrent(gen)) return
+        if (!guard.isCurrent(gen)) return false
         keyFingerprint = formatFingerprint(pair.fingerprint)
         keyPublished = true
+        await openKeys.clear()
+        await keepLockedKey(account, pair.privateKeyArmored, passphrase, gen)
+        if (!guard.isCurrent(gen)) return false
         const result = await activateKey(unlocked, account)
-        if (!guard.isCurrent(gen)) return
+        if (!guard.isCurrent(gen)) return false
+        const backedUp = await saveKeyBackup(account, pair.privateKeyArmored, passphrase)
+        if (!guard.isCurrent(gen)) return false
+        replacingKey = false
         if (result === 'failed') {
           await keySession.lock()
           await keySession.stageSwitch(unlocked)
-          if (guard.isCurrent(gen)) notices.showError(NEW_KEY_NOT_UNLOCKED_MESSAGE)
-          return
+          if (guard.isCurrent(gen)) notices.showError(backedUp ? NEW_KEY_NOT_UNLOCKED_MESSAGE : `${NEW_KEY_NOT_UNLOCKED_MESSAGE} It isn't saved for other devices yet.`)
+          return true
         }
-        if (result === 'open') notices.show('Your key is ready. The private key backup has downloaded and the public key is published.')
+        if (result === 'open') {
+          keepOpenKey(unlocked, account)
+          if (backedUp) notices.show('Your key is ready. Keep the downloaded file somewhere safe.')
+          else notices.showError(BACKUP_NOT_SAVED_MESSAGE)
+        }
       } else {
         keyFingerprint = formatFingerprint(pair.fingerprint)
+        replacingKey = false
         void activateKey(unlocked, account)
-        notices.show('Keypair generated and private key backup downloaded locally (preview only).')
+        notices.show('Your key is ready. This preview does not publish it.')
       }
+      return true
     } catch (err) {
-      if (!guard.isCurrent(gen)) return
-      notices.showError(err instanceof Error ? err.message : 'Key generation failed.')
+      if (!guard.isCurrent(gen)) return false
+      notices.showError(err instanceof Error ? err.message : 'Your key could not be made. Try again.')
+      return false
     }
   }
 
@@ -2065,44 +2115,189 @@
     if (guard.isCurrent(gen) && account === keyAccount()) deviceKeyStored = stored
   }
 
-  async function forgetKeyOnDevice(): Promise<void> {
-    if (preferenceStorage) await forgetDeviceKey(preferenceStorage, keyAccount())
-    deviceKeyStored = false
-    keepKeyOnDevice = false
-    notices.show('Key removed from this device.')
+  async function chooseKeySource(file: boolean): Promise<void> {
+    useKeyFile = file
+    await tick()
+    unlockForm?.focus()
   }
 
-  async function handleUnlockPrivateKey(event: SubmitEvent): Promise<void> {
-    event.preventDefault()
+  const BACKUP_NOT_SAVED_MESSAGE = "Your key works here, but it isn't saved for other devices yet. Turn that on in Settings under Encryption."
+
+  function showBackup(backup: SealedKeyBackup): void {
+    sealedBackup = backup
+    keyBackup = backupMatches(backup, keyFingerprint) ? 'saved' : 'missing'
+  }
+
+  async function loadKeyBackup(): Promise<void> {
+    const api = accountApi
+    if (!api) return
+    const gen = guard.snapshot()
+    keyBackup = 'loading'
+    try {
+      const backup = await api.getKeyBackup()
+      if (guard.isCurrent(gen) && keyBackup === 'loading') showBackup(backup)
+    } catch {
+      if (guard.isCurrent(gen) && keyBackup === 'loading') keyBackup = 'failed'
+    }
+  }
+
+  async function saveKeyBackup(account: string, lockedKey: string, passphrase: string): Promise<boolean> {
+    const api = accountApi
+    if (!api) return false
+    const gen = guard.snapshot()
+    const fingerprint = normalizeFingerprint(keyFingerprint)
+    keyBackup = 'missing'
+    try {
+      const sealed = await sealKeyBackup(lockedKey, account, fingerprint, passphrase)
+      if (!guard.isCurrent(gen)) return false
+      const { version } = await api.getKeyBackup()
+      if (!guard.isCurrent(gen)) return false
+      const saved = await api.putKeyBackup(version, fingerprint, sealed)
+      if (!guard.isCurrent(gen)) return false
+      showBackup(saved)
+      return backupMatches(saved, fingerprint)
+    } catch {
+      return false
+    }
+  }
+
+  async function turnBackupOn(passphrase: string): Promise<boolean> {
+    const key = unlockedPrivateKey
+    const account = keyAccount()
+    const gen = guard.snapshot()
+    if (!key) {
+      notices.showError('Unlock your mail first.')
+      return false
+    }
+    const locked = await lockWithPassphrase(key, passphrase).catch(() => '')
+    if (!guard.isCurrent(gen)) return false
+    if (!locked || keySession.key !== key || !(await saveKeyBackup(account, locked, passphrase))) {
+      if (guard.isCurrent(gen)) notices.showError("That didn't save. Try again.")
+      return false
+    }
+    await keepLockedKey(account, locked, passphrase, gen)
+    if (!guard.isCurrent(gen)) return false
+    addingBackup = false
+    notices.show('Saved. This passphrase now opens your mail on any device. Your downloaded key file keeps its old one.')
+    return true
+  }
+
+  async function turnBackupOff(): Promise<void> {
+    const api = accountApi
+    if (!api || !sealedBackup || changingBackup) return
+    const gen = guard.snapshot()
+    changingBackup = true
+    try {
+      const removed = await api.removeKeyBackup(sealedBackup.version)
+      if (!guard.isCurrent(gen)) return
+      showBackup(removed)
+      confirmBackupOff = false
+      notices.show('Removed from your account.')
+    } catch {
+      if (!guard.isCurrent(gen)) return
+      notices.showError("That didn't work. Try again.")
+      void loadKeyBackup()
+    } finally {
+      if (guard.isCurrent(gen)) changingBackup = false
+    }
+  }
+
+  function keepOpenKey(key: OpenPGP.PrivateKey, account: string): void {
+    if (isDemoMode || locksWhenIdle() || keySession.key !== key) return
+    void openKeys.save(account, key.getFingerprint(), exportOpenKey(key))
+  }
+
+  async function keepLockedKey(account: string, armored: string, passphrase: string, gen: number): Promise<void> {
+    if (!preferenceStorage) return
+    const saved = await saveDeviceKey(preferenceStorage, account, armored, passphrase).catch(() => false)
+    if (!guard.isCurrent(gen)) {
+      if (accountAddress !== account) await forgetDeviceKey(preferenceStorage, account)
+      return
+    }
+    deviceKeyStored = saved
+  }
+
+  const KEPT_KEY_CHANGED_MESSAGE = 'The kept key changed.'
+
+  async function reopenKey(account: string): Promise<void> {
+    if (locksWhenIdle() || !keyPublished) {
+      void openKeys.clear()
+      return
+    }
+    const gen = guard.snapshot()
+    const token = openKeys.token
+    const untouched = (): boolean => guard.isCurrent(gen) && token === openKeys.token && keySession.phase === 'locked'
+    reopeningKey = true
+    try {
+      const armored = await openKeys.load(account, keyFingerprint)
+      if (!armored || !untouched()) return
+      const key = await importOpenKey(armored)
+      if (!untouched()) return
+      if (normalizeFingerprint(key.getFingerprint()) !== normalizeFingerprint(keyFingerprint)) throw new Error(KEPT_KEY_CHANGED_MESSAGE)
+      await keySession.activate(key, { account })
+    } catch (err) {
+      if (guard.isCurrent(gen) && token === openKeys.token && err instanceof Error && [KEPT_KEY_CHANGED_MESSAGE, KEY_NOT_PUBLISHED_MESSAGE].includes(err.message)) void openKeys.clear()
+    } finally {
+      if (guard.isCurrent(gen)) reopeningKey = false
+    }
+  }
+
+  function locksWhenIdle(): boolean {
+    return preferences.lockWhenIdle || (preferenceStorage !== null && loadPreferences(preferenceStorage).lockWhenIdle)
+  }
+
+  function setLockWhenIdle(on: boolean): void {
+    updatePreferences({ lockWhenIdle: on })
+    if (on) void openKeys.clear()
+    else if (unlockedPrivateKey) keepOpenKey(unlockedPrivateKey, keyAccount())
+  }
+
+  function unlockProblem(err: unknown): string {
+    const message = err instanceof Error ? err.message : ''
+    if (/incorrect key passphrase/i.test(message)) return 'Wrong passphrase.'
+    if (/passphrase-protected/i.test(message)) return "This key file has no passphrase, so Sesame can't use it. Choose the file you downloaded from Sesame."
+    if (/misformed|armor|packet|parsing|openpgp/i.test(message)) return 'This key file is damaged. Try another copy.'
+    return message || "Your key couldn't be unlocked. Try again."
+  }
+
+  const ACCOUNT_KEY_UNCHECKED_MESSAGE = "That passphrase doesn't open the key in this browser, and we couldn't check your account. Try again later."
+  const KEY_REPLACED_MESSAGE = 'Your key was replaced on another device. Enter the passphrase you chose there.'
+
+  async function isPublishedKey(armored: string, passphrase: string): Promise<boolean> {
+    const key = await unlockPrivateKey(armored, passphrase)
+    return !keyFingerprint || normalizeFingerprint(key.getFingerprint()) === normalizeFingerprint(keyFingerprint)
+  }
+
+  async function unlockKey(armored: string | null, passphrase: string): Promise<string> {
     const gen = guard.snapshot()
     const account = keyAccount()
-    const passphrase = unlockPassphrase
     try {
-      let armored = privateKeyInput
-      if (deviceKeyStored) {
-        const stored = preferenceStorage ? await openDeviceKey(preferenceStorage, account, passphrase) : null
-        if (!guard.isCurrent(gen)) return
-        if (!stored) {
-          notices.showError('Wrong passphrase.')
-          return
-        }
-        armored = stored
+      let locked = armored
+      let keepLocked = armored !== null
+      if (locked === null) {
+        const onDevice = preferenceStorage ? await openDeviceKey(preferenceStorage, account, passphrase) : null
+        if (!guard.isCurrent(gen)) return ''
+        const replaced = onDevice !== null && !(await isPublishedKey(onDevice, passphrase))
+        if (!guard.isCurrent(gen)) return ''
+        const backup = keyBackup === 'saved' ? sealedBackup?.sealed : null
+        const inAccount = backup && (onDevice === null || replaced) ? await openKeyBackup(backup, account, keyFingerprint, passphrase) : null
+        if (!guard.isCurrent(gen)) return ''
+        if (backup && replaced && !inAccount) return KEY_REPLACED_MESSAGE
+        locked = inAccount ?? onDevice
+        keepLocked = inAccount !== null
+        if (!locked) return keyBackup === 'failed' ? ACCOUNT_KEY_UNCHECKED_MESSAGE : 'Wrong passphrase.'
       }
-      const unlocked = await unlockPrivateKey(armored, passphrase)
-      if (!guard.isCurrent(gen)) return
-      if ((await activateKey(unlocked, account)) !== 'open') return
-      if (!guard.isCurrent(gen)) return
-      if (!deviceKeyStored && keepKeyOnDevice && preferenceStorage) {
-        deviceKeyStored = await saveDeviceKey(preferenceStorage, account, armored, passphrase)
-        if (!guard.isCurrent(gen)) return
-      }
-      privateKeyInput = ''
-      unlockPassphrase = ''
-      keepKeyOnDevice = false
-      notices.show('Your key is unlocked. It locks after 15 minutes without use.')
+      const unlocked = await unlockPrivateKey(locked, passphrase)
+      if (!guard.isCurrent(gen)) return ''
+      if ((await keySession.activate(unlocked, { account })) !== 'open' || !guard.isCurrent(gen)) return ''
+      keepOpenKey(unlocked, account)
+      if (keepLocked) await keepLockedKey(account, locked, passphrase, gen)
+      if (!guard.isCurrent(gen)) return ''
+      useKeyFile = false
+      if (armored !== null && keyBackup === 'missing') notices.show('To skip the key file next time, turn on Open on other devices in Settings under Encryption.')
+      return ''
     } catch (err) {
-      if (!guard.isCurrent(gen)) return
-      notices.showError(err instanceof Error ? err.message : 'Unable to unlock private key.')
+      return guard.isCurrent(gen) ? unlockProblem(err) : ''
     }
   }
 
@@ -2113,7 +2308,7 @@
   async function downloadArmor(message: MailMessage): Promise<{ context: E2eeContext; armored: string } | null> {
     const context = e2eeContext
     if (!context) {
-      notices.showError('Unlock your key in Settings under Encryption first.')
+      notices.showError('Unlock your mail first.')
       return null
     }
     const armored = message.pgpArmor ?? (message.pgpBlobId && jmapClient ? await jmapClient.downloadEncrypted(message.pgpBlobId) : null)
@@ -2132,12 +2327,21 @@
     return readEncryptedMessage(context, armored, message.from.email, ownAddresses(), () => e2eeContext?.gen === context.gen)
   }
 
+  function openingProblem(err: unknown): string {
+    const reason = err instanceof Error ? err.message : ''
+    if (/no decryption key packets|session key decryption failed/i.test(reason)) return "This message was locked with a different key, so it can't open."
+    if (/modification detected/i.test(reason)) return "This message was changed or damaged, so it wasn't opened."
+    return "This message couldn't be opened."
+  }
+
   async function decryptSelectedMessage(): Promise<void> {
     const message = selectedMessage
     if (!message || !(message.pgpArmor || message.pgpBlobId)) return
     const gen = guard.snapshot()
     const keyGen = e2eeContext?.gen
     const targetId = message.id
+    openingMessage = targetId
+    openProblem = ''
     try {
       const read = await openEncrypted(message)
       if (!read || !guard.isCurrent(gen) || e2eeContext?.gen !== keyGen) return
@@ -2171,10 +2375,24 @@
           : item,
       )
     } catch (err) {
-      if (!guard.isCurrent(gen)) return
-      notices.showError(err instanceof Error && /key|decrypt/i.test(err.message) ? 'This message could not be decrypted with your key.' : 'Decryption failed.')
+      if (!guard.isCurrent(gen) || selectedId !== targetId) return
+      openProblem = openingProblem(err)
+    } finally {
+      if (openingMessage === targetId) openingMessage = ''
     }
   }
+
+  const messageLocked = $derived(Boolean(selectedMessage && (selectedMessage.pgpArmor || selectedMessage.pgpBlobId) && !selectedMessage.security.decrypted))
+
+  $effect(() => {
+    const message = selectedMessage
+    const context = e2eeContext
+    if (!message || !context || !messageLocked || activeView === 'settings' || pinState === 'loading') return
+    const attempt = `${context.gen}:${message.id}`
+    if (attempt === openedAttempt) return
+    openedAttempt = attempt
+    untrack(() => void decryptSelectedMessage())
+  })
 
   async function openSealedDraft(message: MailMessage): Promise<void> {
     const gen = guard.snapshot()
@@ -2399,7 +2617,7 @@
       runShortcut(shortcut)
     }
     window.addEventListener('keydown', onKeyDown)
-    const idleLock = new IdleLock({ isActive: () => keySession.phase !== 'locked', onLock: () => void lockKey() })
+    const idleLock = new IdleLock({ isActive: () => locksWhenIdle() && keySession.phase !== 'locked', onLock: () => void lockKey() })
     const stopIdleLock = idleLock.start(window)
     if (isDemoMode) {
       void refreshDeviceKey()
@@ -2525,34 +2743,12 @@
         {:else}
           <p class="auth-copy">Your mailbox opens on your Sesame username.</p>
         {/if}
-        <form class="compose-form" onsubmit={(e) => void handleClaimMailbox(e)}>
-          <label class="field">
-            <span>Passphrase for a new encryption key, if you want one now</span>
-            <input
-              type="password"
-              bind:value={claimPassphrase}
-              placeholder="12+ characters to create your encryption key now"
-              autocomplete="new-password"
-              disabled={claimBusy}
-            />
-          </label>
-          {#if claimError}
-            <p class="form-error" role="alert">{claimError}</p>
-          {/if}
-          <div class="auth-actions">
-            <button type="submit" class="primary-button full-width" disabled={claimBusy}>
-              {claimBusy ? 'Opening mailbox...' : 'Open mailbox'}
-            </button>
-            <button
-              type="button"
-              class="secondary-button full-width"
-              disabled={claimBusy}
-              onclick={signOut}
-            >
-              Sign out
-            </button>
-          </div>
-        </form>
+        <p class="auth-copy">Choose a passphrase for your mail. It locks the text of mail you receive. We can't reset it, so save it somewhere safe.</p>
+        {#if claimError}
+          <p class="form-error" role="alert">{claimError}</p>
+        {/if}
+        <NewKeyForm label="Open mailbox" busyLabel="Opening mailbox..." busy={claimBusy} account={session.username ? `${session.username}@${runtime.mailDomain}` : ''} oncreate={handleClaimMailbox} />
+        <button type="button" class="secondary-button full-width" disabled={claimBusy} onclick={signOut}>Sign out</button>
       {/if}
     </div>
   </main>
@@ -3205,11 +3401,11 @@
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 5 5 9-10" /></svg>
                       Body encrypted and signed by {selectedMessage.from.email}
                     {:else if selectedMessage.security.keyChanged}
-                      Encrypted. The sender's key changed, so the signature is not checked.
+                      The message text is stored encrypted with your key. The sender's key changed, so their signature isn't checked.
                     {:else if selectedMessage.security.signed}
-                      Encrypted. The signature could not be checked.
+                      The message text is stored encrypted with your key. The sender's signature couldn't be checked.
                     {:else}
-                      Encrypted. Not signed.
+                      The message text is stored encrypted with your key.
                     {/if}
                   </span>
                   {#if selectedMessage.security.verified && selectedMessage.security.keyFingerprint}
@@ -3218,19 +3414,33 @@
                 </div>
               {/if}
 
-              {#if (selectedMessage.pgpArmor || selectedMessage.pgpBlobId) && !selectedMessage.security.decrypted}
-                <div class="inset-panel image-notice">
-                  <span>This message is encrypted.</span>
-                  {#if unlockedPrivateKey}
-                    <button
-                      type="button"
-                      class="inline-action"
-                      onclick={() => void decryptSelectedMessage()}
-                    >
-                      Decrypt
-                    </button>
-                  {/if}
-                </div>
+              {#if messageLocked}
+                {#if unlockedPrivateKey && pinState !== 'loading' && openingMessage !== selectedMessage.id}
+                  <div class="inset-panel image-notice">
+                    <span role="alert">{openProblem || "This message didn't open."}</span>
+                    <button type="button" class="inline-action" onclick={() => void decryptSelectedMessage()}>Try again</button>
+                  </div>
+                {:else if unlockedPrivateKey || findingKey}
+                  <p class="row-note" role="status">Opening your message...</p>
+                {:else}
+                  <section class="inset-panel unlock-panel" aria-labelledby="unlock-title">
+                    <h3 id="unlock-title">Unlock your mail to read this</h3>
+                    {#if keyBackup === 'failed' && !deviceKeyStored}
+                      <p class="row-note">
+                        We couldn't check your account for your key.
+                        <button type="button" class="text-link" onclick={() => void loadKeyBackup()}>Try again</button>
+                      </p>
+                    {/if}
+                    <KeyUnlock
+                      bind:this={unlockForm}
+                      stored={passphraseIsEnough}
+                      note={preferences.lockWhenIdle ? 'Your mail locks again after 15 minutes without use.' : 'You do this once in this browser. Your mail then stays open until you sign out.'}
+                      onunlock={unlockKey}
+                      hasLockedCopy={hasLockedCopy}
+                      onsource={(file) => void chooseKeySource(file)}
+                    />
+                  </section>
+                {/if}
               {/if}
 
               {#if messageCode}
@@ -3284,19 +3494,12 @@
 
               <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
               <div class="reading-body" onclick={checkLink} onauxclick={checkMiddleClick}>
-                {#if (selectedMessage.pgpArmor || selectedMessage.pgpBlobId) && !selectedMessage.security.decrypted}
-                  {#if !unlockedPrivateKey}
-                    <p>
-                      Unlock your key in <button type="button" class="text-link" onclick={() => void openUnlock()}>Settings under Encryption</button> to read
-                      this message.
-                    </p>
-                  {/if}
-                {:else if sanitizedBody}
+                {#if sanitizedBody && !messageLocked}
                   <SanitizedNodes
                     nodes={sanitizedBody.nodes}
                     showImages={preferences.remoteImages === 'ask' && imagesShownFor.has(selectedMessage.id)}
                   />
-                {:else}
+                {:else if !messageLocked}
                   {#each selectedMessage.textBody.split('\n\n') as para, idx (idx)}
                     <p>{para}</p>
                   {/each}
@@ -3644,52 +3847,13 @@
               {/if}
             {:else if settingsSection === 'encryption'}
               <h2 class="settings-title">Encryption</h2>
-              <div class="surface-list">
-                <div class="list-row">
-                  <div>
-                    <div class="row-title">OpenPGP key</div>
-                    <p class="row-code row-wrap">{keyFingerprint || 'No key yet'}</p>
-                    <p class="row-note">
-                      {#if keyPublished}
-                        Published, so people can send you encrypted mail.
-                      {:else if isDemoMode}
-                        Preview mode does not publish keys.
-                      {:else}
-                        Create a key to receive encrypted mail.
-                      {/if}
-                    </p>
-                  </div>
-                </div>
-                {#if keyPublished}
-                  <div class="list-row">
-                    <p class="row-note">
-                      {unlockedPrivateKey || pinCopyHeld
-                        ? "Mail sent to your current key won't open with a new key."
-                        : "Unlock your current key first so your saved keys move to a new key. Mail sent to your current key won't open with it."}
-                    </p>
-                  </div>
-                {/if}
-                <form class="inline-form" onsubmit={(e) => void handleGenerateKey(e)}>
-                  <input
-                    type="password"
-                    bind:value={keyPassphrase}
-                    placeholder="New key passphrase, 12 or more characters"
-                    aria-label="New key passphrase"
-                    autocomplete="new-password"
-                    minlength={12}
-                    required
-                  />
-                  <button type="submit" class="primary-button">Create and download key</button>
-                </form>
-              </div>
-
-              <h3 class="section-label">{unlockedPrivateKey ? 'Your key on this device' : 'Unlock your key on this device'}</h3>
+              <p class="settings-intro">The text of mail you receive is stored encrypted, but most sent mail isn't. Your passphrase opens it, and Sesame can't reset it.</p>
               <div class="surface-list">
                 {#if unlockedPrivateKey}
                   <div class="list-row">
                     <div>
                       <div class="row-title">Unlocked</div>
-                      <p class="row-note">It locks after 15 minutes without use.</p>
+                      <p class="row-note">{preferences.lockWhenIdle ? 'It locks after 15 minutes without use.' : 'Your mail stays open in this browser until you sign out.'}</p>
                     </div>
                     <div class="row-actions">
                       <button type="button" class="secondary-button" onclick={() => void lockKey()}>Lock key</button>
@@ -3723,56 +3887,103 @@
                       </div>
                     </div>
                   {/if}
-                {:else if deviceKeyStored}
+                {:else if findingKey}
+                  <div class="list-row"><p class="row-note" role="status">Opening your key...</p></div>
+                {:else if keyFingerprint}
                   <div class="list-row">
-                    <p class="row-note">Your key is on this device. Enter its passphrase to unlock it.</p>
-                    <div class="row-actions">
-                      <button type="button" class="secondary-button" onclick={() => void forgetKeyOnDevice()}>Forget key</button>
+                    <div>
+                      <div class="row-title">Locked</div>
+                      <p class="row-note">Unlock your key to read and send encrypted mail.</p>
                     </div>
                   </div>
-                  <form class="inline-form" onsubmit={(e) => void handleUnlockPrivateKey(e)}>
-                    <input
-                      bind:this={unlockPassEl}
-                      type="password"
-                      bind:value={unlockPassphrase}
-                      placeholder="Key passphrase"
-                      aria-label="Unlock passphrase"
-                      autocomplete="off"
-                      required
-                    />
-                    <button type="submit" class="secondary-button">Unlock</button>
-                  </form>
+                  <KeyUnlock bind:this={unlockForm} stored={passphraseIsEnough} {hasLockedCopy} onunlock={unlockKey} onsource={(file) => void chooseKeySource(file)} />
                 {:else}
                   <div class="list-row">
-                    <p class="row-note">Your key is locked. Paste your private key to read and send encrypted mail.</p>
+                    <div>
+                      <div class="row-title">Create your key</div>
+                      <p class="row-note">You need a key to receive mail. Choose a passphrase and save it somewhere safe.</p>
+                    </div>
                   </div>
-                  <form class="inline-form" onsubmit={(e) => void handleUnlockPrivateKey(e)}>
-                    <textarea
-                      bind:this={unlockKeyEl}
-                      bind:value={privateKeyInput}
-                      rows={3}
-                      placeholder="Paste armored private key"
-                      aria-label="Armored private key"
-                      autocomplete="off"
-                      spellcheck="false"
-                      required
-                    ></textarea>
-                    <input
-                      type="password"
-                      bind:value={unlockPassphrase}
-                      placeholder="Key passphrase"
-                      aria-label="Unlock passphrase"
-                      autocomplete="off"
-                      required
-                    />
-                    <button type="submit" class="secondary-button">Unlock</button>
-                    <label class="check-label">
-                      <input type="checkbox" bind:checked={keepKeyOnDevice} />
-                      <span>Keep my key on this device</span>
-                    </label>
-                  </form>
+                  <NewKeyForm label="Create key" busyLabel="Creating key..." account={keyAccount()} oncreate={createKey} />
                 {/if}
+                {#if keyFingerprint && keyBackup !== 'none'}
+                  <div class="list-row">
+                    <div>
+                      <div class="row-title">Open on other devices</div>
+                      <p class="row-note">
+                        {#if keyBackup === 'loading'}
+                          Checking...
+                        {:else if keyBackup === 'failed'}
+                          Couldn't check this right now.
+                        {:else if keyBackup === 'saved'}
+                          {confirmBackupOff ? "You'll need your key file on a new device and after you sign out." : 'On. Your passphrase is all you need on a new device.'}
+                        {:else if unlockedPrivateKey}
+                          Saves a locked copy of your key in your account that Sesame can't open. Without it, you need your key file after you sign out.
+                        {:else}
+                          Off. Unlock your key to turn this on.
+                        {/if}
+                      </p>
+                    </div>
+                    <div class="row-actions">
+                      {#if keyBackup === 'failed'}
+                        <button type="button" class="secondary-button" onclick={() => void loadKeyBackup()}>Try again</button>
+                      {:else if keyBackup === 'saved' && confirmBackupOff}
+                        <button type="button" class="secondary-button" onclick={() => (confirmBackupOff = false)}>Cancel</button>
+                        <button type="button" class="primary-button" disabled={changingBackup} onclick={() => void turnBackupOff()}>Turn off</button>
+                      {:else if keyBackup === 'saved'}
+                        <button type="button" class="secondary-button" onclick={() => (confirmBackupOff = true)}>Turn off</button>
+                      {:else if keyBackup === 'missing' && unlockedPrivateKey}
+                        <button type="button" class="secondary-button" aria-expanded={addingBackup} onclick={() => (addingBackup = !addingBackup)}>{addingBackup ? 'Cancel' : 'Turn on'}</button>
+                      {/if}
+                    </div>
+                  </div>
+                  {#if addingBackup && keyBackup === 'missing' && unlockedPrivateKey}
+                    <NewKeyForm label="Save" busyLabel="Saving..." account={keyAccount()} oncreate={turnBackupOn} />
+                  {/if}
+                {/if}
+                <div class="list-row">
+                  <div>
+                    <div class="row-title" id="pref-lock">Lock after 15 minutes</div>
+                    <p class="row-note">Asks for your passphrase again after a break. Good for a shared computer.</p>
+                  </div>
+                  <button
+                    type="button"
+                    class="switch"
+                    class:on={preferences.lockWhenIdle}
+                    role="switch"
+                    aria-checked={preferences.lockWhenIdle}
+                    aria-labelledby="pref-lock"
+                    onclick={() => setLockWhenIdle(!preferences.lockWhenIdle)}
+                  ></button>
+                </div>
               </div>
+
+              {#if keyFingerprint}
+                <h3 class="section-label">Key details</h3>
+                <div class="surface-list">
+                  <div class="list-row">
+                    <div>
+                      <div class="row-title">Fingerprint</div>
+                      <p class="row-code row-wrap">{keyFingerprint}</p>
+                      {#if isDemoMode}<p class="row-note">Preview mode does not publish keys.</p>{/if}
+                    </div>
+                  </div>
+                  <div class="list-row">
+                    <div>
+                      <div class="row-title">Replace your key</div>
+                      <p class="row-note">
+                        {unlockedPrivateKey || pinCopyHeld
+                          ? "Only do this if someone else may have your key. Mail you already have won't open with a new one."
+                          : "Unlock your current key first so your saved keys move to a new key. Mail you already have won't open with it."}
+                      </p>
+                    </div>
+                    <button type="button" class="secondary-button" aria-expanded={replacingKey} onclick={() => (replacingKey = !replacingKey)}>{replacingKey ? 'Cancel' : 'Replace key'}</button>
+                  </div>
+                  {#if replacingKey}
+                    <NewKeyForm label="Create new key" busyLabel="Creating key..." account={keyAccount()} oncreate={createKey} />
+                  {/if}
+                </div>
+              {/if}
             {:else if settingsSection === 'apps'}
               <h2 class="settings-title">Mail apps</h2>
               <p class="settings-intro">Use an app password to read and send mail from another app over IMAP and SMTP.</p>

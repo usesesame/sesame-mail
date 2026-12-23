@@ -3,6 +3,7 @@ import { MAX_BLOCKED_SENDERS, MAX_RULES, cleanBlockEntry, foreignActiveScript, r
 import { assertSafeEndpoint } from './oidc'
 import { HEADER_PROPERTIES, readHeaderInfo } from './mailHeaders'
 import type { FolderRole, MailAddress, MailMessage, MailboxRole, SystemRole } from './types'
+import { LOCKED_PREVIEW } from './types'
 
 export interface JmapSession {
   apiUrl: string
@@ -944,7 +945,7 @@ export class JmapClient {
       sizeBytes: isSafeSize(item.size) ? item.size : undefined,
       receivedAt,
       subject: typeof item.subject === 'string' ? item.subject : '(No subject)',
-      preview: hasPgpArmor ? 'Encrypted message' : serverPreview || textBody.slice(0, 120),
+      preview: hasPgpArmor ? LOCKED_PREVIEW : serverPreview || textBody.slice(0, 120),
       textBody: hasPgpArmor ? '' : textBody,
       htmlBody: hasPgpArmor ? undefined : rawHtml,
       pgpArmor,

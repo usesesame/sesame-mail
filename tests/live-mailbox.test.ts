@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
 import { deviceKeyName } from '../src/lib/deviceKey'
 import { ACCOUNT_API, ADDRESS, FakeServer, endLiveSession, json, startLiveSession } from './support/liveServer'
-import { openSettings } from './support/ui'
+import { enterPassphrase, openSettings, pasteKey } from './support/ui'
 
 vi.mock('../src/lib/navigate', () => ({ navigateTo: () => undefined }))
 
@@ -23,6 +23,8 @@ vi.mock('../src/lib/pgp', async (importOriginal) => {
       return key
     },
     checkOwnKey: async () => true,
+    exportOpenKey: () => 'open key text',
+    importOpenKey: async () => key,
     encryptWithPassphrase: async (text: string, passphrase: string) => `sealed:${btoa(passphrase)}:${btoa(text)}`,
     decryptWithPassphrase: async (sealed: string, passphrase: string) => {
       const [, pass, body] = sealed.split(':')
@@ -200,16 +202,11 @@ describe('live mailbox', () => {
     expect(screen.getByRole('alert').textContent).toContain('Your session ended.')
   })
 
-  it('keeps the key on this device only when asked, and forgets it on request', async () => {
+  it('keeps the locked key on this device, so the next unlock needs only the passphrase, and keeps it when a file is used instead', async () => {
     await signIn()
     await openSettings()
     await fireEvent.click(screen.getByRole('button', { name: /Encryption/ }))
-    const keep = screen.getByRole('checkbox', { name: 'Keep my key on this device' }) as HTMLInputElement
-    expect(keep.checked).toBe(false)
-    await fireEvent.input(screen.getByLabelText('Armored private key'), { target: { value: ARMOR } })
-    await fireEvent.input(screen.getByLabelText('Unlock passphrase'), { target: { value: PASS } })
-    await fireEvent.click(keep)
-    await fireEvent.click(screen.getByRole('button', { name: 'Unlock' }))
+    await pasteKey(ARMOR, PASS)
     await waitFor(() => expect(screen.getByRole('button', { name: 'Lock key' })).toBeTruthy())
     const name = await deviceKeyName(ADDRESS)
     await waitFor(() => expect(window.localStorage.getItem(name)).toBeTruthy())
@@ -218,30 +215,19 @@ describe('live mailbox', () => {
     expect(stored).not.toContain(ADDRESS)
     expect(stored).not.toContain('fictional device key')
     await fireEvent.click(screen.getByRole('button', { name: 'Lock key' }))
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Forget key' })).toBeTruthy())
-    expect(screen.queryByLabelText('Armored private key')).toBeNull()
-    await fireEvent.input(screen.getByLabelText('Unlock passphrase'), { target: { value: 'wrong fictional words' } })
-    await fireEvent.click(screen.getByRole('button', { name: 'Unlock' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Use a key file instead' })).toBeTruthy())
+    expect(screen.queryByText('Drop your key file here')).toBeNull()
+    await enterPassphrase('wrong fictional words')
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Wrong passphrase.'))
-    await fireEvent.input(screen.getByLabelText('Unlock passphrase'), { target: { value: PASS } })
-    await fireEvent.click(screen.getByRole('button', { name: 'Unlock' }))
+    await enterPassphrase(PASS)
     await waitFor(() => expect(screen.getByRole('button', { name: 'Lock key' })).toBeTruthy())
     await fireEvent.click(screen.getByRole('button', { name: 'Lock key' }))
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Forget key' })).toBeTruthy())
-    await fireEvent.click(screen.getByRole('button', { name: 'Forget key' }))
-    await waitFor(() => expect(screen.getByLabelText('Armored private key')).toBeTruthy())
-    expect(window.localStorage.getItem(name)).toBeNull()
-  })
-
-  it('does not keep the key when the box stays unticked', async () => {
-    await signIn()
-    await openSettings()
-    await fireEvent.click(screen.getByRole('button', { name: /Encryption/ }))
-    await fireEvent.input(screen.getByLabelText('Armored private key'), { target: { value: ARMOR } })
-    await fireEvent.input(screen.getByLabelText('Unlock passphrase'), { target: { value: PASS } })
-    await fireEvent.click(screen.getByRole('button', { name: 'Unlock' }))
+    await fireEvent.click(await screen.findByRole('button', { name: 'Use a key file instead' }))
+    await waitFor(() => expect(screen.getByText('Drop your key file here')).toBeTruthy())
+    expect(window.localStorage.getItem(name)).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: 'Use only your passphrase' }))
+    await enterPassphrase(PASS)
     await waitFor(() => expect(screen.getByRole('button', { name: 'Lock key' })).toBeTruthy())
-    expect(window.localStorage.getItem(await deviceKeyName(ADDRESS))).toBeNull()
   })
 
   it('removes the kept key on sign out', async () => {

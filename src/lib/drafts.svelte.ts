@@ -35,6 +35,7 @@ import { HIDDEN_SUBJECT, type MimeAttachment, type MimeBody, type SealedDraft } 
 import { NOTICE_WITH_ACTION_MS, type NoticeCenter } from './notices.svelte'
 import type { SessionGuard } from './sessionGuard'
 import type { MailMessage, MailboxRole } from './types'
+import { LOCKED_PREVIEW } from './types'
 
 export const AUTOSAVE_DELAY_MS = 1500
 export const MAX_FORWARD_ATTACHMENTS = 50
@@ -679,7 +680,7 @@ export class DraftManager {
     return {
       ...this.localMessage(draft, id, 'drafts'),
       outerSubject: HIDDEN_SUBJECT,
-      preview: 'Encrypted message',
+      preview: LOCKED_PREVIEW,
       textBody: '',
       htmlBody: undefined,
       attachments: [],

@@ -3,6 +3,7 @@ import { isSafeId, type JmapMailboxRecord } from './mailboxes'
 import { decryptBytes, encryptBytes } from './pgp'
 import type { PageState, SyncPersistence, SyncSnapshot, SyncStates } from './sync'
 import type { MailMessage } from './types'
+import { LOCKED_PREVIEW } from './types'
 
 export const CACHE_SCHEMA = 2
 export const SEGMENT_COUNT = 128
@@ -169,7 +170,7 @@ function lockedMetadata(message: MailMessage): MailMessage {
   const meta: MailMessage = {
     ...stripBody(message),
     subject: message.outerSubject ?? message.subject,
-    preview: 'Encrypted message',
+    preview: LOCKED_PREVIEW,
     security: { encrypted: false, decrypted: false, signed: false, verified: false },
   }
   delete meta.outerSubject
