@@ -7,6 +7,7 @@
     hasMore = false,
     resetKey = '',
     onNearEnd,
+    onShown,
     row,
     empty,
   }: {
@@ -14,6 +15,7 @@
     hasMore?: boolean
     resetKey?: string
     onNearEnd?: () => void
+    onShown?: (items: T[]) => void
     row: Snippet<[T]>
     empty?: Snippet
   } = $props()
@@ -44,11 +46,20 @@
     if (viewport) viewport.scrollTop = 0
   })
 
+  function measurePitch(element: HTMLElement): void {
+    const first = element.querySelector<HTMLElement>('[data-row]')
+    const measured = first?.getBoundingClientRect().height ?? 0
+    if (measured > 0) pitch = measured + GAP
+  }
+
   $effect(() => {
     const element = viewport
     if (!element) return
     const measure = () => {
-      if (element.clientHeight > 0) height = element.clientHeight
+      const measured = element.clientHeight
+      if (measured === 0) return
+      height = measured
+      measurePitch(element)
     }
     measure()
     if (typeof ResizeObserver === 'undefined') return
@@ -59,10 +70,11 @@
 
   $effect(() => {
     void shown
-    if (pitch > 0 || !viewport) return
-    const first = viewport.querySelector<HTMLElement>('[data-row]')
-    const measured = first?.getBoundingClientRect().height ?? 0
-    if (measured > 0) pitch = measured + GAP
+    if (!pitch && viewport) measurePitch(viewport)
+  })
+
+  $effect(() => {
+    onShown?.(shown)
   })
 
   $effect(() => {

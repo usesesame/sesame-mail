@@ -200,11 +200,11 @@
         {/if}
         {#if onLockKey}
           <button type="button" role="menuitem" tabindex="-1" onclick={chooseLockKey} onkeydown={itemKeydown}>
-            Lock key
+            Lock mail
           </button>
         {:else if onUnlockKey}
           <button type="button" role="menuitem" tabindex="-1" onclick={chooseUnlockKey} onkeydown={itemKeydown}>
-            Unlock key
+            Unlock mail
           </button>
         {/if}
         {#if onSignOut}
@@ -240,7 +240,7 @@
 
   .account-trigger:hover,
   .account-trigger[aria-expanded='true'] {
-    color: var(--text-heading);
+    color: var(--mail-ink);
     background: color-mix(in srgb, var(--text) 6%, transparent);
   }
 
@@ -276,7 +276,7 @@
     width: 15px;
     height: 15px;
     flex: none;
-    color: var(--text-muted);
+    color: var(--mail-muted);
   }
 
   .down .account-chevron {
@@ -296,7 +296,7 @@
     padding: 5px;
     border-radius: var(--radius-md);
     color: var(--text);
-    background: var(--popover-bg);
+    background: var(--mail-item);
     box-shadow: var(--shadow-pop);
     transform-origin: bottom;
     animation: account-menu-in 0.14s var(--ease-out) both;
@@ -324,7 +324,7 @@
 
   .account-heading strong {
     overflow: hidden;
-    color: var(--text-heading);
+    color: var(--mail-ink);
     font-size: var(--type-2);
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -333,7 +333,7 @@
   .account-address,
   .account-storage {
     overflow: hidden;
-    color: var(--text-muted);
+    color: var(--mail-muted);
     font-size: var(--type-2);
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -347,7 +347,7 @@
   .account-separator {
     height: 1px;
     margin: 3px var(--space-2);
-    background: var(--border-soft);
+    background: var(--mail-line);
   }
 
   .account-items {
@@ -374,7 +374,7 @@
   .account-items > a:hover,
   .account-items > button:focus-visible,
   .account-items > a:focus-visible {
-    color: var(--text-heading);
+    color: var(--mail-ink);
     background: var(--control-hover);
     outline: none;
   }
@@ -398,7 +398,7 @@
     gap: 2px;
     padding: 2px;
     border-radius: var(--radius-md);
-    background: var(--field-bg);
+    background: var(--mail-control);
   }
 
   .account-theme-options button {
@@ -411,7 +411,7 @@
     border: 0;
     border-radius: var(--radius-sm);
     padding: 0;
-    color: var(--text-muted);
+    color: var(--mail-muted);
     background: transparent;
     transition: color 0.16s ease;
   }
@@ -422,11 +422,11 @@
   }
 
   .account-theme-options button:hover {
-    color: var(--text-heading);
+    color: var(--mail-ink);
   }
 
   .account-theme-options button:focus-visible {
-    color: var(--text-heading);
+    color: var(--mail-ink);
     outline: none;
     box-shadow: 0 0 0 2px var(--focus-ring);
   }

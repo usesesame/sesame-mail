@@ -1,5 +1,6 @@
 import { MAILBOX_PROPERTIES, assignMailboxRoles, baseRole, cleanMailboxRecords, placeOf, type JmapMailboxRecord } from './mailboxes'
 import { MAX_BLOCKED_SENDERS, MAX_RULES, cleanBlockEntry, foreignActiveScript, ruleFromServer, type MailRuleJson, type ServerRule, type VacationPatch, type VacationState } from './serverSettings'
+import { fixedToken, type Credentials } from './liveTokens'
 import { assertSafeEndpoint } from './oidc'
 import { HEADER_PROPERTIES, readHeaderInfo } from './mailHeaders'
 import type { FolderRole, MailAddress, MailMessage, MailboxRole, SystemRole } from './types'
@@ -684,15 +685,15 @@ export function newGroupKeyword(): string {
 
 export class JmapClient {
   private readonly baseUrl: URL
-  private readonly accessToken: string
   private readonly fetchImpl: typeof fetch
   private session: JmapSession | null = null
   private discovery: Promise<JmapSession> | null = null
 
-  constructor(baseUrl: string, accessToken: string, fetchImpl?: typeof fetch) {
+  constructor(baseUrl: string, credentials: string | Credentials, fetchImpl?: typeof fetch) {
     this.baseUrl = assertSafeEndpoint(baseUrl)
-    this.accessToken = accessToken
-    this.fetchImpl = fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
+    const signed = typeof credentials === 'string' ? fixedToken(credentials) : credentials
+    const plain: typeof fetch = fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
+    this.fetchImpl = (input, init) => signed.send(plain, String(input), init ?? {})
   }
 
   get accountId(): string | null {
@@ -712,7 +713,6 @@ export class JmapClient {
     const sessionUrl = new URL('/jmap/session', this.baseUrl)
     let response = await fetcher(sessionUrl.toString(), {
       method: 'GET',
-      headers: { Authorization: `Bearer ${this.accessToken}` },
       credentials: 'omit',
       redirect: 'error',
     })
@@ -720,7 +720,6 @@ export class JmapClient {
       const discoveryUrl = new URL('/.well-known/jmap', this.baseUrl)
       response = await fetcher(discoveryUrl.toString(), {
         method: 'GET',
-        headers: { Authorization: `Bearer ${this.accessToken}` },
         credentials: 'omit',
         redirect: 'error',
       })
@@ -813,7 +812,7 @@ export class JmapClient {
     if (target.origin !== this.baseUrl.origin) return null
     return this.fetchImpl(target.toString(), {
       method: 'GET',
-      headers: { Authorization: `Bearer ${this.accessToken}`, Accept: 'text/event-stream' },
+      headers: { Accept: 'text/event-stream' },
       credentials: 'omit',
       redirect: 'error',
       cache: 'no-store',
@@ -821,7 +820,7 @@ export class JmapClient {
     })
   }
 
-  async downloadBlob(blobId: string, limit: number, name = 'blob', type = 'application/octet-stream'): Promise<Uint8Array | null> {
+  private async requestBlob(blobId: string, name: string, type: string): Promise<Response | null> {
     const session = await this.discover()
     if (!session.downloadUrl || !isSafePathToken(blobId) || !isSafePathToken(session.accountId)) {
       return null
@@ -833,20 +832,39 @@ export class JmapClient {
       .replaceAll('{type}', encodeURIComponent(type))
     const target = assertSafeEndpoint(new URL(relative, this.baseUrl).toString())
     if (target.origin !== this.baseUrl.origin) return null
-    const res = await this.fetchImpl(target.toString(), {
+    return this.fetchImpl(target.toString(), {
       method: 'GET',
-      headers: { Authorization: `Bearer ${this.accessToken}` },
       credentials: 'omit',
       redirect: 'error',
     })
-    if (!res.ok) return null
+  }
+
+  async downloadBlob(blobId: string, limit: number, name = 'blob', type = 'application/octet-stream'): Promise<Uint8Array | null> {
+    const res = await this.requestBlob(blobId, name, type)
+    return res?.ok ? this.blobBytes(res, limit) : null
+  }
+
+  private async blobBytes(res: Response, limit: number): Promise<Uint8Array | null> {
     const contentLength = Number(res.headers.get('content-length') ?? '')
     if (Number.isFinite(contentLength) && contentLength > limit) return null
     return readBoundedBytes(res, limit)
   }
 
   async downloadEncrypted(blobId: string, limit = MAX_PGP_BLOB_BYTES): Promise<string | null> {
-    const buffer = await this.downloadBlob(blobId, limit, 'encrypted.asc')
+    return this.encryptedText(await this.requestBlob(blobId, 'encrypted.asc', 'application/octet-stream'), limit)
+  }
+
+  async downloadPreview(blobId: string, limit: number): Promise<string | null> {
+    const res = await this.requestBlob(blobId, 'encrypted.asc', 'application/octet-stream')
+    if (res && ([401, 408, 429].includes(res.status) || res.status >= 500)) {
+      throw new JmapHttpError(`Download failed with status ${res.status}.`, res.status)
+    }
+    return this.encryptedText(res, limit)
+  }
+
+  private async encryptedText(res: Response | null, limit: number): Promise<string | null> {
+    if (!res?.ok) return null
+    const buffer = await this.blobBytes(res, limit)
     if (!buffer) return null
     const text = new TextDecoder().decode(buffer).trim()
     if (text.startsWith('-----BEGIN PGP MESSAGE-----') && text.endsWith('-----END PGP MESSAGE-----')) {
@@ -867,7 +885,6 @@ export class JmapClient {
     const response = await fetcher(session.apiUrl, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${this.accessToken}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
@@ -1393,7 +1410,7 @@ export class JmapClient {
     const cleanType = cleanMimeType(type)
     const response = await this.fetchImpl(target.toString(), {
       method: 'POST',
-      headers: { Authorization: `Bearer ${this.accessToken}`, 'Content-Type': cleanType },
+      headers: { 'Content-Type': cleanType },
       body: data,
       credentials: 'omit',
       redirect: 'error',

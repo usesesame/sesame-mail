@@ -1,4 +1,4 @@
-export const MAIL_OIDC_SCOPE = 'openid email profile'
+export const MAIL_OIDC_SCOPE = 'openid email profile offline_access'
 
 const STATE_KEY = 'sesame-mail.oidc.state'
 const VERIFIER_KEY = 'sesame-mail.oidc.verifier'
@@ -20,9 +20,13 @@ export interface OidcEndpoints {
   issParameterSupported?: boolean
 }
 
-export interface OidcSession {
+export interface AccessGrant {
   accessToken: string
   expiresAt: number
+  refreshToken?: string
+}
+
+export interface OidcSession extends AccessGrant {
   subject: string
   email?: string
   username?: string
@@ -211,6 +215,53 @@ export async function buildAuthorizationRequest(
   return { url: authorize.toString(), state, nonce, codeVerifier }
 }
 
+interface TokenPayload {
+  access_token?: unknown
+  token_type?: unknown
+  expires_in?: unknown
+  id_token?: unknown
+  refresh_token?: unknown
+}
+
+const MAX_REFRESH_TOKEN_LENGTH = 512
+
+function readGrant(payload: TokenPayload): AccessGrant {
+  if (typeof payload.access_token !== 'string' || payload.access_token.length === 0) {
+    throw new Error('Token response is missing an access token.')
+  }
+  if (typeof payload.token_type !== 'string' || payload.token_type.toLowerCase() !== 'bearer') {
+    throw new Error('Token response must be a Bearer token.')
+  }
+  const expiresIn =
+    typeof payload.expires_in === 'number' && Number.isFinite(payload.expires_in) && payload.expires_in > 0
+      ? Math.min(payload.expires_in, 86400)
+      : 900
+  const refreshToken = payload.refresh_token
+  return {
+    accessToken: payload.access_token,
+    expiresAt: Date.now() + expiresIn * 1000,
+    refreshToken: typeof refreshToken === 'string' && refreshToken && refreshToken.length <= MAX_REFRESH_TOKEN_LENGTH ? refreshToken : undefined,
+  }
+}
+
+export async function renewAccess(
+  config: OidcConfig,
+  endpoints: OidcEndpoints,
+  refreshToken: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<AccessGrant | null> {
+  const response = await fetchImpl(assertSafeEndpoint(endpoints.tokenEndpoint).toString(), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', client_id: config.clientId, refresh_token: refreshToken }).toString(),
+    credentials: 'omit',
+    redirect: 'error',
+  })
+  if (response.status === 400 || response.status === 401) return null
+  if (!response.ok) throw new Error('Your sign-in could not be renewed.')
+  return readGrant((await response.json()) as TokenPayload)
+}
+
 export async function completeAuthorizationCallback(
   config: OidcConfig,
   searchParams: URLSearchParams,
@@ -268,22 +319,8 @@ export async function completeAuthorizationCallback(
     throw new Error('Token exchange failed.')
   }
 
-  const payload = (await response.json()) as {
-    access_token?: unknown
-    token_type?: unknown
-    expires_in?: unknown
-    id_token?: unknown
-  }
-  if (typeof payload.access_token !== 'string' || payload.access_token.length === 0) {
-    throw new Error('Token response is missing an access token.')
-  }
-  if (typeof payload.token_type !== 'string' || payload.token_type.toLowerCase() !== 'bearer') {
-    throw new Error('Token response must be a Bearer token.')
-  }
-  const expiresIn =
-    typeof payload.expires_in === 'number' && Number.isFinite(payload.expires_in) && payload.expires_in > 0
-      ? Math.min(payload.expires_in, 86400)
-      : 900
+  const payload = (await response.json()) as TokenPayload
+  const grant = readGrant(payload)
 
   let subject = ''
   let email: string | undefined
@@ -292,7 +329,7 @@ export async function completeAuthorizationCallback(
     assertSafeEndpoint(resolved.userinfoEndpoint)
     const userinfoRes = await fetchImpl(resolved.userinfoEndpoint, {
       method: 'GET',
-      headers: { Authorization: `Bearer ${payload.access_token}` },
+      headers: { Authorization: `Bearer ${grant.accessToken}` },
       credentials: 'omit',
       redirect: 'error',
     })
@@ -313,8 +350,7 @@ export async function completeAuthorizationCallback(
   }
 
   return {
-    accessToken: payload.access_token,
-    expiresAt: Date.now() + expiresIn * 1000,
+    ...grant,
     subject,
     email,
     username,

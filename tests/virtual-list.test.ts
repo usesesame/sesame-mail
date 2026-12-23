@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render } from '@testing-library/svelte'
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte'
 import { createRawSnippet } from 'svelte'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import MessageList from '../src/lib/components/MessageList.svelte'
@@ -58,6 +58,41 @@ describe('message list window', () => {
     } finally {
       bounds.mockRestore()
       height.mockRestore()
+    }
+  })
+
+  it('keeps the scrolled conversation mounted while hidden and remeasures on resize', async () => {
+    let measure = () => {}
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) {
+        measure = callback
+      }
+      observe() {}
+      disconnect() {}
+    })
+    try {
+      const items = Array.from({ length: 180 }, (_, i) => message(i))
+      const row = createRawSnippet((item: () => { id: string }) => ({ render: () => `<button>${item().id}</button>` }))
+      const height = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(600)
+      const rowHeight = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 320, 71))
+      const { container } = render(MessageList, { props: { items, row } })
+      const viewport = container.querySelector('.message-list') as HTMLElement
+      viewport.scrollTop = 74 * 150
+      await fireEvent.scroll(viewport)
+      await waitFor(() => expect(container.textContent).toContain('m150'))
+      height.mockReturnValue(0)
+      measure()
+      await fireEvent.scroll(viewport)
+      expect(container.textContent).toContain('m150')
+      height.mockReturnValue(480)
+      rowHeight.mockReturnValue(new DOMRect(0, 0, 320, 88))
+      measure()
+      viewport.scrollTop = 91 * 150
+      await fireEvent.scroll(viewport)
+      expect(container.textContent).toContain('m150')
+    } finally {
+      vi.restoreAllMocks()
+      vi.unstubAllGlobals()
     }
   })
 

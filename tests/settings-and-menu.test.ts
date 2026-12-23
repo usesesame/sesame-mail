@@ -287,14 +287,14 @@ describe('account menu', () => {
     const view = render(AccountMenu, { props })
     const trigger = screen.getByRole('button', { name: /Account menu/ })
     await fireEvent.click(trigger)
-    await fireEvent.click(screen.getByRole('menuitem', { name: 'Unlock key' }))
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Unlock mail' }))
     expect(unlocks).toBe(1)
     expect(screen.queryByRole('menu')).toBeNull()
     view.unmount()
     render(AccountMenu, { props: { ...props, onLockKey: () => undefined } })
     await fireEvent.click(screen.getByRole('button', { name: /Account menu/ }))
-    expect(screen.getByRole('menuitem', { name: 'Lock key' })).toBeTruthy()
-    expect(screen.queryByRole('menuitem', { name: 'Unlock key' })).toBeNull()
+    expect(screen.getByRole('menuitem', { name: 'Lock mail' })).toBeTruthy()
+    expect(screen.queryByRole('menuitem', { name: 'Unlock mail' })).toBeNull()
   })
 
   it('runs settings, theme and sign out callbacks', async () => {
@@ -370,7 +370,7 @@ describe('mail app settings', () => {
       JSON.stringify({ theme: 'light', remoteImages: 'never', smartCards: false }),
     )
     render(App)
-    expect(screen.queryByText('Local parser')).toBeNull()
+    expect(screen.queryByText('Tracking')).toBeNull()
     await fireEvent.click(screen.getByText('Birch Books'))
     expect(screen.queryByRole('button', { name: 'Show images' })).toBeNull()
     expect(document.querySelector('.reading-body img')).toBeNull()

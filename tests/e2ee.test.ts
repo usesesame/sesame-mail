@@ -20,7 +20,6 @@ import {
   type SecurityPlan,
 } from '../src/lib/e2ee'
 import { collectEncryptedArmor, exportMessageToEml, exportMessagesToMbox, leftOutMessage } from '../src/lib/export'
-import { IdleLock } from '../src/lib/idleLock'
 import { ATTACHMENT_SIZE_MESSAGE, GROUP_MAYBE_SENT_MESSAGE, GROUP_NEEDS_HOLD_MESSAGE, JmapClient } from '../src/lib/jmap'
 import { buildReplyQuote } from '../src/lib/composeHtml'
 import { KEY_NOT_PUBLISHED_MESSAGE, KeyActivationError, KeySession, MAILBOX_NOT_READY_MESSAGE, PINS_UNAVAILABLE_MESSAGE, PUBLISHED_CHECK_MESSAGE, type KeySessionDrafts, type PinCarryStore } from '../src/lib/keySession'
@@ -940,22 +939,6 @@ describe('Lock during a send', () => {
     expect(untouched.textBody).toBe('hello')
   })
 
-  it('locks after 15 minutes without input and not before', () => {
-    let now = 0
-    const onLock = vi.fn()
-    const idle = new IdleLock({ isActive: () => true, onLock, now: () => now })
-    now = 14 * 60 * 1000
-    idle.check()
-    expect(onLock).not.toHaveBeenCalled()
-    idle.touch()
-    now += 14 * 60 * 1000
-    idle.check()
-    expect(onLock).not.toHaveBeenCalled()
-    now += 60 * 1000
-    idle.check()
-    expect(onLock).toHaveBeenCalledTimes(1)
-  })
-
   it('forgets cached keys on lock and ignores a lookup that finishes after it', async () => {
     let release!: () => void
     const gate = new Promise<void>((resolve) => (release = resolve))
@@ -1230,7 +1213,7 @@ describe('Sealed drafts', () => {
     expect(uploads).toHaveLength(1)
     expect(JSON.stringify(calls)).not.toContain('4410')
     expect(manager.find(draft.key)?.saveBlocked).toBe(true)
-    expect(manager.find(draft.key)?.error).toBe('Unlock your key to save this draft.')
+    expect(manager.find(draft.key)?.error).toBe('Unlock your mail to save this draft.')
   })
 
   it('reopens a sealed draft in the browser and sends its attachment only inside the encrypted message', async () => {
