@@ -520,6 +520,223 @@ describe('Encrypted sends', () => {
   })
 })
 
+describe('Recipients the mail server refused', () => {
+  const NOBODY = 'nobody@mail.example.test'
+
+  function refusing(addresses: string[], extra: (call: Call) => unknown = () => undefined, reply = '550 5.1.1 Mailbox does not exist.') {
+    const envelopes = new Map<string, string[]>()
+    const checks: string[][] = []
+    const engine = fakeEngine({
+      futureRelease: true,
+      api: (methodCalls) =>
+        methodCalls.map((call) => {
+          const [name, args, id] = call
+          const special = extra(call)
+          if (special) return special
+          if (name === 'EmailSubmission/set' && args.create) {
+            for (const [key, value] of Object.entries(args.create as Record<string, { envelope: { rcptTo: Array<{ email: string }> } }>)) {
+              envelopes.set(`sub-${key}`, value.envelope.rcptTo.map((item) => item.email))
+            }
+          }
+          if (name === 'EmailSubmission/get') {
+            checks.push(args.ids as string[])
+            const ids = (args.ids as string[]).map((item) => item.replace('#', 'sub-'))
+            const status = (email: string) => (addresses.includes(email) ? { delivered: 'no', smtpReply: reply } : { delivered: 'unknown', smtpReply: '250 2.1.5 Queued' })
+            return [name, { list: ids.map((item) => ({ id: item, deliveryStatus: Object.fromEntries((envelopes.get(item) ?? []).map((email) => [email, status(email)])) })) }, id]
+          }
+          return defaultApi([call])[0]
+        }),
+    })
+    return { ...engine, checks }
+  }
+
+  async function plain(engine: ReturnType<typeof refusing>, to: string[], patch: Partial<DraftDeps> = {}) {
+    const { manager, notices } = managerWith(engine.client, () => null, patch)
+    const draft = manager.openNew()
+    manager.update(draft.key, { to, subject: 'Plain', html: '<p>hello</p>' })
+    await manager.send(draft.key)
+    return { manager, notices }
+  }
+
+  it('puts the message back in Drafts and names the address when nobody can get it', async () => {
+    const engine = refusing([NOBODY])
+    const { manager, notices } = await plain(engine, [NOBODY])
+    expect(notices.error).toBe(`Not sent to ${NOBODY}. Check the address.`)
+    expect(notices.notice).toBeNull()
+    expect(manager.visible[0]?.serverId).toBe('plain-d0')
+    expect(manager.visible[0]?.error).toContain(NOBODY)
+    const back = engine.calls.flat().filter(([name, args]) => name === 'Email/set' && args.update).at(-1) as Call
+    expect(back[1].update).toEqual({ 'plain-d0': { 'mailboxIds/mb-sent': null, 'mailboxIds/mb-drafts': true, 'keywords/$draft': true } })
+  })
+
+  it('says who was left out when others got it, and keeps it sent', async () => {
+    const engine = refusing([NOBODY])
+    const { manager, notices } = await plain(engine, [LENA, NOBODY])
+    expect(notices.error).toBe(`This won't reach ${NOBODY}. Check the address.`)
+    expect(manager.visible).toHaveLength(0)
+    expect(engine.calls.flat().some(([name, args]) => name === 'Email/set' && args.update)).toBe(false)
+  })
+
+  it('checks after the undo delay too', async () => {
+    const engine = refusing([NOBODY])
+    const { notices } = await plain(engine, [LENA, NOBODY], { canHold: () => false, undoSeconds: () => 0.05 })
+    await vi.waitFor(() => expect(notices.error).toContain(NOBODY))
+  })
+
+  it.each([
+    ['fails', (call: Call) => (call[0] === 'EmailSubmission/get' ? ['error', { type: 'serverFail' }, call[2]] : undefined)],
+    ['is malformed', (call: Call) => (call[0] === 'EmailSubmission/get' ? [call[0], { list: [null, { id: 'sub-sub0', deliveryStatus: 'no' }] }, call[2]] : undefined)],
+  ])('keeps the message sent when the check %s', async (_name, extra) => {
+    const engine = refusing([], extra)
+    const { manager, notices } = await plain(engine, [LENA])
+    expect(notices.error).toBe('')
+    expect(notices.notice?.title).toBe('Accepted for sending.')
+    expect(manager.visible).toHaveLength(0)
+  })
+
+  async function group(engine: ReturnType<typeof refusing>, patch: Partial<DraftDeps> = {}, bcc = [PAT], to = [LENA]) {
+    publish(LENA, lena.publicKey)
+    publish(PAT, pat.publicKey)
+    publish(KAI, kai.publicKey)
+    const ctx = await context()
+    const { manager, notices } = managerWith(engine.client, () => ctx, patch)
+    const draft = manager.openNew()
+    manager.update(draft.key, { to, bcc, subject: 'Group', html: '<p>hello</p>' })
+    await settle(manager, draft.key)
+    await manager.send(draft.key)
+    return { manager, notices }
+  }
+
+  it.each([
+    [LENA, 'sub-sc0'],
+    [PAT, 'sub-sm'],
+  ])('undoes only what was queued in an encrypted group when %s was refused', async (refused, queued) => {
+    const engine = refusing([refused])
+    const { manager, notices } = await group(engine, { undoSeconds: () => 10 })
+    expect(engine.checks).toEqual([['#sm', '#sc0']])
+    expect(notices.error).toBe(`This won't reach ${refused}. Check the address.`)
+    notices.runAction()
+    await vi.waitFor(() => expect(manager.visible).toHaveLength(1))
+    const cancel = engine.calls.flat().find(([name, args]) => name === 'EmailSubmission/set' && args.update) as Call
+    expect(cancel[1].update).toEqual({ [queued]: { undoStatus: 'canceled' } })
+    await vi.waitFor(() => expect(notices.notice?.title).toBe('Sending undone.'))
+    expect(notices.error).toBe('')
+  })
+
+  it('reopens the message on Undo when the To copy was refused and one hidden copy already left', async () => {
+    const engine = refusing([LENA], ([name, args, id]) =>
+      name === 'EmailSubmission/set' && args.update ? [name, { updated: { 'sub-sc0': null }, notUpdated: { 'sub-sc1': { type: 'cannotUnsend' } } }, id] : undefined,
+    )
+    const { manager, notices } = await group(engine, { undoSeconds: () => 10 }, [PAT, KAI])
+    notices.runAction()
+    await vi.waitFor(() => expect(manager.visible).toHaveLength(1))
+    expect(notices.error).toContain(KAI)
+  })
+
+  it('names only people who may have it when Undo comes too late for a partly refused copy', async () => {
+    const engine = refusing([KAI], ([name, args, id]) =>
+      name === 'EmailSubmission/set' && args.update ? [name, { updated: { 'sub-sc0': null }, notUpdated: { 'sub-sm': { type: 'cannotUnsend' } } }, id] : undefined,
+    )
+    const { notices } = await group(engine, { undoSeconds: () => 10 }, [PAT], [LENA, KAI])
+    expect(notices.error).toContain(KAI)
+    notices.runAction()
+    await vi.waitFor(() => expect(notices.error).toContain(LENA))
+    expect(notices.error).not.toContain(KAI)
+  })
+
+  it('says who was left out of an encrypted message after the undo delay', async () => {
+    const engine = refusing([KAI])
+    const { notices } = await group(engine, { canHold: () => false, undoSeconds: () => 0.05 }, [], [LENA, KAI])
+    await vi.waitFor(() => expect(notices.error).toBe(`This won't reach ${KAI}. Check the address.`))
+  })
+
+  it('does not claim a scheduled message was sent, and forgets the warning on Undo', async () => {
+    const engine = refusing([NOBODY])
+    const { manager, notices } = managerWith(engine.client, () => null)
+    const draft = manager.openNew()
+    manager.update(draft.key, { to: [LENA, NOBODY], subject: 'Later', html: '<p>hello</p>' })
+    await manager.send(draft.key, new Date(Date.now() + 86_400_000))
+    expect(notices.notice?.title).toBe('Scheduled')
+    expect(notices.error).toBe(`This won't reach ${NOBODY}. Check the address.`)
+    notices.runAction()
+    await vi.waitFor(() => expect(notices.notice?.title).toBe('Sending undone.'))
+    expect(notices.error).toBe('')
+  })
+
+  it('suggests trying again later for a temporary refusal', async () => {
+    const { notices } = await plain(refusing([NOBODY], undefined, '451 4.4.3 Unable to verify address at this time.'), [NOBODY])
+    expect(notices.error).toBe(`Not sent to ${NOBODY}. Try again later.`)
+  })
+
+  it('saves the reopened draft again when the refused message stayed in Sent', async () => {
+    const engine = refusing([NOBODY], ([name, args, id]) => (name === 'Email/set' && args.update ? [name, { notUpdated: { 'plain-d0': { type: 'serverFail' } } }, id] : undefined))
+    const { manager } = await plain(engine, [NOBODY])
+    expect(manager.visible[0]?.saveState).not.toBe('saved')
+    const before = engine.calls.length
+    await manager.flush(manager.visible[0].key)
+    expect(engine.calls.slice(before).flat().some(([name, args]) => name === 'Email/set' && args.create)).toBe(true)
+  })
+
+  it('reads the refusals in the same request as the send, so Undo is not delayed', async () => {
+    const engine = refusing([NOBODY])
+    const { notices } = await plain(engine, [LENA, NOBODY], { undoSeconds: () => 10 })
+    const batch = engine.calls.find((calls) => calls.some(([name]) => name === 'EmailSubmission/set')) as Call[]
+    expect(batch.map(([name]) => name)).toEqual(['Email/set', 'EmailSubmission/set', 'EmailSubmission/get'])
+    expect(notices.notice?.title).toBe('Sending')
+    expect(engine.calls.flat().filter(([name]) => name === 'EmailSubmission/get')).toHaveLength(1)
+  })
+
+  it('recognises a refused address on a domain written with other letters', async () => {
+    const typed = 'petras@\u017euvys.test'
+    const ascii = 'petras@xn--uvys-kbb.test'
+    const status = ([name, args, id]: Call) =>
+      name === 'EmailSubmission/get'
+        ? [name, { list: (args.ids as string[]).map((item) => ({ id: item.replace('#', 'sub-'), deliveryStatus: { [ascii]: { delivered: 'no', smtpReply: '452 4.4.5 Rate limit exceeded.' } } })) }, id]
+        : undefined
+    const alone = await plain(refusing([], status), [typed])
+    expect(alone.notices.error).toBe(`Not sent to ${typed}. Try again later.`)
+    expect(alone.manager.visible).toHaveLength(1)
+    const shared = await plain(refusing([], status), [LENA, typed])
+    expect(shared.notices.error).toBe(`This won't reach ${typed}. Try again later.`)
+  })
+
+  it('refreshes the folders after a refusal, also after the undo delay', async () => {
+    for (const patch of [{}, { canHold: () => false, undoSeconds: () => 0.05 }]) {
+      const afterSend = vi.fn(async () => undefined)
+      const engine = refusing([NOBODY], ([name, args, id]) => (name === 'Email/set' && args.update ? [name, { notUpdated: { 'plain-d0': { type: 'serverFail' } } }, id] : undefined))
+      const { manager } = await plain(engine, [NOBODY], { ...patch, afterSend })
+      await vi.waitFor(() => expect(manager.visible).toHaveLength(1))
+      expect(afterSend).toHaveBeenCalledTimes(1)
+      const before = engine.calls.length
+      await manager.flush(manager.visible[0].key)
+      expect(engine.calls.slice(before).flat().some(([name, args]) => name === 'Email/set' && args.create)).toBe(true)
+    }
+  })
+
+  it('leaves refused people out of the scheduled list', async () => {
+    const sendAt = new Date(Date.now() + 86_400_000).toISOString()
+    const { client } = fakeEngine({
+      api: (methodCalls) =>
+        methodCalls.map(([name, , id]) => {
+          if (name === 'EmailSubmission/get') {
+            return [name, { list: [{ id: 's1', emailId: 'e1', undoStatus: 'pending', sendAt, envelope: { rcptTo: [{ email: LENA }, { email: NOBODY }] }, deliveryStatus: { [NOBODY]: { delivered: 'no', smtpReply: '550 5.1.1 Mailbox does not exist.' } } }] }, id]
+          }
+          return [name, name === 'Email/get' ? { list: [{ id: 'e1', subject: 'Later' }] } : {}, id]
+        }),
+    })
+    expect((await client.scheduledSends())[0].submissionRecipients).toEqual([[LENA]])
+  })
+
+  it('removes an encrypted group and reopens it when everyone was refused', async () => {
+    const engine = refusing([LENA, PAT])
+    const { manager, notices } = await group(engine)
+    expect(notices.error).toBe(`Not sent to ${LENA}, ${PAT}. Check the addresses.`)
+    const destroy = engine.calls.flat().find(([name, args]) => name === 'Email/set' && args.destroy) as Call
+    expect(destroy[1].destroy).toEqual(['em-m0', 'em-c0'])
+    expect(manager.visible[0]?.serverId).toBeNull()
+  })
+})
+
 describe('Grouped sends that cannot be held or canceled', () => {
   it('refuses an encrypted send with Bcc before any upload when the server cannot hold mail', async () => {
     publish(LENA, lena.publicKey)

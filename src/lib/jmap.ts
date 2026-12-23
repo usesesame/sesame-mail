@@ -161,13 +161,55 @@ function submissionAdvice(type: string, description: unknown): string | null {
   return null
 }
 
+export interface RefusedRecipient {
+  email: string
+  retry: boolean
+}
+
+export function refusedMessage(refused: RefusedRecipient[], othersQueued: boolean): string {
+  const names = [...new Set(refused.map(({ email }) => email))]
+  const shown = names.slice(0, 3).join(', ')
+  const list = names.length > 3 ? `${shown} and ${names.length - 3} more` : shown
+  const advice = refused.every(({ retry }) => retry) ? 'Try again later.' : `Check the ${names.length === 1 ? 'address' : 'addresses'}.`
+  return `${othersQueued ? "This won't reach" : 'Not sent to'} ${list}. ${advice}`
+}
+
+function refusedIn(deliveryStatus: unknown): RefusedRecipient[] {
+  if (!deliveryStatus || typeof deliveryStatus !== 'object') return []
+  return Object.entries(deliveryStatus as Record<string, { delivered?: unknown; smtpReply?: unknown } | null>)
+    .filter(([, status]) => status?.delivered === 'no')
+    .map(([email, status]) => ({ email: comparableAddress(email), retry: typeof status?.smtpReply === 'string' && status.smtpReply.startsWith('4') }))
+}
+
+function comparableAddress(email: string): string {
+  const at = email.lastIndexOf('@')
+  const domain = email.slice(at + 1)
+  try {
+    return `${email.slice(0, at)}@${new URL(`http://${domain}`).hostname}`.toLowerCase()
+  } catch {
+    return email.toLowerCase()
+  }
+}
+
+function refusedAmong(recipients: string[], refused: RefusedRecipient[]): RefusedRecipient[] {
+  return recipients.flatMap((email) => refused.filter((item) => item.email === comparableAddress(email)).map(({ retry }) => ({ email, retry })))
+}
+
+function refusalCheck(accountId: string, keys: string[]): unknown[] {
+  return ['EmailSubmission/get', { accountId, ids: keys.map((key) => `#${key}`), properties: ['id', 'deliveryStatus'] }, REFUSAL_TAG]
+}
+
+const REFUSAL_TAG = 'r0'
+
 export class SendFailedError extends Error {
   readonly draftId: string | null
+  readonly stillInSent: boolean
 
-  constructor(message: string, draftId: string | null) {
+  constructor(message: string, draftId: string | null, stillInSent = false) {
     super(message)
     this.name = 'SendFailedError'
     this.draftId = draftId
+    this.stillInSent = stillInSent
   }
 }
 
@@ -619,6 +661,7 @@ export interface EncryptedGroupResult {
   submissionIds: string[]
   submissionRecipients: string[][]
   copyEmailIds: string[]
+  refused: RefusedRecipient[]
   sendAt?: string
 }
 
@@ -818,7 +861,7 @@ export class JmapClient {
     return responses
   }
 
-  private async callUnchecked(methodCalls: unknown[][], using: readonly string[] = MAIL_USING): Promise<Array<[string, Record<string, unknown>, string]>> {
+  private async callUnchecked(methodCalls: unknown[][], using: readonly string[] = MAIL_USING, optionalTag?: string): Promise<Array<[string, Record<string, unknown>, string]>> {
     const session = await this.discover()
     const fetcher = this.fetchImpl
     const response = await fetcher(session.apiUrl, {
@@ -841,13 +884,14 @@ export class JmapClient {
     if (!Array.isArray(data.methodResponses)) {
       throw new Error('JMAP response is malformed.')
     }
-    const responses = data.methodResponses as Array<[string, Record<string, unknown>, string]>
+    const responses = (data.methodResponses as Array<[string, Record<string, unknown>, string]>).filter(([name, , id]) => name !== 'error' || id !== optionalTag)
     for (const [name, payload] of responses) {
       if (name === 'error') {
         throw new JmapMethodError(typeof payload?.type === 'string' ? payload.type : 'unknown')
       }
     }
-    if (responses.length < methodCalls.length) {
+    const required = methodCalls.filter(([, , id]) => id !== optionalTag).length
+    if (responses.filter(([, , id]) => id !== optionalTag).length < required) {
       throw new Error('JMAP response returned fewer results than requested.')
     }
     return responses
@@ -1390,7 +1434,7 @@ export class JmapClient {
 
   private async submit(calls: unknown[][], replaceId?: string) {
     const uncertain = new SendFailedError(GROUP_MAYBE_SENT_MESSAGE, replaceId ?? null)
-    const responses = await this.callUnchecked(calls).catch(() => { throw uncertain })
+    const responses = await this.callUnchecked(calls, MAIL_USING, REFUSAL_TAG).catch(() => { throw uncertain })
     let advice: string | null = null
     const createdId = (method: string, tag: string, key: string): string | null => {
       const results = responses.filter(([name, , id]) => name === method && id === tag)
@@ -1405,7 +1449,27 @@ export class JmapClient {
       if (refused !== undefined || typeof created?.id !== 'string' || !isSafePathToken(created.id)) throw uncertain
       return created.id
     }
-    return { createdId, refusal: () => advice }
+    const refusedFor = (submissionId: string): RefusedRecipient[] => {
+      const list = responses.find(([name, , id]) => name === 'EmailSubmission/get' && id === REFUSAL_TAG)?.[1]?.list
+      const items = Array.isArray(list) ? (list as Array<{ id?: unknown; deliveryStatus?: unknown } | null>) : []
+      return refusedIn(items.find((item) => item?.id === submissionId)?.deliveryStatus)
+    }
+    return { createdId, refusal: () => advice, refusedFor }
+  }
+
+  private async returnToDrafts(accountId: string, emailId: string, draftsMailboxId: string, sentMailboxId: string): Promise<boolean> {
+    const responses = await this.callUnchecked([
+      [
+        'Email/set',
+        {
+          accountId,
+          update: { [emailId]: { [`mailboxIds/${sentMailboxId}`]: null, [`mailboxIds/${draftsMailboxId}`]: true, 'keywords/$draft': true } },
+        },
+        'm0',
+      ],
+    ]).catch(() => [])
+    const updated = responses.find(([name]) => name === 'Email/set')?.[1]?.updated
+    return typeof updated === 'object' && updated !== null && Object.hasOwn(updated, emailId)
   }
 
   async sendDraft(input: {
@@ -1416,7 +1480,7 @@ export class JmapClient {
     holdForSeconds?: number
     holdUntil?: Date
     now?: Date
-  }): Promise<{ emailId: string; submissionId: string; sendAt?: string }> {
+  }): Promise<{ emailId: string; submissionId: string; refused: RefusedRecipient[]; sendAt?: string }> {
     if (!input.draftsMailboxId.trim() || !input.sentMailboxId.trim()) {
       throw new Error('Drafts or Sent folder is unavailable.')
     }
@@ -1429,7 +1493,7 @@ export class JmapClient {
       accountId: session.accountId,
       create: { d0: buildEmailCreate(clean, input.draftsMailboxId, { $draft: true, $seen: true }) },
     }
-    const { createdId, refusal } = await this.submit([
+    const { createdId, refusal, refusedFor } = await this.submit([
       ['Email/set', setArgs, 's0'],
       [
         'EmailSubmission/set',
@@ -1457,6 +1521,7 @@ export class JmapClient {
         },
         'u0',
       ],
+      refusalCheck(session.accountId, ['sub0']),
     ], input.replaceId)
     const draftId = createdId('Email/set', 's0', 'd0')
     const submissionId = createdId('EmailSubmission/set', 'u0', 'sub0')
@@ -1466,7 +1531,12 @@ export class JmapClient {
     if (!submissionId) {
       throw new SendFailedError(refusal() ?? 'The message was not sent. It is saved in Drafts.', draftId)
     }
-    return { emailId: draftId, submissionId, sendAt }
+    const refused = refusedAmong(rcptTo.map(({ email }) => email), refusedFor(submissionId))
+    if (refused.length === rcptTo.length) {
+      const moved = await this.returnToDrafts(session.accountId, draftId, input.draftsMailboxId, input.sentMailboxId)
+      throw new SendFailedError(refusedMessage(refused, false), draftId, !moved)
+    }
+    return { emailId: draftId, submissionId, refused, sendAt }
   }
 
   async encryptedMessageLimit(): Promise<number> {
@@ -1566,7 +1636,8 @@ export class JmapClient {
     if (!mainRcpt.length) {
       calls.push(['Email/set', { accountId: session.accountId, update: { '#m0': moveToSent } }, 'm1'])
     }
-    const { createdId, refusal } = await this.submit(calls, input.replaceId)
+    calls.push(refusalCheck(session.accountId, Object.keys(create)))
+    const { createdId, refusal, refusedFor } = await this.submit(calls, input.replaceId)
     const emailId = createdId('Email/import', 'i0', 'm0')
     const copyEmailIds = copies.map((_copy, index) => createdId('Email/import', 'i0', `c${index}`))
     const submissionIds = Object.keys(create).map((key) => createdId('EmailSubmission/set', 'u0', key))
@@ -1588,13 +1659,25 @@ export class JmapClient {
       if (createdEmails.length) await this.destroyEmails(createdEmails).catch(() => undefined)
       throw new SendFailedError(refusal() ?? 'The message was not sent.', input.replaceId ?? null)
     }
+    const groups = [...(mainRcpt.length ? [mainRcpt] : []), ...copies.map((copy) => [copy.rcptTo])].map((recipients, index) => {
+      const refused = refusedAmong(recipients, refusedFor(createdSubmissions[index]))
+      const waiting = recipients.filter((email) => !refused.some((item) => item.email === email))
+      return { id: createdSubmissions[index], waiting, refused }
+    })
+    const refused = groups.flatMap((group) => group.refused)
+    const queued = groups.filter((group) => group.waiting.length > 0)
+    if (!queued.length) {
+      await this.destroyEmails(createdEmails).catch(() => undefined)
+      throw new SendFailedError(refusedMessage(refused, false), input.replaceId ?? null)
+    }
     if (input.replaceId && input.replaceId !== emailId) await this.destroyEmails([input.replaceId]).catch(() => undefined)
     return {
       emailId: emailId as string,
-      mainSubmissionId: mainRcpt.length ? createdSubmissions[0] : null,
-      submissionIds: createdSubmissions,
-      submissionRecipients: [...(mainRcpt.length ? [mainRcpt] : []), ...copies.map((copy) => [copy.rcptTo])],
+      mainSubmissionId: mainRcpt.length && queued[0].id === createdSubmissions[0] ? createdSubmissions[0] : null,
+      submissionIds: queued.map((group) => group.id),
+      submissionRecipients: queued.map((group) => group.waiting),
       copyEmailIds: copyEmailIds as string[],
+      refused,
       sendAt,
     }
   }
@@ -1732,7 +1815,7 @@ export class JmapClient {
         {
           accountId: session.accountId,
           '#ids': { resultOf: 'q0', name: 'EmailSubmission/query', path: '/ids' },
-          properties: ['id', 'emailId', 'sendAt', 'undoStatus', 'envelope'],
+          properties: ['id', 'emailId', 'sendAt', 'undoStatus', 'envelope', 'deliveryStatus'],
         },
         's0',
       ],
@@ -1766,7 +1849,8 @@ export class JmapClient {
       const key = groupKeyword ?? `email:${emailId}`
       const group = groups.get(key) ?? { subs: [], recipients: [], copies: [], time }
       group.subs.push(id)
-      group.recipients.push(envelopeRecipients(item.envelope))
+      const refused = refusedIn(item.deliveryStatus)
+      group.recipients.push(envelopeRecipients(item.envelope).filter((email) => !refused.some((entry) => entry.email === comparableAddress(email))))
       group.time = Math.min(group.time, time)
       if (email?.keywords?.[BCC_COPY_KEYWORD]) group.copies.push(emailId)
       else group.main = { submissionId: id, emailId, email }
