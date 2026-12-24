@@ -4,7 +4,7 @@ import type * as OpenPGP from 'openpgp'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
 import { DraftManager } from '../src/lib/drafts.svelte'
-import { IDLE_LOCK_MS, IdleLock } from '../src/lib/idleLock'
+import { TAB_RETURN_MS, TAB_SEEN_EVERY_MS } from '../src/lib/openKey'
 import { KeySession } from '../src/lib/keySession'
 import { ACCOUNT_API, ADDRESS, FakeServer, JMAP, endLiveSession, json, startLiveSession } from './support/liveServer'
 import { enterPassphrase, newPassphrase, openSettings, pasteKey } from './support/ui'
@@ -21,7 +21,7 @@ const keys = vi.hoisted(() => ({
   left: [] as string[],
 }))
 
-vi.mock('../src/lib/navigate', () => ({ navigateTo: (url: string) => { keys.left.push(url) } }))
+vi.mock('../src/lib/navigate', () => ({ navigateTo: (url: string) => { keys.left.push(url) }, replaceWith: (url: string) => { keys.left.push(url) } }))
 
 vi.mock('../src/lib/pgp', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/lib/pgp')>()
@@ -65,8 +65,9 @@ vi.mock('../src/lib/pgp', async (importOriginal) => {
     },
     exportOpenKey: (key: OpenPGP.PrivateKey) => `open:${key.getFingerprint()}`,
     importOpenKey: async (text: string) => fake(text.slice(5).toUpperCase()),
-    decryptBytes: async () => {
+    decryptBytes: async (armored: string) => {
       keys.decrypts += 1
+      if (armored.includes('olderkey')) throw new Error('Session key decryption failed.')
       await keys.decryptGate
       return { data: new TextEncoder().encode(keys.plaintext || 'Content-Type: text/plain; charset=utf-8\r\n\r\nsecret body 9901'), signed: false, verified: false }
     },
@@ -146,7 +147,7 @@ async function menuItems(): Promise<string[]> {
 }
 
 describe('keys in a signed-in mailbox', () => {
-  it('keeps showing no key, and offers no Unlock key, when publishing a new key fails', async () => {
+  it('keeps showing no key, and offers no Unlock mail, when publishing a new key fails', async () => {
     keys.generated.push(keyPair(FP_B))
     server.route(`PUT ${ACCOUNT_API}/v1/mail/pgp-key`, () => json({ error: { code: 'failed', message: 'Key upload failed.' } }, 500))
     await signIn()
@@ -154,7 +155,7 @@ describe('keys in a signed-in mailbox', () => {
     await createKey()
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Key upload failed.'))
     expect(screen.getByText('Create your key')).toBeTruthy()
-    expect(await menuItems()).not.toContain('Unlock key')
+    expect(await menuItems()).not.toContain('Unlock mail')
   })
 
   it('unlocks a new key for the real mailbox address once it is published', async () => {
@@ -212,7 +213,7 @@ describe('keys in a signed-in mailbox', () => {
     await fireEvent.click(screen.getByRole('menuitem', { name: 'Sign out' }))
     release()
     await new Promise((resolve) => setTimeout(resolve, 20))
-    expect(screen.getByRole('button', { name: 'Sign in with Sesame' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy()
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
@@ -224,8 +225,8 @@ describe('keys in a signed-in mailbox', () => {
     await unlockA()
     await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
     await waitFor(() => expect(Object.keys(window.localStorage)).toContain(`sesame-mail:pin-seq:${ADDRESS}`))
-    await fireEvent.click(screen.getByRole('button', { name: 'Lock key' }))
-    await waitFor(() => expect(screen.getAllByText('Key locked.').length).toBeGreaterThan(0))
+    await fireEvent.click(screen.getByRole('button', { name: 'Lock mail' }))
+    await waitFor(() => expect(screen.getAllByText('Mail locked.').length).toBeGreaterThan(0))
     expect(screen.getByLabelText('Unlock passphrase')).toBeTruthy()
     expect(screen.queryByText(/Unlock your current key first/)).toBeNull()
     expect(screen.getByText(/Only do this if someone else may have your key/)).toBeTruthy()
@@ -431,8 +432,8 @@ describe('a key that stays open in this browser', () => {
   })
 
   it.each([
-    ['Lock key', async () => { await openEncryption(); await fireEvent.click(screen.getByRole('button', { name: 'Lock key' })) }],
-    ['the 15 minute lock', async () => { await openEncryption(); await fireEvent.click(screen.getByRole('switch', { name: 'Lock after 15 minutes' })) }],
+    ['Lock mail', async () => { await openEncryption(); await fireEvent.click(screen.getByRole('button', { name: 'Lock mail' })) }],
+    ['Lock mail in the account menu', async () => { await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0]); await fireEvent.click(screen.getByRole('menuitem', { name: 'Lock mail' })) }],
   ])('asks for the passphrase after a reload once %s was used', async (_name, act) => {
     await start()
     await unlocked()
@@ -473,46 +474,38 @@ describe('a key that stays open in this browser', () => {
     expect(document.body.textContent).not.toContain('secret body 9901')
   })
 
-  it('does not keep the key when the 15 minute lock is on', async () => {
-    window.localStorage.setItem('sesame-mail.preferences', JSON.stringify({ lockWhenIdle: true }))
+  it('keeps the close lock another tab turned on when this tab saves another setting', async () => {
     await start()
-    await unlocked()
-    await settle()
-    expect(await keptKey()).toBeUndefined()
-  })
-
-  it('keeps the 15 minute lock another tab turned on when this tab saves another setting', async () => {
-    await start()
-    const stored = () => JSON.parse(window.localStorage.getItem('sesame-mail.preferences') ?? '{}') as { lockWhenIdle?: boolean; sidebarCollapsed?: boolean }
-    window.localStorage.setItem('sesame-mail.preferences', JSON.stringify({ ...stored(), lockWhenIdle: true }))
+    const stored = () => JSON.parse(window.localStorage.getItem('sesame-mail.preferences') ?? '{}') as { lockOnClose?: boolean; sidebarCollapsed?: boolean }
+    window.localStorage.setItem('sesame-mail.preferences', JSON.stringify({ ...stored(), lockOnClose: true }))
     const before = stored().sidebarCollapsed ?? false
     await fireEvent.click(screen.getByRole('button', { name: /sidebar/i }))
     await waitFor(() => expect(stored().sidebarCollapsed).toBe(!before))
-    expect(stored().lockWhenIdle).toBe(true)
+    expect(stored().lockOnClose).toBe(true)
     await openEncryption()
-    await waitFor(() => expect(screen.getByRole('switch', { name: 'Lock after 15 minutes' }).getAttribute('aria-checked')).toBe('true'))
-    window.localStorage.setItem('sesame-mail.preferences', JSON.stringify({ ...stored(), lockWhenIdle: false }))
+    await waitFor(() => expect(screen.getByRole('switch', { name: 'Lock when I close Mail' }).getAttribute('aria-checked')).toBe('true'))
+    window.localStorage.setItem('sesame-mail.preferences', JSON.stringify({ ...stored(), lockOnClose: false }))
     await openSettings()
     await fireEvent.click(screen.getByRole('button', { name: /^Appearance|^General/ }))
     await fireEvent.click(screen.getByRole('radio', { name: 'Dark' }))
-    expect(stored().lockWhenIdle).toBe(false)
-    window.localStorage.setItem('sesame-mail.preferences', JSON.stringify({ ...stored(), lockWhenIdle: true }))
+    expect(stored().lockOnClose).toBe(false)
+    window.localStorage.setItem('sesame-mail.preferences', JSON.stringify({ ...stored(), lockOnClose: true }))
     await fireEvent.click(screen.getByRole('radio', { name: 'Light' }))
-    expect(stored().lockWhenIdle).toBe(true)
+    expect(stored().lockOnClose).toBe(true)
     await openEncryption()
-    expect(screen.getByRole('switch', { name: 'Lock after 15 minutes' }).getAttribute('aria-checked')).toBe('true')
-    await fireEvent.click(screen.getByRole('switch', { name: 'Lock after 15 minutes' }))
-    expect(stored().lockWhenIdle).toBe(false)
+    expect(screen.getByRole('switch', { name: 'Lock when I close Mail' }).getAttribute('aria-checked')).toBe('true')
+    await fireEvent.click(screen.getByRole('switch', { name: 'Lock when I close Mail' }))
+    expect(stored().lockOnClose).toBe(false)
   })
 
-  it('keeps the 15 minute lock on when the browser refuses to save settings', async () => {
+  it('keeps the close lock on when the browser refuses to save settings', async () => {
     await start()
     await openEncryption()
     const refuse = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('full', 'QuotaExceededError') })
     try {
-      await fireEvent.click(screen.getByRole('switch', { name: 'Lock after 15 minutes' }))
+      await fireEvent.click(screen.getByRole('switch', { name: 'Lock when I close Mail' }))
       await fireEvent.click(screen.getByRole('button', { name: /sidebar/i }))
-      expect(screen.getByRole('switch', { name: 'Lock after 15 minutes' }).getAttribute('aria-checked')).toBe('true')
+      expect(screen.getByRole('switch', { name: 'Lock when I close Mail' }).getAttribute('aria-checked')).toBe('true')
     } finally {
       refuse.mockRestore()
     }
@@ -543,7 +536,7 @@ describe('a key that stays open in this browser', () => {
     await openEncryption()
     await newPassphrase('fictional lantern copper tide', 'Create key')
     await waitFor(() => expect(keys.seals).toBe(1))
-    await fireEvent.click(await screen.findByRole('button', { name: 'Lock key' }))
+    await fireEvent.click(await screen.findByRole('button', { name: 'Lock mail' }))
     await screen.findByText('Locked')
     release()
     await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Your key is ready.'))
@@ -605,7 +598,7 @@ describe('a key that stays open in this browser', () => {
     await screen.findByText('Opening your message...')
     await openNote('m-plain')
     await openEncryption()
-    await fireEvent.click(await screen.findByRole('button', { name: 'Lock key' }))
+    await fireEvent.click(await screen.findByRole('button', { name: 'Lock mail' }))
     release()
     await settle()
     await fireEvent.click(screen.getAllByRole('button', { name: /^Inbox/ })[0])
@@ -659,25 +652,227 @@ describe('a key that stays open in this browser', () => {
     expect(Object.keys(window.localStorage).filter((name) => name.startsWith('sesame-mail:device-key:'))).toEqual([])
   })
 
-  it.each([true, false])('locks after 15 quiet minutes only when that is turned on: %s', async (on) => {
-    const started = vi.spyOn(IdleLock.prototype, 'start')
+  const closesWithTab = (): void => window.localStorage.setItem('sesame-mail.preferences', JSON.stringify({ lockOnClose: true }))
+
+  it.each([
+    ['a reload', async (saved: string | null) => { if (saved) window.sessionStorage.setItem('sesame-mail.open-key', saved) }, true],
+    ['closing the tab', async () => undefined, false],
+    ['reopening a closed tab later', async (saved: string | null) => {
+      const copy = JSON.parse(saved ?? '{}') as { seenAt: number }
+      window.sessionStorage.setItem('sesame-mail.open-key', JSON.stringify({ ...copy, seenAt: copy.seenAt - TAB_RETURN_MS - 1 }))
+    }, false],
+  ])('with the close lock on, after %s mail is open: %s', async (_name, returned, open) => {
+    closesWithTab()
     await start()
     await unlocked()
-    if (on) {
-      await openEncryption()
-      await fireEvent.click(screen.getByRole('switch', { name: 'Lock after 15 minutes' }))
-      await fireEvent.click(screen.getAllByRole('button', { name: /^Inbox/ })[0])
-      await openNote()
-    }
-    const lock = started.mock.contexts[0] as IdleLock
-    const later = Date.now() + IDLE_LOCK_MS + 1000
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(later)
-    lock.check()
-    clock.mockRestore()
-    started.mockRestore()
+    await waitFor(() => expect(window.sessionStorage.getItem('sesame-mail.open-key')).toBeTruthy())
+    expect(await keptKey()).toBeUndefined()
+    window.dispatchEvent(new Event('pagehide'))
+    const saved = window.sessionStorage.getItem('sesame-mail.open-key')
+    expect(saved).toContain('seenAt')
+    expect(saved).not.toContain('open:')
     await settle()
-    expect(document.body.textContent?.includes('secret body 9901')).toBe(!on)
-    expect(screen.queryByText('Unlock your mail to read this') !== null).toBe(on)
+    cleanup()
+    endLiveSession()
+    vi.stubGlobal('indexedDB', factory)
+    startLiveSession(server)
+    await returned(saved)
+    await signIn()
+    await openNote()
+    if (open) await waitFor(() => expect(document.body.textContent).toContain('secret body 9901'))
+    else {
+      await screen.findByText('Unlock your mail to read this')
+      await settle()
+      expect(document.body.textContent).not.toContain('secret body 9901')
+    }
+  })
+
+  it('moves the open key into the tab when the close lock is turned on, and back when it is turned off', async () => {
+    const tabCopy = () => window.sessionStorage.getItem('sesame-mail.open-key')
+    await start()
+    await unlocked()
+    await waitFor(async () => expect(await keptKey()).toBeTruthy())
+    await openEncryption()
+    await fireEvent.click(screen.getByRole('switch', { name: 'Lock when I close Mail' }))
+    await waitFor(() => expect(tabCopy()).toBeTruthy())
+    expect(await keptKey()).toBeUndefined()
+    await fireEvent.click(screen.getByRole('switch', { name: 'Lock when I close Mail' }))
+    await waitFor(async () => expect(await keptKey()).toBeTruthy())
+    expect(tabCopy()).toBeNull()
+  })
+
+  it('keeps noting that Mail is still open, so a shutdown leaves only an old copy', async () => {
+    closesWithTab()
+    const repeat = vi.spyOn(globalThis, 'setInterval')
+    let clock: { mockRestore: () => void } | undefined
+    try {
+      await start()
+      await unlocked()
+      await waitFor(() => expect(window.sessionStorage.getItem('sesame-mail.open-key')).toBeTruthy())
+      const seenAt = () => (JSON.parse(window.sessionStorage.getItem('sesame-mail.open-key') ?? '{}') as { seenAt: number }).seenAt
+      const later = Date.now() + TAB_RETURN_MS * 5
+      clock = vi.spyOn(Date, 'now').mockReturnValue(later)
+      const mark = repeat.mock.calls.filter(([, every]) => every === TAB_SEEN_EVERY_MS).map(([run]) => run as () => void)
+      expect(mark.length).toBeGreaterThan(0)
+      for (const run of mark) run()
+      expect(seenAt()).toBe(later)
+      clock.mockRestore()
+      clock = vi.spyOn(Date, 'now').mockReturnValue(later + 5)
+      window.dispatchEvent(new Event('pagehide'))
+      expect(seenAt()).toBe(later + 5)
+    } finally {
+      clock?.mockRestore()
+      repeat.mockRestore()
+    }
+  })
+
+  it.each([
+    ['locks', true, TAB_RETURN_MS + 1, false],
+    ['stays open', true, TAB_RETURN_MS - 1, true],
+    ['stays open', false, TAB_RETURN_MS + 1, true],
+  ])('%s when the browser brings back a page it kept, close lock %s, after %i ms', async (_name, closeLock, away, open) => {
+    if (closeLock) closesWithTab()
+    await start()
+    await unlocked()
+    const left = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(left)
+    try {
+      window.dispatchEvent(new Event('pagehide'))
+      clock.mockReturnValue(left + away)
+      window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+    } finally {
+      clock.mockRestore()
+    }
+    await settle()
+    expect(document.body.textContent?.includes('secret body 9901')).toBe(open)
+  })
+
+  describe('with encrypted mail in the list', () => {
+    const MIME = {
+      ...OTHER, id: 'm-mime', subject: 'Second note', textBody: [], bodyValues: {},
+      bodyStructure: { type: 'multipart/encrypted', subParts: [{ type: 'application/pgp-encrypted', blobId: 'blob-version' }, { type: 'application/octet-stream', blobId: 'blob-second', size: 80 }] },
+    }
+    const row = () => document.querySelector('[data-message-id="m-mime"]')?.textContent ?? ''
+
+    beforeEach(() => {
+      server.messages = [SEALED, MIME]
+      server.route(`GET ${JMAP}/jmap/session`, () => json({
+        apiUrl: `${JMAP}/jmap/api`, downloadUrl: `${JMAP}/jmap/download/{accountId}/{blobId}/{name}?type={type}`, username: ADDRESS,
+        primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acct1' }, accounts: { acct1: { accountCapabilities: {} } },
+      }))
+      server.route(`GET ${JMAP}/jmap/download/acct1/blob-second/encrypted.asc`, () => new Response('-----BEGIN PGP MESSAGE-----\n\nwcBMA0fake9903\n-----END PGP MESSAGE-----'))
+    })
+
+    it('shows a line of each message once mail is unlocked and takes it away on lock', async () => {
+      await start()
+      await waitFor(() => expect(row()).toContain('Second note'))
+      expect(row()).not.toContain('secret body 9901')
+      await unlocked()
+      await waitFor(() => expect(row()).toContain('secret body 9901'))
+      await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
+      await fireEvent.click(screen.getByRole('menuitem', { name: 'Lock mail' }))
+      await waitFor(() => expect(row()).not.toContain('secret body 9901'))
+      expect(row()).toContain('Second note')
+    })
+
+    it.each([
+      ['fetches a line again after the server was busy', 503, 2],
+      ['asks once for a message the server does not have', 404, 1],
+      ['asks once for a message this key cannot open', 200, 1],
+    ])('%s', async (_name, status, times) => {
+      let asked = 0
+      server.route(`GET ${JMAP}/jmap/download/acct1/blob-second/encrypted.asc`, () => {
+        asked += 1
+        if (status !== 200 && asked === 1) return new Response(null, { status })
+        return new Response(`-----BEGIN PGP MESSAGE-----\n\n${status === 200 ? 'olderkey' : 'wcBMA0fake9903'}\n-----END PGP MESSAGE-----`)
+      })
+      await start()
+      await unlocked()
+      await waitFor(() => expect(asked).toBeGreaterThan(0))
+      await settle()
+      for (const id of ['m-new-1', 'm-new-2']) {
+        server.messages = [...server.messages, { ...OTHER, id, subject: `Arrived ${id}` }]
+        await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+        await waitFor(() => expect(document.querySelector(`[data-message-id="${id}"]`)).toBeTruthy())
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Refresh' }).getAttribute('aria-busy')).toBe('false'))
+      }
+      expect(asked).toBe(times)
+      expect(row().includes('secret body 9901')).toBe(times === 2)
+    })
+
+    it('shows nothing when mail is locked while a line was still being opened', async () => {
+      let release!: () => void
+      keys.decryptGate = new Promise<void>((resolve) => { release = resolve })
+      await start()
+      await openNote()
+      await screen.findByText('Unlock your mail to read this')
+      await pasteKey(ARMOR_A, PASS)
+      await waitFor(() => expect(keys.decrypts).toBe(2))
+      await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
+      await fireEvent.click(screen.getByRole('menuitem', { name: 'Lock mail' }))
+      await waitFor(() => expect(document.body.textContent).toContain('Mail locked.'))
+      release()
+      await settle()
+      expect(document.body.textContent).not.toContain('secret body 9901')
+    })
+  })
+
+  it('reads the older 15 minute choice as the close lock', async () => {
+    window.localStorage.setItem('sesame-mail.preferences', JSON.stringify({ lockWhenIdle: true }))
+    await start()
+    await openEncryption()
+    expect(screen.getByRole('switch', { name: 'Lock when I close Mail' }).getAttribute('aria-checked')).toBe('true')
+  })
+
+  it.each([
+    ['locked', 'Unlock your mail to read this'],
+    ['signed-out', "You're signed out."],
+  ])('follows another tab that said %s', async (news, shows) => {
+    await start()
+    await unlocked()
+    const other = new BroadcastChannel('sesame-mail')
+    try {
+      other.postMessage('nonsense')
+      await settle()
+      expect(document.body.textContent).toContain('secret body 9901')
+      other.postMessage(news)
+      expect(await screen.findByText(shows)).toBeTruthy()
+      expect(document.body.textContent).not.toContain('secret body 9901')
+      await waitFor(async () => expect(await keptKey()).toBeUndefined())
+      expect(keys.left).toEqual([])
+    } finally {
+      other.close()
+    }
+  })
+
+  it('tells other tabs when mail is locked by hand', async () => {
+    await start()
+    await unlocked()
+    const heard: unknown[] = []
+    const other = new BroadcastChannel('sesame-mail')
+    other.onmessage = (event: MessageEvent<unknown>) => heard.push(event.data)
+    try {
+      await openEncryption()
+      await fireEvent.click(screen.getByRole('button', { name: 'Lock mail' }))
+      await waitFor(() => expect(heard).toEqual(['locked']))
+    } finally {
+      other.close()
+    }
+  })
+
+  it('tells other tabs when the person signs out', async () => {
+    await start()
+    await unlocked()
+    const heard: unknown[] = []
+    const other = new BroadcastChannel('sesame-mail')
+    other.onmessage = (event: MessageEvent<unknown>) => heard.push(event.data)
+    try {
+      await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
+      await fireEvent.click(screen.getByRole('menuitem', { name: 'Sign out' }))
+      await waitFor(() => expect(heard).toEqual(['signed-out']))
+    } finally {
+      other.close()
+    }
   })
 
   it('keeps the kept key when it could not be checked, and opens it on the next visit', async () => {
@@ -783,7 +978,7 @@ describe('a key backup in the account', () => {
   it('turns on for an existing key with a new strong passphrase and off again', async () => {
     await signIn()
     await openEncryption()
-    await screen.findByText('Off. Unlock your key to turn this on.')
+    await screen.findByText('Off. Unlock your mail to turn this on.')
     await unlockA()
     await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
     expect(uploads()).toHaveLength(0)
@@ -793,7 +988,7 @@ describe('a key backup in the account', () => {
     expect(uploads()).toHaveLength(0)
     await newPassphrase(PASS, 'Save')
     await waitFor(() => expect(server.keyBackup.version).toBe(1))
-    await fireEvent.click(await screen.findByRole('button', { name: 'Lock key' }))
+    await fireEvent.click(await screen.findByRole('button', { name: 'Lock mail' }))
     await screen.findByText('Locked')
     await enterPassphrase(PASS)
     await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
@@ -803,7 +998,7 @@ describe('a key backup in the account', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Turn off' }))
     await waitFor(() => expect(server.keyBackup).toEqual({ version: 2, fingerprint: null, sealed: null }))
     await screen.findByRole('button', { name: 'Turn on' })
-    await fireEvent.click(screen.getByRole('button', { name: 'Lock key' }))
+    await fireEvent.click(screen.getByRole('button', { name: 'Lock mail' }))
     await enterPassphrase(PASS)
     await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
   })
@@ -917,7 +1112,7 @@ describe('a key backup in the account', () => {
       startLiveSession(server)
       await signIn()
       await openEncryption()
-      await screen.findByText('Off. Unlock your key to turn this on.')
+      await screen.findByText('Off. Unlock your mail to turn this on.')
       await screen.findByRole('button', { name: 'Use a key file instead' })
       await enterPassphrase(PASS)
       await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
@@ -973,7 +1168,7 @@ describe('a key backup in the account', () => {
     await settle()
     expect(uploads()).toHaveLength(0)
     expect(Object.keys(window.localStorage).filter((name) => name.startsWith('sesame-mail:device-key:'))).toEqual([])
-    expect(screen.getByRole('button', { name: 'Sign in with Sesame' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy()
   })
 
   it('opens nothing after sign out while the backup was still loading', async () => {
@@ -986,12 +1181,12 @@ describe('a key backup in the account', () => {
     })
     await signIn()
     await openEncryption()
-    expect(await screen.findByText('Opening your key...')).toBeTruthy()
+    expect(await screen.findByText('Unlocking your mail...')).toBeTruthy()
     await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
     await fireEvent.click(screen.getByRole('menuitem', { name: 'Sign out' }))
     release()
     await settle()
-    expect(screen.getByRole('button', { name: 'Sign in with Sesame' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy()
     expect(screen.queryByLabelText('Unlock passphrase')).toBeNull()
   })
 })
@@ -1023,7 +1218,7 @@ describe('a stored draft with an unlocked key', () => {
     await fireEvent.click(document.querySelector('[data-message-id="m-1"]') as HTMLElement)
     if (outcome === 'is locked') {
       await openEncryption()
-      await fireEvent.click(screen.getByRole('button', { name: 'Lock key' }))
+      await fireEvent.click(screen.getByRole('button', { name: 'Lock mail' }))
       await waitFor(() => expect(screen.queryByText('Unlocked')).toBeNull())
     }
     expect(opened).not.toHaveBeenCalled()

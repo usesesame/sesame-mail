@@ -1,3 +1,4 @@
+import { fixedToken, type Credentials } from './liveTokens'
 import { assertSafeEndpoint } from './oidc'
 import type { MailAlias, MailAppPassword, MailCustomDomain } from './types'
 
@@ -112,13 +113,13 @@ function assertSafePathSegment(id: string): string {
 
 export class MailAccountApi {
   private readonly baseUrl: URL
-  private readonly accessToken: string
   private readonly fetchImpl: typeof fetch
 
-  constructor(baseUrl: string, accessToken: string, fetchImpl?: typeof fetch) {
+  constructor(baseUrl: string, credentials: string | Credentials, fetchImpl?: typeof fetch) {
     this.baseUrl = assertSafeEndpoint(baseUrl)
-    this.accessToken = accessToken
-    this.fetchImpl = fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
+    const signed = typeof credentials === 'string' ? fixedToken(credentials) : credentials
+    const plain: typeof fetch = fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
+    this.fetchImpl = (input, init) => signed.send(plain, String(input), init ?? {})
   }
 
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -129,10 +130,7 @@ export class MailAccountApi {
     const fetcher = this.fetchImpl
     const response = await fetcher(url.toString(), {
       method,
-      headers: {
-        Authorization: `Bearer ${this.accessToken}`,
-        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-      },
+      headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
       body: body !== undefined ? JSON.stringify(body) : undefined,
       credentials: 'omit',
       redirect: 'error',
