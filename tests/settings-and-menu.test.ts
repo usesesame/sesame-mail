@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte'
 import { tick } from 'svelte'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -243,6 +244,15 @@ describe('account menu', () => {
     render(AccountMenu, { props: { ...props, links: null } })
     await fireEvent.click(screen.getByRole('button', { name: /Account menu/ }))
     expect(names()).toEqual(['Mail', 'Settings', 'Lock mail', 'Sign out'])
+  })
+
+  it('keeps Mail marked under the pointer and rings the item with keyboard focus', () => {
+    const css = readFileSync('src/lib/components/AccountMenu.svelte', 'utf8').split('<style>')[1]
+    const marked = css.search(/\.account-items > button\[aria-current\] \{[^}]*background: var\(--mail-selected\);/)
+    const hovered = css.search(/\.account-items > button:hover,[^{]*\{[^}]*background: var\(--control-hover\);/)
+    expect(hovered).toBeGreaterThan(-1)
+    expect(marked).toBeGreaterThan(hovered)
+    expect(css).toMatch(/\.account-items > button:focus-visible,\s*\.account-items > a:focus-visible \{\s*box-shadow: inset 0 0 0 2px var\(--focus-ring\);/)
   })
 
   it('opens from the trigger and lists settings, account, theme, help and sign out', async () => {

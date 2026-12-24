@@ -380,11 +380,6 @@
     text-decoration: none;
   }
 
-  .account-items > button[aria-current] {
-    color: var(--mail-ink);
-    background: var(--mail-selected);
-  }
-
   .account-items > button:hover,
   .account-items > a:hover,
   .account-items > button:focus-visible,
@@ -392,6 +387,17 @@
     color: var(--mail-ink);
     background: var(--control-hover);
     outline: none;
+  }
+
+  .account-items > button:focus-visible,
+  .account-items > a:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--focus-ring);
+  }
+
+  .account-items > button[aria-current] {
+    color: var(--mail-ink);
+    background: var(--mail-selected);
+    font-weight: var(--weight-bold);
   }
 
   .account-theme {
