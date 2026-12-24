@@ -164,6 +164,7 @@ export const READABLE_COPY_WARNING = "Your key can't be used right now, so Sesam
 export const BIG_COPY_WARNING = 'This message is too big to store encrypted, so Sesame will be able to read your copy in Sent.'
 export const COPY_FAILED_MESSAGE = "Your copy couldn't be encrypted, so the message wasn't sent. Try again."
 export const COPY_UNFINISHED_MESSAGE = "Your copy in Sent isn't encrypted yet. Mail will finish that later."
+export const COPY_LEFT_MESSAGE = "The message wasn't sent, but a copy is still in Sent. Mail will move it to Trash later."
 export const REATTACH_MESSAGE = 'Attach this file again.'
 export const KEY_CHANGED_AGAIN_MESSAGE = 'The key changed again. Check it before you confirm.'
 
@@ -1061,12 +1062,16 @@ export class DraftManager {
     draft.error = ''
     const gen = this.deps.guard.snapshot()
     const client = this.deps.client()
-    const sealing = client ? this.sealKey() : Promise.resolve<SealKeyResult>({ state: 'none' })
+    const sealing = client && shown !== 'e2ee' ? this.sealKey() : null
     let plan = await this.refreshSecurity(key, true)
-    const seal = await sealing
+    let seal = await sealing
     let current = this.find(key)
     if (current && plan && plan.recipients !== recipientsSignature(current.to, current.cc, current.bcc)) {
       plan = await this.refreshSecurity(key)
+      current = this.find(key)
+    }
+    if (client && !seal && plan?.view.state !== 'e2ee') {
+      seal = await this.sealKey()
       current = this.find(key)
     }
     if (!this.deps.guard.isCurrent(gen) || !current || current.closed) return
@@ -1096,7 +1101,7 @@ export class DraftManager {
       return
     }
     const agreed = (warning: string): boolean => Boolean(options.confirmPlain && current.plainWarnings.includes(warning))
-    if (!encrypted && seal.state === 'unavailable' && options.confirmPlain && !agreed(READABLE_COPY_WARNING)) {
+    if (!encrypted && seal?.state === 'unavailable' && options.confirmPlain && !agreed(READABLE_COPY_WARNING)) {
       current.plainWarnings = [READABLE_COPY_WARNING]
       stop('', 'plain-confirm')
       return
@@ -1108,7 +1113,7 @@ export class DraftManager {
       if (current.sealed && (!plan.context || !plan.context.ownUsable)) warnings.push(SEALED_WARNING)
       if (quotesEncryptedText(current)) warnings.push(QUOTE_WARNING)
       if (carriesEncryptedFiles(current)) warnings.push(FILES_WARNING)
-      if (seal.state === 'unavailable') warnings.push(READABLE_COPY_WARNING)
+      if (seal?.state === 'unavailable') warnings.push(READABLE_COPY_WARNING)
       if (warnings.length) {
         current.plainWarnings = warnings
         stop('', 'plain-confirm')
@@ -1123,7 +1128,7 @@ export class DraftManager {
       return
     }
     let copy: SentCopy | undefined
-    if (!encrypted && client && seal.state === 'ready') {
+    if (!encrypted && client && seal?.state === 'ready') {
       const version = current.version
       let built: SentCopy
       let fits: boolean
@@ -1199,6 +1204,7 @@ export class DraftManager {
         message,
         draftsMailboxId: ids.drafts,
         sentMailboxId: ids.sent,
+        trashMailboxId: ids.trash,
         replaceId: snapshot.serverId ?? undefined,
         holdForSeconds: !when && undo > 0 ? undo : undefined,
         holdUntil: when,
@@ -1439,19 +1445,21 @@ export class DraftManager {
         client.cancelSubmission({
           submissionId: result.submissionId,
           emailId: result.emailId,
-          copyUnfinished: result.copyUnfinished,
+          copyOf: result.copyOf,
           draftsMailboxId: ids.drafts,
           sentMailboxId: ids.sent,
+          trashMailboxId: ids.trash,
         }),
       )
       if (!this.deps.guard.isCurrent(gen)) return
-      if (outcome === 'already-sent') {
+      if (outcome.status === 'already-sent') {
         this.deps.notices.show('Already sent.')
         return
       }
-      if (outcome === 'canceled-in-sent') this.reopen(snapshot, result.emailId, '', true)
-      else this.reopenPlain(snapshot, result.emailId)
+      if (outcome.status === 'canceled-in-sent' || !outcome.emailId) this.reopen(snapshot, outcome.emailId, '', true)
+      else this.reopenPlain(snapshot, outcome.emailId)
       this.forgetProblem(result)
+      if (outcome.copyLeft) this.deps.notices.showError(COPY_LEFT_MESSAGE)
       this.deps.notices.show('Sending undone.')
       void this.deps.afterSend()
     } catch (err) {
@@ -1488,7 +1496,7 @@ export class DraftManager {
       if (cancelled || !this.deps.guard.isCurrent(gen)) return
       void (async () => {
         try {
-          const result = await this.track(client.sendDraft({ message, draftsMailboxId: ids.drafts, sentMailboxId: ids.sent, replaceId: draftId ?? undefined, copy }))
+          const result = await this.track(client.sendDraft({ message, draftsMailboxId: ids.drafts, sentMailboxId: ids.sent, trashMailboxId: ids.trash, replaceId: draftId ?? undefined, copy }))
           if (!this.deps.guard.isCurrent(gen)) return
           this.forgetBytes(snapshot)
           this.deps.notices.show(ACCEPTED)

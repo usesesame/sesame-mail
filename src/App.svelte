@@ -11,7 +11,7 @@
   import RulesSettings from './lib/components/RulesSettings.svelte'
   import Toast from './lib/components/Toast.svelte'
   import { collectContacts } from './lib/contacts'
-  import { DraftManager, formatSendTime, partlyCanceledMessage } from './lib/drafts.svelte'
+  import { COPY_LEFT_MESSAGE, DraftManager, formatSendTime, partlyCanceledMessage } from './lib/drafts.svelte'
   import { NoticeCenter } from './lib/notices.svelte'
   import { slidingSelection } from './lib/slidingSelection'
   import { AccountApiError, MailAccountApi, type SealedKeyBackup, type ServerMailPreferences } from './lib/accountApi'
@@ -76,7 +76,7 @@
     lockKey as lockWithPassphrase,
     unlockPrivateKey,
   } from './lib/pgp'
-  import { lockMessages, openSealedDraftMessage, revealSubject, sameEncryptedSource, sealStoredMessage, readEncryptedMessage, type E2eeContext, type OpenedMessage, type SealKeyResult } from './lib/e2ee'
+  import { lockMessages, openSealedDraftMessage, revealSubject, sameEncryptedSource, sealStoredMessage, readEncryptedMessage, type E2eeContext, type OpenedMessage } from './lib/e2ee'
   import { formatPinMark, parsePinMark, type PinMarks, type PinStoreState } from './lib/keyPins'
   import { KEY_NOT_PUBLISHED_MESSAGE, KeySession, MAILBOX_NOT_READY_MESSAGE, normalizeFingerprint, type PinCarryStore } from './lib/keySession'
   import { parseMime, type MimeBody } from './lib/mime'
@@ -2629,11 +2629,15 @@
     if (finishingCopies) return
     finishingCopies = true
     const gen = guard.snapshot()
-    let sealing: Promise<SealKeyResult> | undefined
     void client
-      .finishSentCopies(async (message) => {
-        const result = await (sealing ??= keySession.sealKey(accountAddress))
-        return result.state === 'ready' && guard.isCurrent(gen) ? sealStoredMessage(result.key, message) : null
+      .finishSentCopies({
+        mailboxes: { drafts: store.ids.drafts, sent: store.ids.sent, trash: store.ids.trash },
+        sealer: async () => {
+          const result = await keySession.sealKey(accountAddress)
+          if (result.state !== 'ready') return null
+          return async (message) => (guard.isCurrent(gen) ? sealStoredMessage(result.key, message) : null)
+        },
+        isOpen: (emailId) => drafts.visible.some((draft) => draft.serverId === emailId),
       })
       .then((finished) => (finished && guard.isCurrent(gen) ? refreshLiveMessages(true) : undefined))
       .catch(() => undefined)
@@ -2696,9 +2700,10 @@
         mainSubmissionId: item.mainSubmissionId,
         emailId: item.emailId,
         copyEmailIds: item.copyEmailIds,
-        copyUnfinished: item.copyUnfinished,
+        copyOf: item.copyOf,
         draftsMailboxId: store.ids.drafts,
         sentMailboxId: store.ids.sent,
+        trashMailboxId: store.ids.trash,
       })
       if (!guard.isCurrent(gen)) return
       scheduled = scheduled.filter((entry) => entry.submissionId !== item.submissionId)
@@ -2707,7 +2712,8 @@
         notices.showError(partlyCanceledMessage(outcome.notCanceled.flatMap((id) => item.submissionRecipients[item.submissionIds.indexOf(id)] ?? [])))
       }
       else if (outcome.status === 'canceled-in-sent') notices.show('Canceled. The message is in Sent.')
-      else notices.show('Moved to Drafts.')
+      else notices.show(outcome.emailId === null ? 'Canceled.' : 'Moved to Drafts.')
+      if (outcome.copyLeft) notices.showError(COPY_LEFT_MESSAGE)
       await refreshLiveMessages(true)
     } catch (err) {
       if (guard.isCurrent(gen)) notices.showError(err instanceof Error ? err.message : 'The message could not be held back.')
@@ -4048,7 +4054,13 @@
               {/if}
             {:else if settingsSection === 'encryption'}
               <h2 class="settings-title">Encryption</h2>
-              <p class="settings-intro">The text of mail you receive and send here is stored encrypted. Subjects, addresses and older sent mail aren't. Your passphrase opens it, and Sesame can't reset it.</p>
+              <p class="settings-intro">
+                {#if unlockedPrivateKey || findingKey || keyFingerprint}
+                  The text of mail you receive and send here is stored encrypted. Subjects, addresses and older sent mail aren't. Your passphrase opens it, and Sesame can't reset it.
+                {:else}
+                  Mail you send isn't stored encrypted until you create a key.
+                {/if}
+              </p>
               <div class="surface-list">
                 {#if unlockedPrivateKey}
                   <div class="list-row">

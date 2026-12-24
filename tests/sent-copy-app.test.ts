@@ -3,8 +3,8 @@ import * as openpgp from 'openpgp'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
 import { READABLE_COPY_WARNING } from '../src/lib/drafts.svelte'
-import { COPY_PENDING_KEYWORD, SENT_COPY_KEYWORD } from '../src/lib/jmap'
 import { decryptBytes } from '../src/lib/pgp'
+import { COPY_PENDING_KEYWORD, COPY_WAITING_KEYWORD, SENT_COPY_KEYWORD } from '../src/lib/sentCopies'
 import { wkdHash } from '../src/lib/wkd'
 import { ACCOUNT_API, ADDRESS, FakeServer, JMAP, endLiveSession, json, startLiveSession } from './support/liveServer'
 import { openSettings } from './support/ui'
@@ -87,10 +87,17 @@ describe('Encrypted copies in the app', () => {
     let saved = false
     jmap(([name, args, tag]) => {
       if (name === 'Email/query' && JSON.stringify(args.filter).includes(COPY_PENDING_KEYWORD)) return { ids: ['left'] }
+      if (name === 'Email/query' && JSON.stringify(args.filter).includes(COPY_WAITING_KEYWORD)) return { ids: [] }
+      if (tag === 'g1') return { list: [] }
+      if (name === 'EmailSubmission/query' && tag === 'q3') return { ids: ['sub'] }
+      if (name === 'EmailSubmission/get' && tag === 'g3') return { list: [{ id: 'sub', emailId: 'left', undoStatus: 'final' }] }
       if (name === 'Email/get' && (args['#ids'] as { resultOf?: string } | undefined)?.resultOf === 'q0' && Array.isArray(args.properties) && args.properties.includes('sentAt')) return { list: [left] }
       if (name === 'Email/get' && tag === 'e0' && Array.isArray(args.ids) && args.ids[0] === 'left') return { list: [left] }
       if (name === 'Thread/get' && args['#ids']) return { list: [{ id: 't1', emailIds: ['left', 'copy'] }] }
-      if (name === 'Email/get' && tag === 'e1') return { list: [left, ...(saved ? [{ id: 'copy', messageId: left.messageId, keywords: { [SENT_COPY_KEYWORD]: true } }] : [])] }
+      if (name === 'Email/get' && tag === 'e1') {
+        const copy = { id: 'copy', messageId: left.messageId, mailboxIds: left.mailboxIds, keywords: { $seen: true, [SENT_COPY_KEYWORD]: true } }
+        return { state: `s${Number(saved)}`, list: saved ? [left, copy] : [left] }
+      }
       if (name === 'Email/import') {
         saved = true
         return { created: { s0: { id: 'copy' } } }
@@ -137,7 +144,17 @@ describe('Encrypted copies in the app', () => {
     await signIn()
     await openSettings()
     await fireEvent.click(screen.getByRole('button', { name: /Encryption/ }))
-    expect(screen.getByText(/The text of mail you receive and send here is stored encrypted\. Subjects, addresses and older sent mail aren't\./)).toBeTruthy()
+    expect(await screen.findByText(/The text of mail you receive and send here is stored encrypted\. Subjects, addresses and older sent mail aren't\./)).toBeTruthy()
     expect(await screen.findByText(/Drafts you write while it's locked aren't encrypted\./)).toBeTruthy()
+  })
+
+  it('does not say sent mail is stored encrypted to a person without a key', async () => {
+    server.route(`GET ${ACCOUNT_API}/v1/mail/mailbox`, () => json({ primaryAddress: ADDRESS, aliases: [], customDomains: [], planTier: 'free', quotaBytes: 15e9, usedBytes: 1e9 }))
+    await signIn()
+    await openSettings()
+    await fireEvent.click(screen.getByRole('button', { name: /Encryption/ }))
+    expect(await screen.findByText('Create your key')).toBeTruthy()
+    expect(screen.getByText("Mail you send isn't stored encrypted until you create a key.")).toBeTruthy()
+    expect(document.body.textContent).not.toMatch(/stored encrypted\. Subjects/)
   })
 })

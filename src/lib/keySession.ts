@@ -100,12 +100,14 @@ export class KeySession {
 
   async sealKey(address: string): Promise<SealKeyResult> {
     const context = this.context
-    if (context) return context.ownUsable ? { state: 'ready', key: { publicKey: context.ownPublic, signingKey: context.ownKey } } : { state: 'unavailable' }
-    const account = normalizePinAddress(address)
+    const account = normalizePinAddress(context?.account ?? address)
     if (this.deps.preview || !account) return { state: 'none' }
     try {
       const published = normalizeFingerprint(await this.deps.published())
-      if (!published) return { state: 'none' }
+      if (!published) return { state: context ? 'unavailable' : 'none' }
+      if (context && this.context === context && published === normalizeFingerprint(context.ownPublic.getFingerprint())) {
+        return context.ownUsable ? { state: 'ready', key: { publicKey: context.ownPublic, signingKey: context.ownKey } } : { state: 'unavailable' }
+      }
       const found = await this.deps.lookup(account)
       if (found.status !== 'found') return { state: 'unavailable' }
       const checked = await checkRecipientKey(found.bytes, account)

@@ -5,6 +5,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import {
   BIG_COPY_WARNING,
   COPY_FAILED_MESSAGE,
+  COPY_LEFT_MESSAGE,
   COPY_UNFINISHED_MESSAGE,
   DraftManager,
   READABLE_COPY_WARNING,
@@ -22,12 +23,13 @@ import {
   type SealKeyResult,
 } from '../src/lib/e2ee'
 import { exportMessageToEml } from '../src/lib/export'
-import { COPY_NOT_SAVED_MESSAGE, COPY_PENDING_KEYWORD, GROUP_MAYBE_SENT_MESSAGE, SENT_COPY_KEYWORD, UNFINISHED_COPY_AGE_MS, type ScheduledSend } from '../src/lib/jmap'
+import { COPY_NOT_SAVED_MESSAGE, GROUP_MAYBE_SENT_MESSAGE, type ScheduledSend } from '../src/lib/jmap'
 import { KeyPinStore, type PinMark } from '../src/lib/keyPins'
 import { KeySession } from '../src/lib/keySession'
 import { NoticeCenter } from '../src/lib/notices.svelte'
 import { checkOwnKey, encryptBytes } from '../src/lib/pgp'
 import { MailSearchIndex, parseQuery } from '../src/lib/search'
+import { COPY_PENDING_KEYWORD, COPY_RETRY_MAX_MS, COPY_RETRY_MS, SENT_COPY_KEYWORD, SentCopies, UNFINISHED_COPY_AGE_MS } from '../src/lib/sentCopies'
 import { SessionGuard } from '../src/lib/sessionGuard'
 import type { MailMessage } from '../src/lib/types'
 import type { WkdResult } from '../src/lib/wkd'
@@ -90,10 +92,26 @@ function locked(): State {
   return { context: null, seal: async () => ({ state: 'ready', key: { publicKey: own.publicKey } }) }
 }
 
+function keySessionWith(published: () => Promise<string | null>, lookup: () => Promise<WkdResult>): KeySession {
+  return new KeySession({
+    pinApi: () => null,
+    marks: { read: () => ({ seq: 0, digest: '' }), write: () => undefined },
+    carries: { read: () => null, write: () => undefined, clear: () => undefined },
+    published,
+    lookup,
+    ownAddresses: () => new Set([OWN]),
+    drafts: { lockPrepare: async () => undefined, afterLock: () => undefined, afterUnlock: () => undefined },
+    clearDecrypted: () => undefined,
+    changed: () => undefined,
+    preview: false,
+  })
+}
+
 function managerWith(state: State, patch: Partial<DraftDeps> = {}) {
   const notices = new NoticeCenter()
+  const { client } = model
   const deps: DraftDeps = {
-    client: () => model.client,
+    client: () => client,
     mailboxIds: () => BOXES,
     displayName: () => 'Mira',
     signature: () => '',
@@ -166,13 +184,19 @@ async function expectOneCopy(mailbox: string): Promise<StoredEmail> {
   return email
 }
 
-function sweep(seal: SealKeyResult = { state: 'ready', key: { publicKey: own.publicKey } }): Promise<number> {
-  const later = new Date(Date.now() + UNFINISHED_COPY_AGE_MS + 1000)
-  return model.client.finishSentCopies(async (message) => (seal.state === 'ready' ? sealStoredMessage(seal.key, message) : null), later)
+const MAILBOXES = { drafts: 'dr', sent: 'se', trash: 'tr' }
+
+function sweep(seal: SealKeyResult = { state: 'ready', key: { publicKey: own.publicKey } }, wait = UNFINISHED_COPY_AGE_MS + 1000, isOpen?: (id: string) => boolean): Promise<number> {
+  return model.client.finishSentCopies({
+    mailboxes: MAILBOXES,
+    sealer: async () => (seal.state === 'ready' ? (message) => sealStoredMessage(seal.key, message) : null),
+    isOpen,
+    now: new Date(Date.now() + wait),
+  })
 }
 
 function cancel(item: ScheduledSend) {
-  return model.client.cancelGroup({ ...item, draftsMailboxId: 'dr', sentMailboxId: 'se' })
+  return model.client.cancelGroup({ ...item, draftsMailboxId: 'dr', sentMailboxId: 'se', trashMailboxId: 'tr' })
 }
 
 describe('Sending with a key', () => {
@@ -309,17 +333,17 @@ describe('Failures around the copy', () => {
     expect(model.raw(kept)).toContain(TEXT)
     expect(kept.keywords[COPY_PENDING_KEYWORD]).toBe(true)
     expect(manager.visible).toHaveLength(0)
+    Object.assign(kept.keywords, { $flagged: true, $hasnoattachment: true })
 
     expect(await sweep()).toBe(0)
     expect(model.stored('se')).toEqual([kept])
     model.fault = null
-    expect(await sweep({ state: 'unavailable' })).toBe(0)
+    expect(await sweep({ state: 'unavailable' }, UNFINISHED_COPY_AGE_MS + 5 * COPY_RETRY_MS)).toBe(0)
     expect(model.stored('se')).toEqual([kept])
-    expect(await sweep()).toBe(1)
+    expect(await sweep(undefined, UNFINISHED_COPY_AGE_MS + 10 * COPY_RETRY_MS)).toBe(1)
     const copy = await expectOneCopy('se')
     expect([copy.messageId, copy.threadId, copy.receivedAt, copy.to, copy.cc, copy.bcc]).toEqual([kept.messageId, kept.threadId, kept.receivedAt, kept.to, kept.cc, kept.bcc])
-    expect(copy.keywords.$seen).toBe(true)
-    expect(copy.keywords[COPY_PENDING_KEYWORD]).toBeUndefined()
+    expect(copy.keywords).toEqual({ $seen: true, $flagged: true, [SENT_COPY_KEYWORD]: true })
     const { body, sentCopy } = await openCopy(copy)
     expect(sentCopy).toBe(true)
     expect(body.attachments.map((file) => new TextDecoder().decode(file.bytes))).toEqual([FILE])
@@ -331,7 +355,7 @@ describe('Failures around the copy', () => {
     const { manager } = managerWith(await unlocked())
     await manager.send(await write(manager))
     model.fault = null
-    expect(await model.client.finishSentCopies(async (message) => sealStoredMessage({ publicKey: own.publicKey }, message))).toBe(0)
+    expect(await sweep(undefined, 0)).toBe(0)
     expect(readable()).toHaveLength(1)
   })
 
@@ -354,9 +378,68 @@ describe('Failures around the copy', () => {
     await manager.send(await write(manager))
     expect(model.stored('se')).toHaveLength(2)
     model.fault = null
+    const before = model.downloads
     expect(await sweep()).toBe(1)
+    expect(model.downloads).toBe(before)
     await expectOneCopy('se')
     expect(model.names().filter((name) => name === 'Email/import')).toHaveLength(1)
+  })
+
+  it('gets the key before it downloads anything', async () => {
+    model.fault = (name) => (name === 'Email/import' ? 'refuse' : undefined)
+    const { manager } = managerWith(await unlocked())
+    await manager.send(await write(manager))
+    model.fault = null
+    const before = model.downloads
+    expect(await sweep({ state: 'unavailable' })).toBe(0)
+    expect(model.downloads).toBe(before)
+  })
+
+  it('waits longer after every failure instead of trying at each refresh', async () => {
+    model.fault = (name) => (name === 'Email/import' ? 'refuse' : undefined)
+    const { manager } = managerWith(await unlocked())
+    await manager.send(await write(manager))
+    const tries = async (wait: number): Promise<number> => {
+      const before = model.downloads
+      await sweep(undefined, UNFINISHED_COPY_AGE_MS + wait)
+      return model.downloads - before
+    }
+    expect([await tries(500), await tries(1000), await tries(COPY_RETRY_MS + 1000)]).toEqual([1, 0, 1])
+    expect([await tries(2 * COPY_RETRY_MS + 1000), await tries(3 * COPY_RETRY_MS + 2000)]).toEqual([0, 1])
+  })
+
+  it('stops for every message while the mailbox is full', async () => {
+    model.fault = (name) => (name === 'Email/import' ? 'full' : undefined)
+    const { manager } = managerWith(await unlocked())
+    await manager.send(await write(manager))
+    await manager.send(await write(manager))
+    const before = model.downloads
+    await sweep()
+    expect(model.downloads - before).toBe(1)
+    model.fault = null
+    expect(await sweep(undefined, UNFINISHED_COPY_AGE_MS + COPY_RETRY_MAX_MS - 1000)).toBe(0)
+    expect(model.stored('se')).toHaveLength(2)
+    expect(await sweep(undefined, UNFINISHED_COPY_AGE_MS + COPY_RETRY_MAX_MS + 5000)).toBe(2)
+    expect(readable()).toEqual([])
+  })
+
+  it('never replaces a message that is open in the composer or saved as a draft', async () => {
+    model.fault = (name) => (name === 'EmailSubmission/set' || name === 'Email/import' ? 'refuse' : undefined)
+    const { manager } = managerWith(locked())
+    await manager.send(await write(manager))
+    const id = manager.visible[0].serverId as string
+    expect(model.stored('dr').map((email) => email.id)).toEqual([id])
+    model.fault = null
+    expect(await sweep(undefined, undefined, (open) => open === id)).toBe(0)
+    expect(model.emails.get(id)?.keywords[COPY_PENDING_KEYWORD]).toBe(true)
+    await sweep()
+    expect([...model.emails.keys()]).toEqual([id])
+    expect(model.emails.get(id)?.keywords).toEqual({ $draft: true, $seen: true })
+  })
+
+  it('still counts a message as sent when its id cannot be tracked', async () => {
+    const copies = new SentCopies({ accountId: async () => 'a', call: async () => [], isSafeId: () => true, read: async () => null, upload: async () => 'b' })
+    expect(await copies.place({ original: 'a.b', blobId: 'b', placed: { mailboxIds: {}, keywords: {} }, held: true, mailboxes: MAILBOXES })).toEqual({ id: null, finished: false })
   })
 
   it('never deletes the readable message before a copy is confirmed', async () => {
@@ -414,6 +497,7 @@ describe('Undo, scheduling and reopening', () => {
     notices.runAction()
     await vi.waitFor(() => expect(manager.visible).toHaveLength(1))
     expect(notices.error).toBe('')
+    await manager.flush(manager.visible[0].key)
     expect(model.stored('se')).toEqual([])
     expect(model.stored('dr')).toHaveLength(1)
     expect(manager.visible[0].serverId).toBe(model.stored('dr')[0].id)
@@ -452,15 +536,64 @@ describe('Undo, scheduling and reopening', () => {
     expect(model.stored('dr')).toHaveLength(1)
   })
 
-  it('still lists a scheduled message whose copy was finished later', async () => {
+  it('leaves a scheduled message alone while it can be canceled and finishes its copy after it went out', async () => {
     model.fault = (name) => (name === 'Email/import' ? 'refuse' : undefined)
     const { manager } = managerWith(locked())
     await manager.send(await write(manager), new Date(Date.now() + 3 * 3600_000))
     model.fault = null
+    const [kept] = model.stored('se')
+    expect(await sweep()).toBe(0)
+    expect(model.stored('se')).toEqual([kept])
+    expect(await model.client.scheduledSends()).toMatchObject([{ subject: 'Harbour', emailId: kept.id }])
+    model.release()
     expect(await sweep()).toBe(1)
+    await expectOneCopy('se')
+  })
+
+  it.each([
+    ['a held message went out', { undoSeconds: () => 10 }, undefined],
+    ['a scheduled message went out', {}, 3 * 3600_000],
+  ])('removes its own tracking from the copy once %s', async (_label, patch, wait) => {
+    const { manager } = managerWith(locked(), patch)
+    await manager.send(await write(manager), wait ? new Date(Date.now() + wait) : undefined)
+    const [copy] = model.stored('se')
+    expect(Object.keys(copy.keywords)).toHaveLength(4)
+    await sweep()
+    expect(Object.keys(model.stored('se')[0].keywords)).toHaveLength(4)
+    model.release()
+    await sweep()
+    expect((await expectOneCopy('se')).keywords).toEqual({ $seen: true, [SENT_COPY_KEYWORD]: true })
+  })
+
+  it('says when Undo leaves a copy in Sent and moves it out later', async () => {
+    const { manager, notices } = managerWith(locked(), { undoSeconds: () => 10 })
+    const key = await write(manager)
+    model.fault = (name, args) => (name === 'Email/set' && args.destroy ? 'refuse' : undefined)
+    await manager.send(key)
+    const copy = model.stored('se').find((email) => email.keywords[SENT_COPY_KEYWORD]) as StoredEmail
+    model.fault = (name, args) => (name === 'Email/set' && (args.update as object | undefined) && copy.id in (args.update as object) ? 'refuse' : undefined)
+    notices.runAction()
+    await vi.waitFor(() => expect(manager.visible).toHaveLength(1))
+    expect(notices.error).toBe(COPY_LEFT_MESSAGE)
+    await manager.flush(manager.visible[0].key)
+    expect(model.stored('dr').map((email) => email.id)).toEqual([manager.visible[0].serverId])
+    expect(model.stored('se').map((email) => email.id)).toEqual([copy.id])
+    model.fault = null
+    expect(await sweep()).toBe(1)
+    expect(model.stored('se')).toEqual([])
+    expect(model.stored('tr').map((email) => email.id)).toEqual([copy.id])
+    expect(model.stored('tr')[0].keywords.$draft).toBe(true)
+    expect(model.stored('dr')).toHaveLength(1)
+  })
+
+  it('moves a canceled message out of Sent later when moving it failed', async () => {
+    const { manager } = managerWith(locked())
+    await manager.send(await write(manager), new Date(Date.now() + 3 * 3600_000))
     const [item] = await model.client.scheduledSends()
-    expect(item).toMatchObject({ subject: 'Harbour', emailId: model.stored('se')[0].id })
-    expect((await cancel(item)).status).toBe('canceled')
+    model.fault = (name) => (name === 'Email/set' ? 'refuse' : undefined)
+    expect((await cancel(item)).status).toBe('canceled-in-sent')
+    model.fault = null
+    expect(await sweep()).toBe(1)
     await expectOneCopy('dr')
   })
 
@@ -542,21 +675,13 @@ describe('Keys that are locked, missing or unusable', () => {
   it('takes the published key only when its fingerprint is the one on the account', async () => {
     let published: string | null = own.publicKey.getFingerprint()
     let found: WkdResult = { status: 'found', bytes: own.publicKey.write() }
-    const session = new KeySession({
-      pinApi: () => null,
-      marks: { read: () => ({ seq: 0, digest: '' }), write: () => undefined },
-      carries: { read: () => null, write: () => undefined, clear: () => undefined },
-      published: async () => {
+    const session = keySessionWith(
+      async () => {
         if (published === 'offline') throw new Error('offline')
         return published
       },
-      lookup: async () => found,
-      ownAddresses: () => new Set([OWN]),
-      drafts: { lockPrepare: async () => undefined, afterLock: () => undefined, afterUnlock: () => undefined },
-      clearDecrypted: () => undefined,
-      changed: () => undefined,
-      preview: false,
-    })
+      async () => found,
+    )
     const ready = await session.sealKey(OWN)
     expect(ready.state === 'ready' && [ready.key.publicKey.getFingerprint(), ready.key.signingKey]).toEqual([own.publicKey.getFingerprint(), undefined])
     const swapped = await makeKey(OWN)
@@ -569,13 +694,36 @@ describe('Keys that are locked, missing or unusable', () => {
     published = null
     expect(await session.sealKey(OWN)).toEqual({ state: 'none' })
   })
+
+  it('never seals to an open key that another device has replaced', async () => {
+    const next = await makeKey(OWN)
+    let published: string | null = own.publicKey.getFingerprint()
+    let found: WkdResult = { status: 'none' }
+    const session = keySessionWith(async () => published, async () => found)
+    session.context = await openContext()
+    const used = async (): Promise<unknown> => {
+      const result = await session.sealKey(OWN)
+      return result.state === 'ready' ? [result.key.publicKey.getFingerprint(), Boolean(result.key.signingKey)] : result.state
+    }
+    expect(await used()).toEqual([own.publicKey.getFingerprint(), true])
+    published = next.publicKey.getFingerprint()
+    expect(await used()).toBe('unavailable')
+    found = { status: 'found', bytes: own.publicKey.write() }
+    expect(await used()).toBe('unavailable')
+    found = { status: 'found', bytes: next.publicKey.write() }
+    expect(await used()).toEqual([next.publicKey.getFingerprint(), false])
+    published = null
+    expect(await used()).toBe('unavailable')
+  })
 })
 
 describe('What stays as it was', () => {
   it('sends an end-to-end encrypted message with the same requests as before', async () => {
     const context = await openContext(own, new Map([[ANA, { status: 'found', bytes: (await makeKey(ANA)).publicKey.write() }]]))
-    const { manager } = managerWith({ context, seal: async () => ({ state: 'ready', key: { publicKey: own.publicKey, signingKey: own.privateKey } }) })
+    const seal = vi.fn(async (): Promise<SealKeyResult> => ({ state: 'ready', key: { publicKey: own.publicKey, signingKey: own.privateKey } }))
+    const { manager } = managerWith({ context, seal })
     await manager.send(await write(manager, { cc: [], bcc: [] }))
+    expect(seal).not.toHaveBeenCalled()
     expect(model.names()).toEqual(['Identity/get', 'Email/import', 'EmailSubmission/set', 'EmailSubmission/get'])
     expect(model.uploads).toBe(1)
     const [sent] = model.stored('se')

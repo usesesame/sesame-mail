@@ -30,7 +30,8 @@ export interface StoredSubmission {
 
 type Args = Record<string, unknown>
 type Call = [string, Args, string]
-type Fault = 'refuse' | 'lose-request' | 'lose-answer'
+export type Step = 'read' | 'write' | 'commit'
+type Fault = 'refuse' | 'full' | 'lose-request' | 'lose-answer'
 
 const BASE = 'https://mail.example.test'
 
@@ -54,15 +55,39 @@ export class SendingModel {
   blobs = new Map<string, Uint8Array<ArrayBuffer>>()
   calls: Call[] = []
   uploads = 0
+  downloads = 0
   failUploads = false
   refusedRecipients: string[] = []
   maxSizeUpload = 50_000_000
   futureRelease = true
   fault: ((name: string, args: Args) => Fault | undefined) | null = null
+  gate: ((actor: string, step: Step) => Promise<void>) | null = null
+  splitWrites = false
+  fewest = Infinity
   now = (): number => Date.now()
   private serial = 0
+  private version = 0
 
-  readonly client = new JmapClient(BASE, 'token', ((input: RequestInfo | URL, init?: RequestInit) => this.fetch(String(input), init)) as typeof fetch)
+  readonly client = this.clientFor('person')
+
+  clientFor(actor: string): JmapClient {
+    return new JmapClient(BASE, 'token', ((input: RequestInfo | URL, init?: RequestInit) => this.fetch(String(input), init, actor)) as typeof fetch)
+  }
+
+  get state(): string {
+    return `v${this.version}`
+  }
+
+  release(): void {
+    for (const item of this.submissions.values()) if (item.undoStatus === 'pending') item.undoStatus = 'final'
+  }
+
+  remove(id: string): boolean {
+    if (!this.emails.delete(id)) return false
+    this.version += 1
+    this.fewest = Math.min(this.fewest, this.emails.size)
+    return true
+  }
 
   stored(mailbox: string): StoredEmail[] {
     return [...this.emails.values()].filter((email) => email.mailboxIds[mailbox])
@@ -118,6 +143,7 @@ export class SendingModel {
       receivedAt,
     }
     this.emails.set(id, email)
+    this.version += 1
     return email
   }
 
@@ -154,7 +180,7 @@ export class SendingModel {
     ].join('\r\n')
   }
 
-  private async fetch(url: string, init: RequestInit = {}): Promise<Response> {
+  private async fetch(url: string, init: RequestInit = {}, actor = 'person'): Promise<Response> {
     if (url.endsWith('/jmap/session')) {
       return Response.json({
         apiUrl: `${BASE}/jmap/api`,
@@ -180,10 +206,13 @@ export class SendingModel {
       return Response.json({ blobId: this.addBlob(bytes), size: bytes.length })
     }
     if (url.includes('/jmap/download/')) {
+      this.downloads += 1
       const bytes = this.blobs.get(url.split('/')[6])
       return bytes ? new Response(bytes) : new Response('', { status: 404 })
     }
     const { methodCalls } = JSON.parse(String(init.body)) as { methodCalls: Call[] }
+    const writes = methodCalls.some(([name]) => /\/(set|import)$/.test(name))
+    await this.gate?.(actor, writes ? 'write' : 'read')
     const results: Array<[string, Args, string]> = []
     const created = new Map<string, string>()
     let lost = false
@@ -191,12 +220,17 @@ export class SendingModel {
       this.calls.push([name, args, tag])
       const fault = this.fault?.(name, args)
       if (fault === 'lose-request') throw new TypeError('Network down')
-      if (fault === 'refuse') {
+      if (fault === 'refuse' || fault === 'full') {
         const keys = Object.keys((args.create ?? args.emails ?? {}) as Args)
         const destroy = (args.destroy ?? []) as string[]
-        results.push([name, { notCreated: Object.fromEntries(keys.map((key) => [key, { type: 'forbidden', description: 'Refused.' }])), notDestroyed: Object.fromEntries(destroy.map((id) => [id, { type: 'serverFail' }])) }, tag])
+        results.push([name, { notCreated: Object.fromEntries(keys.map((key) => [key, { type: fault === 'full' ? 'overQuota' : 'forbidden', description: 'Refused.' }])), notUpdated: Object.fromEntries(Object.keys((args.update ?? {}) as Args).map((id) => [id, { type: 'serverFail' }])), notDestroyed: Object.fromEntries(destroy.map((id) => [id, { type: 'serverFail' }])) }, tag])
         continue
       }
+      if (args.ifInState && args.ifInState !== this.state) {
+        results.push(['error', { type: 'stateMismatch' }, tag])
+        continue
+      }
+      if (args.ifInState && this.splitWrites) await this.gate?.(actor, 'commit')
       results.push([name, this.run(name, this.resolve(args, results), created), tag])
       if (fault === 'lose-answer') lost = true
     }
@@ -220,6 +254,7 @@ export class SendingModel {
     }
     if (filter.hasKeyword) return Boolean(email.keywords[filter.hasKeyword as string])
     if (filter.notKeyword) return !email.keywords[filter.notKeyword as string]
+    if (filter.inMailbox) return Boolean(email.mailboxIds[filter.inMailbox as string])
     if (filter.before) return Date.parse(email.receivedAt) < Date.parse(filter.before as string)
     throw new Error(`Unknown filter ${JSON.stringify(filter)}`)
   }
@@ -227,7 +262,12 @@ export class SendingModel {
   private patch(id: string, patch: Args): void {
     const email = this.emails.get(id)
     if (!email) return
+    this.version += 1
     for (const [path, value] of Object.entries(patch)) {
+      if (path === 'mailboxIds' || path === 'keywords') {
+        email[path] = { ...(value as Record<string, boolean>) }
+        continue
+      }
       const [group, key] = path.split('/') as ['mailboxIds' | 'keywords', string]
       if (value === null) delete email[group][key]
       else email[group][key] = true
@@ -237,7 +277,7 @@ export class SendingModel {
   private run(name: string, args: Args, created: Map<string, string>): Args {
     const wanted = ((args.ids as string[] | undefined) ?? []).map((id) => (id.startsWith('#') ? created.get(id.slice(1)) ?? id : id))
     if (name === 'Identity/get') return { list: [{ id: 'id1', email: 'mira@mail.example.test' }] }
-    if (name === 'Email/get') return { list: wanted.flatMap((id) => (this.emails.has(id) ? [structuredClone(this.emails.get(id))] : [])) }
+    if (name === 'Email/get') return { state: this.state, list: wanted.flatMap((id) => (this.emails.has(id) ? [structuredClone(this.emails.get(id))] : [])) }
     if (name === 'Thread/get') {
       return { list: wanted.map((id) => ({ id, emailIds: [...this.emails.values()].filter((email) => email.threadId === id).map((email) => email.id) })) }
     }
@@ -270,13 +310,17 @@ export class SendingModel {
       const destroyed: string[] = []
       const notDestroyed: Args = {}
       for (const id of (args.destroy ?? []) as string[]) {
-        if (this.emails.delete(id)) destroyed.push(id)
+        if (this.remove(id)) destroyed.push(id)
         else notDestroyed[id] = { type: 'notFound' }
       }
       return { created: made, updated, notUpdated, destroyed, notDestroyed }
     }
     if (name === 'EmailSubmission/set') return this.submit(args, created)
-    if (name === 'EmailSubmission/query') return { ids: [...this.submissions.values()].filter((item) => item.undoStatus === 'pending').map((item) => item.id) }
+    if (name === 'EmailSubmission/query') {
+      const { undoStatus, emailIds } = args.filter as { undoStatus?: string; emailIds?: string[] }
+      const found = [...this.submissions.values()].filter((item) => (!undoStatus || item.undoStatus === undoStatus) && (!emailIds || emailIds.includes(item.emailId)))
+      return { ids: found.slice(0, args.limit as number).map((item) => item.id) }
+    }
     if (name === 'EmailSubmission/get') {
       return {
         list: wanted.flatMap((id) => {
