@@ -13,7 +13,7 @@
   import RulesSettings from './lib/components/RulesSettings.svelte'
   import Toast from './lib/components/Toast.svelte'
   import { collectContacts } from './lib/contacts'
-  import { DraftManager, formatSendTime, partlyCanceledMessage } from './lib/drafts.svelte'
+  import { COPY_LEFT_MESSAGE, DraftManager, formatSendTime, partlyCanceledMessage } from './lib/drafts.svelte'
   import { NoticeCenter } from './lib/notices.svelte'
   import { slidingSelection } from './lib/slidingSelection'
   import { settleOn, turning } from './lib/motion'
@@ -79,7 +79,7 @@
     lockKey as lockWithPassphrase,
     unlockPrivateKey,
   } from './lib/pgp'
-  import { lockMessages, openSealedDraftMessage, revealSubject, sameEncryptedSource, readEncryptedMessage, type E2eeContext, type OpenedMessage } from './lib/e2ee'
+  import { lockMessages, openSealedDraftMessage, revealSubject, sameEncryptedSource, sealStoredMessage, readEncryptedMessage, type E2eeContext, type OpenedMessage } from './lib/e2ee'
   import { formatPinMark, parsePinMark, type PinMarks, type PinStoreState } from './lib/keyPins'
   import { KEY_NOT_PUBLISHED_MESSAGE, KeySession, MAILBOX_NOT_READY_MESSAGE, normalizeFingerprint, type PinCarryStore } from './lib/keySession'
   import { parseMime, type MimeBody } from './lib/mime'
@@ -357,6 +357,8 @@
       context: () => keySession.context,
       isCurrent: (gen) => keySession.isCurrent(gen),
       canSubmit: (gen) => keySession.canSubmit(gen),
+      sealKey: () => keySession.sealKey(accountAddress),
+      hasKey: () => (e2eeContext ? e2eeContext.ownUsable : Boolean(keyFingerprint)),
     },
   })
 
@@ -1285,7 +1287,7 @@
       cacheKey = null
       syncCacheKey()
       const client = jmapClient
-      void client.cleanupBccCopies().catch(() => undefined)
+      tidySent(client)
     } else {
       selectedId = ''
       notices.showError(
@@ -2452,7 +2454,7 @@
     return { context, armored }
   }
 
-  async function openEncrypted(message: MailMessage): Promise<{ opened: OpenedMessage; body: MimeBody } | null> {
+  async function openEncrypted(message: MailMessage): Promise<{ opened: OpenedMessage; body: MimeBody; sentCopy: boolean } | null> {
     const found = await downloadArmor(message)
     if (!found) return null
     const { context, armored } = found
@@ -2507,7 +2509,7 @@
       if (!read || !guard.isCurrent(gen) || e2eeContext?.gen !== keyGen) return
       const current = store.get(targetId)
       if (!current || !sameEncryptedSource(current, message)) return
-      const { opened, body } = read
+      const { opened, body, sentCopy } = read
       decryptedFiles.dropPrefix(`${targetId}:`)
       const files = body.attachments.map((att, index) => {
         const id = `${targetId}:${index}`
@@ -2530,6 +2532,7 @@
                 verified: opened.verified,
                 keyFingerprint: opened.fingerprint ? formatFingerprint(opened.fingerprint) : undefined,
                 keyChanged: opened.sender?.status === 'changed',
+                sentCopy,
               },
             }
           : item,
@@ -2561,7 +2564,7 @@
       const found = await downloadArmor(message)
       if (!found || !guard.isCurrent(gen)) return
       const { context, armored } = found
-      const result = await openSealedDraftMessage(context, armored, () => e2eeContext?.gen === context.gen)
+      const result = await openSealedDraftMessage(context, armored, () => e2eeContext?.gen === context.gen, ownAddresses())
       if (!result || !guard.isCurrent(gen) || e2eeContext?.gen !== keyGen) return
       if (result.kind === 'draft') {
         drafts.openSealed(message, result.draft)
@@ -2669,6 +2672,31 @@
     if (missing.size) notices.showError(leftOutMessage(missing.size))
   }
 
+  let finishingCopies = false
+
+  function tidySent(client: JmapClient): void {
+    void client.cleanupBccCopies().catch(() => undefined)
+    if (finishingCopies) return
+    finishingCopies = true
+    const gen = guard.snapshot()
+    void client
+      .finishSentCopies({
+        mailboxes: { drafts: store.ids.drafts, sent: store.ids.sent, trash: store.ids.trash },
+        sealer: async () => {
+          const result = await keySession.sealKey(accountAddress)
+          if (result.state !== 'ready') return null
+          return {
+            fingerprint: result.key.publicKey.getFingerprint(),
+            seal: async (message) => (guard.isCurrent(gen) ? sealStoredMessage(result.key, message) : null),
+          }
+        },
+        isOpen: (emailId) => drafts.visible.some((draft) => draft.serverId === emailId),
+      })
+      .then((finished) => (finished && guard.isCurrent(gen) ? refreshLiveMessages(true) : undefined))
+      .catch(() => undefined)
+      .finally(() => (finishingCopies = false))
+  }
+
   async function refreshLiveMessages(quiet = false): Promise<void> {
     if (!jmapClient) return
     const client = jmapClient
@@ -2676,7 +2704,7 @@
     try {
       await workspace.refresh()
       if (!guard.isCurrent(gen)) return
-      void client.cleanupBccCopies().catch(() => undefined)
+      tidySent(client)
     } catch (err) {
       if (!guard.isCurrent(gen) || quiet || sessionExpired) return
       notices.showError(err instanceof Error ? err.message : 'Unable to refresh mailbox.')
@@ -2725,8 +2753,10 @@
         mainSubmissionId: item.mainSubmissionId,
         emailId: item.emailId,
         copyEmailIds: item.copyEmailIds,
+        copyOf: item.copyOf,
         draftsMailboxId: store.ids.drafts,
         sentMailboxId: store.ids.sent,
+        trashMailboxId: store.ids.trash,
       })
       if (!guard.isCurrent(gen)) return
       scheduled = scheduled.filter((entry) => entry.submissionId !== item.submissionId)
@@ -2735,7 +2765,8 @@
         notices.showError(partlyCanceledMessage(outcome.notCanceled.flatMap((id) => item.submissionRecipients[item.submissionIds.indexOf(id)] ?? [])))
       }
       else if (outcome.status === 'canceled-in-sent') notices.show('Canceled. The message is in Sent.')
-      else notices.show('Moved to Drafts.')
+      else notices.show(outcome.emailId === null ? 'Canceled.' : 'Moved to Drafts.')
+      if (outcome.copyLeft) notices.showError(COPY_LEFT_MESSAGE)
       await refreshLiveMessages(true)
     } catch (err) {
       if (guard.isCurrent(gen)) notices.showError(err instanceof Error ? err.message : 'The message could not be held back.')
@@ -3587,9 +3618,11 @@
               </div>
 
               {#if showSecurityDetail && selectedMessage.security.encrypted && selectedMessage.security.decrypted}
-                <div class="inset-panel security-detail" data-verified={selectedMessage.security.verified}>
+                <div class="inset-panel security-detail" data-verified={selectedMessage.security.verified && !selectedMessage.security.sentCopy}>
                   <span class="security-line">
-                    {#if selectedMessage.security.verified}
+                    {#if selectedMessage.security.sentCopy}
+                      Your copy is stored encrypted with your key. The message wasn't sent end-to-end encrypted.
+                    {:else if selectedMessage.security.verified}
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 5 5 9-10" /></svg>
                       Body encrypted and signed by {selectedMessage.from.email}
                     {:else if selectedMessage.security.keyChanged}
@@ -3600,7 +3633,7 @@
                       The message text is stored encrypted with your key.
                     {/if}
                   </span>
-                  {#if selectedMessage.security.verified && selectedMessage.security.keyFingerprint}
+                  {#if selectedMessage.security.verified && selectedMessage.security.keyFingerprint && !selectedMessage.security.sentCopy}
                     <code>{selectedMessage.security.keyFingerprint}</code>
                   {/if}
                 </div>
@@ -4031,7 +4064,13 @@
               {/if}
             {:else if settingsSection === 'encryption'}
               <h2 class="settings-title">Encryption</h2>
-              <p class="settings-intro">The text of mail you receive is stored encrypted, but most sent mail isn't. Your passphrase opens it, and Sesame can't reset it.</p>
+              <p class="settings-intro">
+                {#if unlockedPrivateKey || findingKey || keyFingerprint}
+                  The text of mail you receive and send here is stored encrypted. Subjects, addresses and older sent mail aren't. Your passphrase opens it, and Sesame can't reset it.
+                {:else}
+                  Mail you send isn't stored encrypted until you create a key.
+                {/if}
+              </p>
               <div class="surface-list">
                 {#if unlockedPrivateKey}
                   <div class="list-row">
@@ -4077,7 +4116,7 @@
                   <div class="list-row">
                     <div>
                       <div class="row-title">Locked</div>
-                      <p class="row-note">Unlock your mail to read what's in it and send encrypted mail.</p>
+                      <p class="row-note">Unlock your mail to read what's in it and send encrypted mail. Drafts you write while it's locked aren't encrypted.</p>
                     </div>
                   </div>
                   <KeyUnlock bind:this={unlockForm} stored={passphraseIsEnough} {hasLockedCopy} onunlock={unlockKey} onsource={(file) => void chooseKeySource(file)} />

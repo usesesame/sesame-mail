@@ -537,7 +537,7 @@ describe('sending', () => {
   })
 
   it('does not cancel anything when Undo runs after sign out', async () => {
-    const cancelSubmission = vi.fn(async () => 'canceled' as const)
+    const cancelSubmission = vi.fn(async () => ({ status: 'canceled' as const, emailId: 'em-1', copyLeft: false }))
     const { manager, notices, guard } = managerWith({
       sendDraft: vi.fn(async () => ({ emailId: 'em-1', submissionId: 'sub-1', refused: [] })),
       cancelSubmission,
@@ -943,7 +943,7 @@ describe('review fixes', () => {
 
   it('counts a waiting autosave and an Undo request as sends in progress', async () => {
     const save = deferred<string>()
-    const cancel = deferred<'canceled'>()
+    const cancel = deferred<{ status: 'canceled'; emailId: string; copyLeft: boolean }>()
     const { manager, notices } = managerWith({
       saveDraft: vi.fn(() => save.promise),
       sendDraft: vi.fn(async () => ({ emailId: 'em-1', submissionId: 'sub-1', refused: [] })),
@@ -963,7 +963,7 @@ describe('review fixes', () => {
     notices.runAction()
     await flushAsync()
     expect(manager.hasPendingSends).toBe(true)
-    cancel.resolve('canceled')
+    cancel.resolve({ status: 'canceled', emailId: 'em-1', copyLeft: false })
     await flushAsync()
     expect(manager.hasPendingSends).toBe(false)
   })
@@ -985,7 +985,7 @@ describe('review fixes', () => {
   it('reopens a message that came back from Sent as unsaved so it is saved again', async () => {
     const { manager, notices } = managerWith({
       sendDraft: vi.fn(async () => ({ emailId: 'em-1', submissionId: 'sub-1', refused: [] })),
-      cancelSubmission: vi.fn(async () => 'canceled-in-sent' as const),
+      cancelSubmission: vi.fn(async () => ({ status: 'canceled-in-sent' as const, emailId: 'em-1', copyLeft: false })),
     } as Partial<JmapClient>)
     const draft = manager.openNew()
     manager.update(draft.key, { to: ['lena@example.test'], subject: 'Hi' })

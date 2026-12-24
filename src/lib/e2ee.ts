@@ -1,7 +1,7 @@
 import { LOCKED_PREVIEW } from './types'
 import type * as OpenPGP from 'openpgp'
 import { normalizePinAddress, type KeyPinStore } from './keyPins'
-import { HIDDEN_SUBJECT, buildEncryptedMessage, buildProtectedInnerMime, buildSealedDraftMime, newMessageId, parseMime, parseSealedDraft, type MimeBody, type OuterHeaders, type SealedDraft } from './mime'
+import { HIDDEN_SUBJECT, buildEncryptedMessage, buildProtectedInnerMime, buildSealedDraftMime, newMessageId, parseDraftHeaders, parseMime, parseSealedDraft, wrapStoredMessage, type DraftHeaders, type MimeBody, type OuterHeaders, type SealedDraft } from './mime'
 import { cleanLine } from './smartText'
 import { checkRecipientKey, decryptBytes, encryptBytes } from './pgp'
 import type { WkdResult } from './wkd'
@@ -240,6 +240,51 @@ export async function buildSealedDraft(
   return { raw: buildEncryptedMessage({ ...headers, subject: HIDDEN_SUBJECT, messageId: newMessageId(headers.from.email), date: now }, armored, { includeBcc: true }), armored }
 }
 
+export interface SealKey {
+  publicKey: OpenPGP.PublicKey
+  signingKey?: OpenPGP.PrivateKey
+}
+
+export type SealKeyResult = { state: 'ready'; key: SealKey } | { state: 'none' } | { state: 'unavailable' }
+
+export interface SentCopy {
+  raw: string
+  messageId: string
+  date: Date
+  fingerprint: string
+}
+
+export interface StoredMessage {
+  headers: OuterHeaders
+  raw: Uint8Array
+}
+
+function sentHeaders(headers: Omit<OuterHeaders, 'messageId' | 'date'>, quotesEncrypted: boolean): DraftHeaders {
+  const { to, cc, bcc, subject, inReplyTo, references } = headers
+  return { from: headers.from.email, to, cc, bcc, subject, inReplyTo, references, quotesEncrypted, sent: true }
+}
+
+async function sealSent(key: SealKey, headers: OuterHeaders, inner: Uint8Array): Promise<string> {
+  return buildEncryptedMessage(headers, await encryptBytes(inner, [key.publicKey], key.signingKey), { includeBcc: true })
+}
+
+export async function buildSentCopy(
+  key: SealKey,
+  headers: Omit<OuterHeaders, 'messageId' | 'date'>,
+  body: MimeBody,
+  options: { quotesEncrypted: boolean },
+  now = new Date(),
+): Promise<SentCopy> {
+  const messageId = newMessageId(headers.from.email)
+  const date = new Date(Math.floor(now.getTime() / 1000) * 1000)
+  const inner = buildSealedDraftMime(sentHeaders(headers, options.quotesEncrypted), body)
+  return { raw: await sealSent(key, { ...headers, messageId, date }, inner), messageId, date, fingerprint: key.publicKey.getFingerprint() }
+}
+
+export function sealStoredMessage(key: SealKey, message: StoredMessage): Promise<string> {
+  return sealSent(key, message.headers, wrapStoredMessage(sentHeaders(message.headers, false), message.raw))
+}
+
 export interface OpenedMessage {
   data: Uint8Array
   signed: boolean
@@ -284,20 +329,32 @@ export async function readEncryptedMessage(
   fromAddress: string,
   ownAddresses: Set<string>,
   stillCurrent: () => boolean,
-): Promise<{ opened: OpenedMessage; body: MimeBody } | null> {
+): Promise<{ opened: OpenedMessage; body: MimeBody; sentCopy: boolean } | null> {
   const opened = await openEncryptedMessage(context, armored, fromAddress, ownAddresses, stillCurrent)
   if (!opened) return null
   const body = parseMime(opened.data)
-  return stillCurrent() ? { opened, body } : null
+  const sentCopy = ownAddresses.has(normalizePinAddress(fromAddress)) && isSentCopy(opened, ownAddresses)
+  return stillCurrent() ? { opened, body, sentCopy } : null
+}
+
+function isSentCopy(opened: OpenedMessage, ownAddresses: ReadonlySet<string>): boolean {
+  if (opened.signed && !opened.verified) return false
+  const headers = parseDraftHeaders(opened.data)
+  return Boolean(headers?.sent && ownAddresses.has(normalizePinAddress(headers.from)))
 }
 
 export type SealedDraftOpen = { kind: 'draft'; draft: SealedDraft } | { kind: 'own-message' } | { kind: 'refused' }
 
-export async function openSealedDraftMessage(context: E2eeContext, armored: string, stillCurrent: () => boolean): Promise<SealedDraftOpen | null> {
+export async function openSealedDraftMessage(
+  context: E2eeContext,
+  armored: string,
+  stillCurrent: () => boolean,
+  ownAddresses: ReadonlySet<string> = new Set([normalizePinAddress(context.account)]),
+): Promise<SealedDraftOpen | null> {
   const own = normalizePinAddress(context.account)
   const opened = await openEncryptedMessage(context, armored, own, new Set([own]), stillCurrent)
   if (!opened || !stillCurrent()) return null
-  const draft = sealedDraftFrom(opened)
+  const draft = isSentCopy(opened, ownAddresses) ? parseSealedDraft(opened.data) : sealedDraftFrom(opened)
   if (draft) return { kind: 'draft', draft }
   return opened.verified ? { kind: 'own-message' } : { kind: 'refused' }
 }

@@ -1,5 +1,5 @@
 import type * as OpenPGP from 'openpgp'
-import { RecipientKeyring, type E2eeContext } from './e2ee'
+import { RecipientKeyring, type E2eeContext, type SealKeyResult } from './e2ee'
 import {
   KeyPinStore,
   normalizePinAddress,
@@ -11,7 +11,7 @@ import {
   type PinSnapshot,
   type PinStoreState,
 } from './keyPins'
-import { checkOwnKey } from './pgp'
+import { checkOwnKey, checkRecipientKey } from './pgp'
 import type { WkdResult } from './wkd'
 
 export const KEY_NOT_PUBLISHED_MESSAGE = "This key isn't the one published for your address."
@@ -96,6 +96,25 @@ export class KeySession {
 
   canSubmit(gen: number): boolean {
     return this.phase === 'open' && this.context?.gen === gen
+  }
+
+  async sealKey(address: string): Promise<SealKeyResult> {
+    const context = this.context
+    const account = normalizePinAddress(context?.account ?? address)
+    if (this.deps.preview || !account) return { state: 'none' }
+    try {
+      const published = normalizeFingerprint(await this.deps.published())
+      if (!published) return { state: context ? 'unavailable' : 'none' }
+      if (context && this.context === context && published === normalizeFingerprint(context.ownPublic.getFingerprint())) {
+        return context.ownUsable ? { state: 'ready', key: { publicKey: context.ownPublic, signingKey: context.ownKey } } : { state: 'unavailable' }
+      }
+      const found = await this.deps.lookup(account)
+      if (found.status !== 'found') return { state: 'unavailable' }
+      const checked = await checkRecipientKey(found.bytes, account)
+      return checked.ok && checked.fingerprint === published ? { state: 'ready', key: { publicKey: checked.key } } : { state: 'unavailable' }
+    } catch {
+      return { state: 'unavailable' }
+    }
   }
 
   async activate(key: OpenPGP.PrivateKey, input: ActivateInput): Promise<'open' | 'superseded'> {

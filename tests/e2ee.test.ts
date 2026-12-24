@@ -30,6 +30,7 @@ import { checkRecipientKey, checkOwnKey, decryptBytes, encryptBytes } from '../s
 import { SessionGuard } from '../src/lib/sessionGuard'
 import type { MailMessage } from '../src/lib/types'
 import { lookupWkdKey, wkdHash, wkdUrl, type WkdResult } from '../src/lib/wkd'
+import { SendingModel } from './support/sendingModel'
 
 const OWN = 'mira@mail.example.test'
 const LENA = 'lena@mail.example.test'
@@ -345,7 +346,7 @@ describe('Missing keys, failed lookups and timeouts', () => {
     expect((await lookupWkdKey(BASE, LENA, { fetchImpl: hanging, timeoutMs: 20 })).status).toBe('failed')
   })
 
-  it('sends plaintext as today when the composer said not end-to-end encrypted', async () => {
+  it('sends a readable message with an encrypted copy when the composer said not end-to-end encrypted', async () => {
     const ctx = await context()
     const { client, calls, uploads } = fakeEngine()
     const { manager } = managerWith(client, () => ctx)
@@ -354,9 +355,13 @@ describe('Missing keys, failed lookups and timeouts', () => {
     await settle(manager, draft.key)
     expect(manager.find(draft.key)?.security.view.state).toBe('plain')
     await manager.send(draft.key)
-    expect(uploads).toEqual([])
-    expect(methodNames(calls)).toContain('EmailSubmission/set')
-    expect(methodNames(calls)).not.toContain('Email/import')
+    expect(uploads).toHaveLength(1)
+    expect(await canDecrypt(uploads[0], own.privateKey)).toBe(true)
+    const names = methodNames(calls)
+    expect(names.indexOf('EmailSubmission/set')).toBeGreaterThan(-1)
+    expect(names.indexOf('Email/import')).toBeGreaterThan(names.indexOf('EmailSubmission/set'))
+    const create = calls.flat().find(([name]) => name === 'Email/set')?.[1].create as { d0: { bodyValues: { text: { value: string } } } }
+    expect(create.d0.bodyValues.text.value).toBe('Plain hello')
   })
 
   it('never falls back to plaintext when the composer said end-to-end encrypted and the encrypted send fails', async () => {
@@ -3290,63 +3295,50 @@ describe('Work overtaken by a lock, and state kept across refreshes', () => {
 
   it('seals the plaintext copy again when Undo returns a sealed draft that was sent in plaintext', async () => {
     const ctx = await context()
-    const { client, uploads, calls } = fakeEngine({ futureRelease: true })
-    const { manager, notices } = managerWith(client, () => ctx, { undoSeconds: () => 10 })
+    const model = new SendingModel()
+    const { manager, notices } = managerWith(model.client, () => ctx, { undoSeconds: () => 10 })
     const draft = manager.openNew()
     manager.update(draft.key, { to: ['no-key-7703@example.test'], subject: 'Plain anyway', html: '<p>plain anyway 7703</p>' })
     await settle(manager, draft.key)
     expect(manager.find(draft.key)?.sealed).toBe(true)
     await manager.send(draft.key, undefined, { confirmPlain: true })
-    const before = calls.length
     notices.runAction()
     await vi.waitFor(() => expect(manager.visible).toHaveLength(1))
     const reopened = manager.visible[0]
-    await vi.waitFor(() => expect(calls.slice(before).flat().some(([name, args]) => name === 'Email/set' && args.destroy)).toBe(true))
     await manager.flush(reopened.key)
-    expect(uploads.at(-1)).toMatch(/multipart\/encrypted/)
-    expect(await canDecrypt(uploads.at(-1) as string, own.privateKey)).toBe(true)
+    await vi.waitFor(() => expect(model.emails.size).toBe(1))
+    const [saved] = model.stored('mb-drafts')
+    expect(model.raw(saved)).toMatch(/multipart\/encrypted/)
+    expect(await canDecrypt(model.raw(saved), own.privateKey)).toBe(true)
   })
 
-  it('seals the plaintext copy again when a sealed draft sent in plaintext comes back by any path', async () => {
-    let serial = 0
-    const plainIds: string[] = []
-    const unique = (methodCalls: Call[], refuse = false) =>
-      defaultApi(methodCalls).map((response) => {
-        const [name, args, id] = response as [string, Record<string, unknown>, string]
-        if (refuse && name === 'EmailSubmission/set') return [name, { notCreated: { sub0: { type: 'forbidden', description: 'Refused.' } } }, id]
-        if (name !== 'Email/import' && name !== 'Email/set') return response
-        const created = Object.fromEntries(Object.entries((args.created ?? {}) as Record<string, { id: string }>).map(([key, value]) => [key, { id: `${value.id}-${(serial += 1)}` }]))
-        if (name === 'Email/set') plainIds.push(...Object.values(created).map((value) => value.id))
-        return [name, { ...args, created }, id]
-      })
-    const cases = [
-      { label: 'undo without hold', engine: { api: (c: Call[]) => unique(c) }, patch: { canHold: () => false, undoSeconds: () => 10 }, lock: false, undo: true },
-      { label: 'refused send', engine: { api: (c: Call[]) => unique(c, true) }, patch: {}, lock: false, undo: false },
-      { label: 'refused send after the undo delay', engine: { api: (c: Call[]) => unique(c, true) }, patch: { canHold: () => false, undoSeconds: () => 0.05 }, lock: false, undo: false },
-      { label: 'undo after lock', engine: { futureRelease: true, api: (c: Call[]) => unique(c) }, patch: { undoSeconds: () => 10 }, lock: true, undo: true },
-    ]
-    for (const item of cases) {
-      const ctx = await context()
-      const { client, uploads, calls } = fakeEngine(item.engine)
-      const { manager, notices } = managerWith(client, () => ctx, item.patch)
-      const draft = manager.openNew()
-      if (item.lock) await manager.attach(draft.key, [new File(['plain file 7704'], 'p.txt', { type: 'text/plain' })])
-      manager.update(draft.key, { to: ['no-key-7704@example.test'], subject: 'Plain path', html: '<p>plain path 7704</p>' })
-      await settle(manager, draft.key)
-      expect(manager.find(draft.key)?.sealed, item.label).toBe(true)
-      await manager.send(draft.key, undefined, { confirmPlain: true })
-      if (item.lock) manager.afterLock()
-      const before = calls.length
-      if (item.undo) notices.runAction()
-      await vi.waitFor(() => expect(manager.visible, item.label).toHaveLength(1))
-      const reopened = manager.visible[0]
-      await manager.flush(reopened.key)
-      const plainId = plainIds.at(-1)
-      expect(plainId, item.label).toBeTruthy()
-      expect(uploads.at(-1), item.label).toMatch(/multipart\/encrypted/)
-      expect(calls.slice(before).flat().some(([name, args]) => name === 'Email/set' && (args.destroy as string[] | undefined)?.includes(plainId as string)), item.label).toBe(true)
-      expect(manager.visible[0].serverId, item.label).not.toBe(plainId)
-    }
+  it.each([
+    { label: 'undo without hold', refuse: false, patch: { canHold: () => false, undoSeconds: () => 10 }, lock: false, undo: true },
+    { label: 'refused send', refuse: true, patch: {}, lock: false, undo: false },
+    { label: 'refused send after the undo delay', refuse: true, patch: { canHold: () => false, undoSeconds: () => 0.05 }, lock: false, undo: false },
+    { label: 'undo after lock', refuse: false, patch: { undoSeconds: () => 10 }, lock: true, undo: true },
+  ])('seals the plaintext copy again when a sealed draft sent in plaintext comes back by $label', async (item) => {
+    const ctx = await context()
+    const model = new SendingModel()
+    const { manager, notices } = managerWith(model.client, () => ctx, item.patch)
+    const draft = manager.openNew()
+    if (item.lock) await manager.attach(draft.key, [new File(['plain file 7704'], 'p.txt', { type: 'text/plain' })])
+    manager.update(draft.key, { to: ['no-key-7704@example.test'], subject: 'Plain path', html: '<p>plain path 7704</p>' })
+    await settle(manager, draft.key)
+    expect(manager.find(draft.key)?.sealed).toBe(true)
+    if (item.refuse) model.fault = (name) => (name === 'EmailSubmission/set' ? 'refuse' : undefined)
+    await manager.send(draft.key, undefined, { confirmPlain: true })
+    if (item.lock) manager.afterLock()
+    if (item.undo) notices.runAction()
+    await vi.waitFor(() => expect(manager.visible).toHaveLength(1))
+    await manager.flush(manager.visible[0].key)
+    await vi.waitFor(() => expect(model.emails.size).toBe(1))
+    const [saved] = model.stored('mb-drafts')
+    expect(model.raw(saved)).toMatch(/multipart\/encrypted/)
+    expect(model.raw(saved)).not.toContain('plain path 7704')
+    expect(manager.visible[0].serverId).toBe(saved.id)
+    expect(model.submissions.size).toBe(item.label === 'undo after lock' ? 1 : 0)
+    expect(model.delivered()).toEqual([])
   })
 
   it('keeps the encrypted copy in Drafts when Undo reopens a held message whose files are gone', async () => {

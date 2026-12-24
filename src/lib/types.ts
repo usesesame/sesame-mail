@@ -81,6 +81,7 @@ export interface MessageSecurity {
   verified: boolean
   keyFingerprint?: string
   keyChanged?: boolean
+  sentCopy?: boolean
   error?: string
 }
 

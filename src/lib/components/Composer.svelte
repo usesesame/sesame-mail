@@ -56,11 +56,13 @@
             : '',
   )
   const securityReasons = $derived(
-    securityView.state === 'plain' || securityView.state === 'changed'
-      ? securityView.reasons
-      : securityView.state === 'e2ee'
-        ? ["The subject and recipients aren't encrypted."]
-        : [],
+    securityView.state === 'plain'
+      ? [...securityView.reasons, ...(manager.storesEncryptedCopy && draft.prompt !== 'plain-confirm' ? ["Sesame can read this message while it's being sent. Your copy in Sent is stored encrypted."] : [])]
+      : securityView.state === 'changed'
+        ? securityView.reasons
+        : securityView.state === 'e2ee'
+          ? ["The subject and recipients aren't encrypted."]
+          : [],
   )
   const titleText = $derived(draft.subject.trim() || (draft.replyToId ? 'Reply' : 'New message'))
   const saveText = $derived.by(() => {
