@@ -1614,7 +1614,7 @@ export class JmapClient {
     const savedDraft = async (): Promise<string> => {
       if (!copyBlobId) return draftId
       const placed = { mailboxIds: { [input.draftsMailboxId]: true }, keywords: { $draft: true, $seen: true } }
-      return (await this.copies.place({ original: draftId, blobId: copyBlobId, placed, held: false, mailboxes })).id ?? draftId
+      return (await this.copies.place({ original: draftId, blobId: copyBlobId, fingerprint: copy?.fingerprint ?? '', placed, held: false, mailboxes })).id ?? draftId
     }
     if (!submissionId) {
       throw new SendFailedError(refusal() ?? 'The message was not sent. It is saved in Drafts.', await savedDraft())
@@ -1629,6 +1629,7 @@ export class JmapClient {
     const { id, finished } = await this.copies.place({
       original: draftId,
       blobId: copyBlobId,
+      fingerprint: copy?.fingerprint ?? '',
       placed: { mailboxIds: { [input.sentMailboxId]: true }, keywords: { $seen: true } },
       held: Boolean(input.holdForSeconds || input.holdUntil),
       mailboxes,

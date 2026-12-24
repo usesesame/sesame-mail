@@ -2635,7 +2635,10 @@
         sealer: async () => {
           const result = await keySession.sealKey(accountAddress)
           if (result.state !== 'ready') return null
-          return async (message) => (guard.isCurrent(gen) ? sealStoredMessage(result.key, message) : null)
+          return {
+            fingerprint: result.key.publicKey.getFingerprint(),
+            seal: async (message) => (guard.isCurrent(gen) ? sealStoredMessage(result.key, message) : null),
+          }
         },
         isOpen: (emailId) => drafts.visible.some((draft) => draft.serverId === emailId),
       })

@@ -251,6 +251,7 @@ export interface SentCopy {
   raw: string
   messageId: string
   date: Date
+  fingerprint: string
 }
 
 export interface StoredMessage {
@@ -277,7 +278,7 @@ export async function buildSentCopy(
   const messageId = newMessageId(headers.from.email)
   const date = new Date(Math.floor(now.getTime() / 1000) * 1000)
   const inner = buildSealedDraftMime(sentHeaders(headers, options.quotesEncrypted), body)
-  return { raw: await sealSent(key, { ...headers, messageId, date }, inner), messageId, date }
+  return { raw: await sealSent(key, { ...headers, messageId, date }, inner), messageId, date, fingerprint: key.publicKey.getFingerprint() }
 }
 
 export function sealStoredMessage(key: SealKey, message: StoredMessage): Promise<string> {

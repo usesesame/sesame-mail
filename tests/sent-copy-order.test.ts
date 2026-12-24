@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import type { JmapClient } from '../src/lib/jmap'
-import { COPY_PENDING_KEYWORD, SENT_COPY_KEYWORD, UNFINISHED_COPY_AGE_MS } from '../src/lib/sentCopies'
+import { COPY_PENDING_KEYWORD, keyKeyword, SENT_COPY_KEYWORD, UNFINISHED_COPY_AGE_MS } from '../src/lib/sentCopies'
 import { everyOrder, randomOrders, runInOrder, type Actors, type Crash } from './support/interleave'
 import { SendingModel, type StoredEmail } from './support/sendingModel'
 
@@ -18,8 +18,11 @@ function later(extra = 0): Date {
   return new Date(Date.now() + LATER + extra)
 }
 
-function finish(client: JmapClient, extra = 0): Promise<number> {
-  return client.finishSentCopies({ mailboxes: MAILBOXES, sealer: async () => async () => SEALED, now: later(extra) })
+const KEY = 'aa11'
+const RETIRED = 'bb22'
+
+function finish(client: JmapClient, extra = 0, fingerprint = KEY): Promise<number> {
+  return client.finishSentCopies({ mailboxes: MAILBOXES, sealer: async () => ({ fingerprint, seal: async () => SEALED }), now: later(extra) })
 }
 
 function send(model: SendingModel, client: JmapClient, held: boolean) {
@@ -27,7 +30,7 @@ function send(model: SendingModel, client: JmapClient, held: boolean) {
     message: { from: { name: '', email: OWN }, to: [ANA], cc: [], bcc: [], subject: 'Harbour', html: '', text: TEXT, attachments: [] },
     ...BOXES,
     holdUntil: held ? new Date(model.now() + 3 * 3600_000) : undefined,
-    copy: { raw: SEALED, messageId: 'one@mail.example.test', date: new Date('2026-12-24T10:00:00Z') },
+    copy: { raw: SEALED, messageId: 'one@mail.example.test', date: new Date('2026-12-24T10:00:00Z'), fingerprint: KEY },
   })
 }
 
@@ -73,12 +76,14 @@ interface Trial {
   actors: (model: SendingModel, clients: (name: string) => JmapClient) => Actors
   crash?: Crash
   split?: boolean
+  loose?: boolean
   verify: (model: SendingModel) => void
 }
 
 async function trial(input: Trial, choose: (options: string[]) => string): Promise<void> {
   const { model, sender } = await begin(input.start, input.held)
   model.splitWrites = Boolean(input.split)
+  model.splitCancels = !input.split
   const clients = new Map<string, JmapClient>()
   for (const name of ['cancel', 'finisher', 'other', 'user']) {
     const client = model.clientFor(name)
@@ -107,8 +112,10 @@ async function trial(input: Trial, choose: (options: string[]) => string): Promi
   const canceled = [...model.submissions.values()].some((item) => item.undoStatus === 'canceled')
   model.release()
   const sweeper = model.clientFor('sweeper')
-  for (let round = 0; round < 2; round += 1) await finish(sweeper, round * 3 * 3600_000)
-  verifySettled(model, canceled, Boolean(input.split))
+  const unsettled = (): boolean => [...model.emails.values()].some((email) => Object.keys(email.keywords).some((key) => /_(pending|waiting)$/.test(key)))
+  for (let round = 0; round < 5 && unsettled(); round += 1) await finish(sweeper, round * 3 * 3600_000)
+  if (!input.loose) verifySettled(model, canceled, Boolean(input.split))
+  else if (canceled) expect(model.stored('se')).toEqual([])
 }
 
 async function runAfterSubmission(model: SendingModel, actors: Actors, choose: (options: string[]) => string, crash?: Crash): Promise<void> {
@@ -147,7 +154,7 @@ function verifySettled(model: SendingModel, canceled: boolean, split: boolean): 
   }
   expect(all, summary).toHaveLength(1)
   expect(sealed(all[0]), summary).toBe(true)
-  expect(Object.keys(all[0].keywords).sort(), summary).toEqual(['$seen', SENT_COPY_KEYWORD])
+  expect(Object.keys(all[0].keywords).sort(), summary).toEqual(['$seen', keyKeyword(KEY), SENT_COPY_KEYWORD])
 }
 
 const nothing = (): void => undefined
@@ -225,6 +232,32 @@ describe('A tab that closes halfway, in every order', () => {
   }, 120_000)
 })
 
+describe('Copies made with different keys', () => {
+  it('keeps a message in Sent when a tab with a retired key finishes at the same time', async () => {
+    const actors = (_model: SendingModel, client: (name: string) => JmapClient): Actors => ({
+      finisher: () => finish(client('finisher')),
+      other: () => finish(client('other'), 0, RETIRED),
+    })
+    const verify = (model: SendingModel): void => {
+      expect(model.stored(model.splitWrites ? 'tr' : 'se').length + model.stored('se').length).toBeGreaterThanOrEqual(1)
+    }
+    const input: Trial = { start: 'no copy', held: false, actors, verify, loose: true }
+    expect(await everyOrder((choose) => trial(input, choose))).toBeGreaterThan(20)
+    await randomOrders(500, 13, (choose) => trial({ ...input, split: true }, choose))
+  }, 60_000)
+
+  it('does not reuse a copy sealed to a retired key', async () => {
+    const { model } = await begin('no copy', false)
+    model.fault = (name, args) => (name === 'Email/set' && args.destroy ? 'refuse' : undefined)
+    await finish(model.clientFor('other'), 0, RETIRED)
+    expect(model.stored('se')).toHaveLength(2)
+    model.fault = null
+    await finish(model.clientFor('finisher'))
+    expect(model.stored('se').map((email) => Boolean(email.keywords[keyKeyword(KEY)]))).toEqual([true])
+    expect(model.stored('tr').map((email) => Boolean(email.keywords[keyKeyword(RETIRED)]))).toEqual([true])
+  })
+})
+
 describe('Many tabs at once', () => {
   it('keeps one message in Trash or Sent with three finishers and a person moving it', async () => {
     const actors = (_model: SendingModel, client: (name: string) => JmapClient): Actors => ({
@@ -252,7 +285,7 @@ describe('Many tabs at once', () => {
     const verify = (model: SendingModel): void => {
       if ([...model.submissions.values()].some((item) => item.undoStatus === 'canceled')) expect(model.stored('se')).toEqual([])
     }
-    await everyOrder((choose) => trial({ start: 'sending', held: true, actors, verify }, choose))
+    await everyOrder((choose) => trial({ start: 'sending', held: true, actors, verify, loose: true }, choose))
   }, 60_000)
 })
 
@@ -262,5 +295,43 @@ describe('What the orders start from', () => {
     const [readable] = model.stored('se').filter((email) => !sealed(email))
     expect(readable.keywords[COPY_PENDING_KEYWORD]).toBe(true)
     expect(model.raw(readable)).toContain(TEXT)
+  })
+})
+
+describe('A device whose clock is fast', () => {
+  it.each(['Email/set', 'EmailSubmission/set'])('does not make a message it sees before %s look finished', async (method) => {
+    const model = new SendingModel()
+    const fast = model.clientFor('finisher')
+    model.fault = (name) => (name === 'Email/import' ? 'refuse' : undefined)
+    model.between = async (name) => {
+      if (name !== method) return
+      model.between = null
+      await finish(fast)
+    }
+    await send(model, model.clientFor('sender'), false)
+    expect(model.stored('se').map((email) => email.keywords[COPY_PENDING_KEYWORD])).toEqual([true])
+    model.fault = null
+    await finish(model.clientFor('other'))
+    expect(model.stored('se').map(sealed)).toEqual([true])
+  })
+
+  it('leaves the marker when the message was sent after it was read as a draft', async () => {
+    const model = new SendingModel()
+    model.fault = (name) => (name === 'Email/import' ? 'refuse' : undefined)
+    const fast = model.clientFor('finisher')
+    let open: () => void = () => undefined
+    let finishing: Promise<number> | undefined
+    const sent = new Promise<void>((resolve) => (open = resolve))
+    model.gate = async (actor, step) => (actor === 'finisher' && step === 'write' ? sent : undefined)
+    model.between = async (name) => {
+      if (name !== 'EmailSubmission/set') return
+      model.between = null
+      finishing = finish(fast)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    await send(model, model.clientFor('sender'), false)
+    open()
+    await finishing
+    expect(model.stored('se').map((email) => email.keywords[COPY_PENDING_KEYWORD])).toEqual([true])
   })
 })

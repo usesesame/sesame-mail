@@ -4,7 +4,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import App from '../src/App.svelte'
 import { READABLE_COPY_WARNING } from '../src/lib/drafts.svelte'
 import { decryptBytes } from '../src/lib/pgp'
-import { COPY_PENDING_KEYWORD, COPY_WAITING_KEYWORD, SENT_COPY_KEYWORD } from '../src/lib/sentCopies'
+import { COPY_PENDING_KEYWORD, COPY_WAITING_KEYWORD, SENT_COPY_KEYWORD, keyKeyword } from '../src/lib/sentCopies'
 import { wkdHash } from '../src/lib/wkd'
 import { ACCOUNT_API, ADDRESS, FakeServer, JMAP, endLiveSession, json, startLiveSession } from './support/liveServer'
 import { openSettings } from './support/ui'
@@ -95,7 +95,7 @@ describe('Encrypted copies in the app', () => {
       if (name === 'Email/get' && tag === 'e0' && Array.isArray(args.ids) && args.ids[0] === 'left') return { list: [left] }
       if (name === 'Thread/get' && args['#ids']) return { list: [{ id: 't1', emailIds: ['left', 'copy'] }] }
       if (name === 'Email/get' && tag === 'e1') {
-        const copy = { id: 'copy', messageId: left.messageId, mailboxIds: left.mailboxIds, keywords: { $seen: true, [SENT_COPY_KEYWORD]: true } }
+        const copy = { id: 'copy', messageId: left.messageId, mailboxIds: left.mailboxIds, keywords: { $seen: true, [SENT_COPY_KEYWORD]: true, [keyKeyword(key.publicKey.getFingerprint())]: true } }
         return { state: `s${Number(saved)}`, list: saved ? [left, copy] : [left] }
       }
       if (name === 'Email/import') {

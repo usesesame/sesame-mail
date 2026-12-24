@@ -26,6 +26,7 @@ export interface StoredSubmission {
   envelope: { mailFrom: unknown; rcptTo: Array<{ email: string }> }
   delivered: string
   refused: string[]
+  leaving?: boolean
 }
 
 type Args = Record<string, unknown>
@@ -63,6 +64,8 @@ export class SendingModel {
   fault: ((name: string, args: Args) => Fault | undefined) | null = null
   gate: ((actor: string, step: Step) => Promise<void>) | null = null
   splitWrites = false
+  splitCancels = false
+  between: ((name: string) => Promise<void>) | null = null
   fewest = Infinity
   now = (): number => Date.now()
   private serial = 0
@@ -217,6 +220,7 @@ export class SendingModel {
     const created = new Map<string, string>()
     let lost = false
     for (const [name, args, tag] of methodCalls) {
+      await this.between?.(name)
       this.calls.push([name, args, tag])
       const fault = this.fault?.(name, args)
       if (fault === 'lose-request') throw new TypeError('Network down')
@@ -231,11 +235,29 @@ export class SendingModel {
         continue
       }
       if (args.ifInState && this.splitWrites) await this.gate?.(actor, 'commit')
+      const closed = name === 'EmailSubmission/set' && this.splitCancels ? await this.leaveQueue(args, actor) : false
       results.push([name, this.run(name, this.resolve(args, results), created), tag])
-      if (fault === 'lose-answer') lost = true
+      if (fault === 'lose-answer' || closed) lost = true
     }
     if (lost) throw new TypeError('Network down')
     return Response.json({ methodResponses: results })
+  }
+
+  private async leaveQueue(args: Args, actor: string): Promise<boolean> {
+    const items = Object.keys((args.update ?? {}) as Args).flatMap((id) => this.submissions.get(id) ?? [])
+    const leaving = items.filter((item) => item.undoStatus === 'pending' && !item.leaving)
+    if (!leaving.length) return false
+    for (const item of leaving) item.leaving = true
+    const closed = await Promise.resolve(this.gate?.(actor, 'commit')).then(
+      () => false,
+      () => true,
+    )
+    for (const item of leaving) item.leaving = false
+    return closed
+  }
+
+  private statusOf(item: StoredSubmission): StoredSubmission['undoStatus'] {
+    return item.leaving ? 'final' : item.undoStatus
   }
 
   private resolve(args: Args, results: Array<[string, Args, string]>): Args {
@@ -318,7 +340,7 @@ export class SendingModel {
     if (name === 'EmailSubmission/set') return this.submit(args, created)
     if (name === 'EmailSubmission/query') {
       const { undoStatus, emailIds } = args.filter as { undoStatus?: string; emailIds?: string[] }
-      const found = [...this.submissions.values()].filter((item) => (!undoStatus || item.undoStatus === undoStatus) && (!emailIds || emailIds.includes(item.emailId)))
+      const found = [...this.submissions.values()].filter((item) => (!undoStatus || this.statusOf(item) === undoStatus) && (!emailIds || emailIds.includes(item.emailId)))
       return { ids: found.slice(0, args.limit as number).map((item) => item.id) }
     }
     if (name === 'EmailSubmission/get') {
@@ -327,7 +349,7 @@ export class SendingModel {
           const item = this.submissions.get(id)
           if (!item) return []
           const deliveryStatus = Object.fromEntries(item.envelope.rcptTo.map(({ email }) => [email, { delivered: item.refused.includes(email) ? 'no' : 'queued', smtpReply: item.refused.includes(email) ? '550 5.1.1 Unknown' : '250 2.0.0 Queued' }]))
-          return [{ id, emailId: item.emailId, sendAt: item.sendAt, undoStatus: item.undoStatus, envelope: item.envelope, deliveryStatus }]
+          return [{ id, emailId: item.emailId, sendAt: item.sendAt, undoStatus: this.statusOf(item), envelope: item.envelope, deliveryStatus }]
         }),
       }
     }
@@ -362,7 +384,7 @@ export class SendingModel {
     const notUpdated: Args = {}
     for (const id of Object.keys((args.update ?? {}) as Args)) {
       const item = this.submissions.get(id)
-      if (item?.undoStatus === 'pending') {
+      if (item && this.statusOf(item) === 'pending') {
         item.undoStatus = 'canceled'
         updated[id] = null
       } else notUpdated[id] = { type: 'cannotUnsend' }

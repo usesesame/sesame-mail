@@ -164,6 +164,7 @@ export const READABLE_COPY_WARNING = "Your key can't be used right now, so Sesam
 export const BIG_COPY_WARNING = 'This message is too big to store encrypted, so Sesame will be able to read your copy in Sent.'
 export const COPY_FAILED_MESSAGE = "Your copy couldn't be encrypted, so the message wasn't sent. Try again."
 export const COPY_UNFINISHED_MESSAGE = "Your copy in Sent isn't encrypted yet. Mail will finish that later."
+export const STILL_IN_SENT_MESSAGE = "The message wasn't sent, but it's still in Sent."
 export const COPY_LEFT_MESSAGE = "The message wasn't sent, but a copy is still in Sent. Mail will move it to Trash later."
 export const REATTACH_MESSAGE = 'Attach this file again.'
 export const KEY_CHANGED_AGAIN_MESSAGE = 'The key changed again. Check it before you confirm.'
@@ -1423,13 +1424,22 @@ export class DraftManager {
       }
       this.reopen(snapshot, result.emailId, '', true)
       this.forgetProblem(result)
-      this.deps.notices.show('Sending undone.')
+      this.reportUndone(outcome.status)
       void this.deps.afterSend()
     } catch (err) {
       if (this.deps.guard.isCurrent(gen)) {
         this.deps.notices.showError(err instanceof Error ? err.message : 'The message could not be held back.')
       }
     }
+  }
+
+  private reportUndone(status: 'canceled' | 'canceled-in-sent', copyLeft = false): void {
+    if (status === 'canceled-in-sent') {
+      this.deps.notices.showError(STILL_IN_SENT_MESSAGE)
+      return
+    }
+    if (copyLeft) this.deps.notices.showError(COPY_LEFT_MESSAGE)
+    this.deps.notices.show('Sending undone.')
   }
 
   private async undo(
@@ -1459,8 +1469,7 @@ export class DraftManager {
       if (outcome.status === 'canceled-in-sent' || !outcome.emailId) this.reopen(snapshot, outcome.emailId, '', true)
       else this.reopenPlain(snapshot, outcome.emailId)
       this.forgetProblem(result)
-      if (outcome.copyLeft) this.deps.notices.showError(COPY_LEFT_MESSAGE)
-      this.deps.notices.show('Sending undone.')
+      this.reportUndone(outcome.status, outcome.copyLeft)
       void this.deps.afterSend()
     } catch (err) {
       if (this.deps.guard.isCurrent(gen)) {
