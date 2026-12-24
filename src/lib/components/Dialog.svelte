@@ -16,10 +16,17 @@
   $effect(() => {
     const dialog = element
     if (!dialog) return
+    const opener = document.activeElement
     if (typeof dialog.showModal === 'function' && !dialog.open) dialog.showModal()
     else dialog.setAttribute('open', '')
     const first = dialog.querySelector<HTMLElement>('input, select, button:not(.dialog-close)')
     first?.focus()
+    return () => {
+      queueMicrotask(() => {
+        const lost = !document.activeElement || document.activeElement === document.body
+        if (lost && opener instanceof HTMLElement && opener.isConnected) opener.focus()
+      })
+    }
   })
 
   function cancel(event: Event): void {
