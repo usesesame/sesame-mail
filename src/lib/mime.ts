@@ -36,6 +36,7 @@ export interface DraftHeaders {
   inReplyTo?: string[]
   references?: string[]
   quotesEncrypted: boolean
+  sent?: boolean
 }
 
 export interface SealedDraft {
@@ -45,6 +46,8 @@ export interface SealedDraft {
 
 const DRAFT_MARKER = 'X-Sesame-Draft'
 const QUOTES_ENCRYPTED = 'X-Sesame-Quotes-Encrypted'
+const SENT_MARKER = 'X-Sesame-Sent-Copy'
+const MAX_HEAD_BYTES = 1024 * 1024
 
 export const MAX_MIME_DEPTH = 8
 export const MAX_MIME_PARTS = 120
@@ -183,7 +186,7 @@ export function buildProtectedInnerMime(headers: OuterHeaders, body: MimeBody): 
   return encoder.encode(`${[...inner, ...outer, `${contentType}; hp="cipher"`].join(CRLF)}${entity.slice(split)}`)
 }
 
-export function buildSealedDraftMime(headers: DraftHeaders, body: MimeBody): Uint8Array {
+function draftHeaderLines(headers: DraftHeaders): string[] {
   const lines = [`${DRAFT_MARKER}: 1`, `From: <${headers.from}>`]
   if (headers.to.length) lines.push(`To: ${addressList(headers.to)}`)
   if (headers.cc.length) lines.push(`Cc: ${addressList(headers.cc)}`)
@@ -192,7 +195,40 @@ export function buildSealedDraftMime(headers: DraftHeaders, body: MimeBody): Uin
   if (headers.inReplyTo?.length) lines.push(`In-Reply-To: ${idList(headers.inReplyTo)}`)
   if (headers.references?.length) lines.push(`References: ${idList(headers.references)}`)
   if (headers.quotesEncrypted) lines.push(`${QUOTES_ENCRYPTED}: yes`)
-  return encoder.encode(`${lines.join(CRLF)}${CRLF}${innerEntity(body)}`)
+  if (headers.sent) lines.push(`${SENT_MARKER}: 1`)
+  return lines
+}
+
+export function buildSealedDraftMime(headers: DraftHeaders, body: MimeBody): Uint8Array {
+  return encoder.encode(`${draftHeaderLines(headers).join(CRLF)}${CRLF}${innerEntity(body)}`)
+}
+
+function headEnd(bytes: Uint8Array): { head: number; body: number } | null {
+  const limit = Math.min(bytes.length, MAX_HEAD_BYTES)
+  for (let i = 0; i < limit; i += 1) {
+    if (bytes[i] !== 0x0a) continue
+    if (bytes[i + 1] === 0x0a) return { head: i, body: i + 2 }
+    if (bytes[i + 1] === 0x0d && bytes[i + 2] === 0x0a) return { head: i, body: i + 3 }
+  }
+  return null
+}
+
+export function wrapStoredMessage(headers: DraftHeaders, raw: Uint8Array): Uint8Array {
+  const end = headEnd(raw)
+  if (!end) throw new Error('The stored message could not be read.')
+  const content = bytesToBinaryString(raw.subarray(0, end.head))
+    .split(/\r?\n(?![ \t])/)
+    .filter((field) => /^content-/i.test(field))
+    .map((field) => `${field.trimEnd().replace(/\r?\n/g, CRLF)}${CRLF}`)
+  if (!content.some((field) => /^content-type:/i.test(field))) content.push(`Content-Type: text/plain; charset=utf-8${CRLF}`)
+  const head = new Uint8Array([
+    ...encoder.encode(`${draftHeaderLines(headers).join(CRLF)}${CRLF}`),
+    ...binaryStringToBytes(`${content.join('')}${CRLF}`),
+  ])
+  const out = new Uint8Array(head.length + raw.length - end.body)
+  out.set(head)
+  out.set(raw.subarray(end.body), head.length)
+  return out
 }
 
 function formatDate(date: Date): string {
@@ -469,22 +505,25 @@ function idsOf(value: string | undefined): string[] | undefined {
   return ids.length ? ids : undefined
 }
 
-export function parseSealedDraft(bytes: Uint8Array): SealedDraft | null {
-  const { head } = splitEntity(bytesToBinaryString(bytes))
-  const fields = headerFields(head)
+export function parseDraftHeaders(bytes: Uint8Array): DraftHeaders | null {
+  const end = headEnd(bytes)
+  const fields = headerFields(bytesToBinaryString(bytes.subarray(0, end ? end.head : MAX_HEAD_BYTES)))
   const from = addressesOf(fields.get('from'))
   if (fields.get(DRAFT_MARKER.toLowerCase()) !== '1' || from.length !== 1) return null
   return {
-    headers: {
-      from: from[0],
-      to: addressesOf(fields.get('to')),
-      cc: addressesOf(fields.get('cc')),
-      bcc: addressesOf(fields.get('bcc')),
-      subject: decodeEncodedWords((fields.get('subject') ?? '').replace(/\?=\s+=\?/g, '?==?')),
-      inReplyTo: idsOf(fields.get('in-reply-to')),
-      references: idsOf(fields.get('references')),
-      quotesEncrypted: fields.get(QUOTES_ENCRYPTED.toLowerCase()) === 'yes',
-    },
-    body: parseMime(bytes),
+    from: from[0],
+    to: addressesOf(fields.get('to')),
+    cc: addressesOf(fields.get('cc')),
+    bcc: addressesOf(fields.get('bcc')),
+    subject: decodeEncodedWords((fields.get('subject') ?? '').replace(/\?=\s+=\?/g, '?==?')),
+    inReplyTo: idsOf(fields.get('in-reply-to')),
+    references: idsOf(fields.get('references')),
+    quotesEncrypted: fields.get(QUOTES_ENCRYPTED.toLowerCase()) === 'yes',
+    sent: fields.get(SENT_MARKER.toLowerCase()) === '1',
   }
+}
+
+export function parseSealedDraft(bytes: Uint8Array): SealedDraft | null {
+  const headers = parseDraftHeaders(bytes)
+  return headers ? { headers, body: parseMime(bytes) } : null
 }

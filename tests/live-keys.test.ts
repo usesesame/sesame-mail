@@ -914,6 +914,15 @@ describe('a key that stays open in this browser', () => {
     await waitFor(() => expect(document.body.textContent).toContain('secret body 9901'))
   })
 
+  it('says a message this person sent is stored encrypted but was not sent end-to-end encrypted', async () => {
+    keys.plaintext = `X-Sesame-Draft: 1\r\nX-Sesame-Sent-Copy: 1\r\nFrom: <${ADDRESS}>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nsecret body 9901`
+    server.messages = [{ ...SEALED, from: [{ name: 'Mira', email: ADDRESS }] }]
+    await start()
+    await unlocked()
+    await fireEvent.click(screen.getByRole('button', { name: 'Encryption details' }))
+    expect(await screen.findByText("Your copy is stored encrypted with your key. The message wasn't sent end-to-end encrypted.")).toBeTruthy()
+  })
+
   it('says an unsigned message is stored encrypted, not that the sender encrypted it', async () => {
     await start()
     await unlocked()

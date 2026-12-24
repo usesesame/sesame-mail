@@ -252,7 +252,7 @@ export async function checkOwnKey(key: OpenPGP.PrivateKey, now = new Date()): Pr
 export async function encryptBytes(
   data: Uint8Array,
   encryptionKeys: OpenPGP.PublicKey[],
-  signingKey: OpenPGP.PrivateKey,
+  signingKey?: OpenPGP.PrivateKey,
 ): Promise<string> {
   if (encryptionKeys.length === 0) throw new Error('At least one recipient public key is required.')
   const openpgp = await loadOpenPgp()

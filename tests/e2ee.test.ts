@@ -345,7 +345,7 @@ describe('Missing keys, failed lookups and timeouts', () => {
     expect((await lookupWkdKey(BASE, LENA, { fetchImpl: hanging, timeoutMs: 20 })).status).toBe('failed')
   })
 
-  it('sends plaintext as today when the composer said not end-to-end encrypted', async () => {
+  it('sends a readable message with an encrypted copy when the composer said not end-to-end encrypted', async () => {
     const ctx = await context()
     const { client, calls, uploads } = fakeEngine()
     const { manager } = managerWith(client, () => ctx)
@@ -354,9 +354,13 @@ describe('Missing keys, failed lookups and timeouts', () => {
     await settle(manager, draft.key)
     expect(manager.find(draft.key)?.security.view.state).toBe('plain')
     await manager.send(draft.key)
-    expect(uploads).toEqual([])
-    expect(methodNames(calls)).toContain('EmailSubmission/set')
-    expect(methodNames(calls)).not.toContain('Email/import')
+    expect(uploads).toHaveLength(1)
+    expect(await canDecrypt(uploads[0], own.privateKey)).toBe(true)
+    const names = methodNames(calls)
+    expect(names.indexOf('EmailSubmission/set')).toBeGreaterThan(-1)
+    expect(names.indexOf('Email/import')).toBeGreaterThan(names.indexOf('EmailSubmission/set'))
+    const create = calls.flat().find(([name]) => name === 'Email/set')?.[1].create as { d0: { bodyValues: { text: { value: string } } } }
+    expect(create.d0.bodyValues.text.value).toBe('Plain hello')
   })
 
   it('never falls back to plaintext when the composer said end-to-end encrypted and the encrypted send fails', async () => {
@@ -3336,16 +3340,15 @@ describe('Work overtaken by a lock, and state kept across refreshes', () => {
       expect(manager.find(draft.key)?.sealed, item.label).toBe(true)
       await manager.send(draft.key, undefined, { confirmPlain: true })
       if (item.lock) manager.afterLock()
-      const before = calls.length
       if (item.undo) notices.runAction()
       await vi.waitFor(() => expect(manager.visible, item.label).toHaveLength(1))
       const reopened = manager.visible[0]
       await manager.flush(reopened.key)
-      const plainId = plainIds.at(-1)
-      expect(plainId, item.label).toBeTruthy()
+      const destroyed = new Set(calls.flat().flatMap(([name, args]) => (name === 'Email/set' ? ((args.destroy as string[] | undefined) ?? []) : [])))
       expect(uploads.at(-1), item.label).toMatch(/multipart\/encrypted/)
-      expect(calls.slice(before).flat().some(([name, args]) => name === 'Email/set' && (args.destroy as string[] | undefined)?.includes(plainId as string)), item.label).toBe(true)
-      expect(manager.visible[0].serverId, item.label).not.toBe(plainId)
+      expect(plainIds.filter((id) => !destroyed.has(id)), item.label).toEqual([])
+      expect(plainIds, item.label).not.toContain(manager.visible[0].serverId)
+      expect(plainIds.splice(0).length > 0, item.label).toBe(item.label !== 'undo without hold')
     }
   })
 
