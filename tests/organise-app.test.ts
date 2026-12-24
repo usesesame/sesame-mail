@@ -151,6 +151,11 @@ describe('conversations', () => {
   })
 })
 
+function selectedCount(): string | undefined {
+  const bar = screen.getByRole('toolbar', { name: 'Selected conversations' })
+  return within(bar).getByRole('status').textContent?.replace('\u00a0', ' ')
+}
+
 describe('bulk actions', () => {
   beforeEach(() => {
     server.messages = [mail('m1', 'mb-in', 4), mail('m2', 'mb-in', 3), mail('m3', 'mb-in', 2), mail('m4', 'mb-in', 1)]
@@ -171,7 +176,7 @@ describe('bulk actions', () => {
       await fireEvent.input(search, { target: { value: '' } })
     }
     await fireEvent.click(check('m4'), { shiftKey: true })
-    expect(screen.getByText('1 selected')).toBeTruthy()
+    expect(selectedCount()).toBe('1 selected')
     expect(check('m1').checked).toBe(false)
     expect(check('m4').checked).toBe(true)
   })
@@ -180,7 +185,7 @@ describe('bulk actions', () => {
     await signIn('m1')
     await fireEvent.click(check('m1'))
     await fireEvent.click(check('m3'), { shiftKey: true })
-    expect(screen.getByText('3 selected')).toBeTruthy()
+    expect(selectedCount()).toBe('3 selected')
     await fireEvent.click(screen.getByRole('button', { name: 'Archive selected' }))
     await waitFor(() => expect(boxesOf('m1')).toEqual([String(server.mailboxes!.find((box) => box.role === 'archive')!.id)]))
     expect(Object.values(jmapCalls('Mailbox/set')[0].create as Record<string, unknown>)).toEqual([expect.objectContaining({ name: 'Archive', role: 'archive' })])
@@ -191,6 +196,52 @@ describe('bulk actions', () => {
     await fireEvent.click(await screen.findByRole('button', { name: 'Undo' }))
     await waitFor(() => expect(boxesOf('m2')).toEqual(['mb-in']))
     expect(boxesOf('m1')).toEqual(['mb-in'])
+  })
+
+  it('marks the checked rows and clears them with Escape, but not while a menu is open', async () => {
+    await signIn('m1')
+    await fireEvent.click(check('m2'))
+    expect([...document.querySelectorAll('.message-item.checked [data-message-id]')].map((item) => item.getAttribute('data-message-id'))).toEqual(['m2'])
+    const more = screen.getByRole('button', { name: 'More for selected' })
+    for (const target of [more, document.body]) {
+      await fireEvent.click(more)
+      expect(screen.queryByRole('menu')).toBeTruthy()
+      await fireEvent.keyDown(target, { key: 'Escape' })
+      expect(screen.queryByRole('menu')).toBeNull()
+      expect(document.activeElement).toBe(more)
+      expect(selectedCount()).toBe('1 selected')
+    }
+    await fireEvent.keyDown(document.body, { key: 'Escape' })
+    expect(screen.queryByRole('toolbar', { name: 'Selected conversations' })).toBeNull()
+    expect(check('m2').checked).toBe(false)
+  })
+
+  it('selects every listed conversation and then none from the same checkbox', async () => {
+    await signIn('m1')
+    await fireEvent.click(check('m1'))
+    const all = () => screen.getByRole<HTMLInputElement>('checkbox', { name: 'Select all' })
+    expect(all().indeterminate).toBe(true)
+    await fireEvent.click(all())
+    expect(selectedCount()).toBe('4 selected')
+    expect(all().checked).toBe(true)
+    expect(all().indeterminate).toBe(false)
+    await fireEvent.click(all())
+    expect(screen.queryByRole('toolbar', { name: 'Selected conversations' })).toBeNull()
+  })
+
+  it('offers read or unread, whichever changes the selection', async () => {
+    server.messages = [mail('u1', 'mb-in', 2, { keywords: {} }), mail('u2', 'mb-in', 1)]
+    await signIn('u1')
+    await fireEvent.click(check('u1'))
+    await fireEvent.click(check('u2'))
+    const flag = screen.getByRole('button', { name: 'Mark selected as read' })
+    flag.focus()
+    await fireEvent.click(flag)
+    await waitFor(() => expect(keywordsOf('u1')).toEqual(['$seen']))
+    const unread = await screen.findByRole('button', { name: 'Mark selected as unread' })
+    expect(document.activeElement).toBe(unread)
+    await fireEvent.click(unread)
+    await waitFor(() => expect(keywordsOf('u2')).toEqual([]))
   })
 
   it('says how many messages failed and moves the rest', async () => {
@@ -207,6 +258,30 @@ describe('bulk actions', () => {
 })
 
 describe('message actions', () => {
+  it('closes the menu on a press outside it, and gives focus back after Escape and after a dialog', async () => {
+    server.messages = [mail('c1', 'mb-in', 1)]
+    await signIn('c1')
+    const more = within(pane()).getByRole('button', { name: 'More actions' })
+    await fireEvent.click(more)
+    await fireEvent.pointerDown(within(pane()).getByRole('menuitem', { name: 'Snooze' }))
+    expect(screen.queryByRole('menu')).toBeTruthy()
+    await fireEvent.pointerDown(document.querySelector('.message-list')!)
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(more.getAttribute('aria-expanded')).toBe('false')
+
+    await fireEvent.keyDown(more, { key: 'ArrowDown' })
+    await waitFor(() => expect(document.activeElement?.textContent?.trim()).toBe('Mark as unread'))
+    await fireEvent.keyDown(document.activeElement!, { key: 'ArrowUp' })
+    expect(document.activeElement?.textContent?.trim()).toBe('Export EML')
+    await fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(document.activeElement).toBe(more)
+
+    await openMore('Snooze')
+    await fireEvent.click(within(await screen.findByRole('dialog', { name: 'Snooze until' })).getByRole('button', { name: 'Close' }))
+    await waitFor(() => expect(document.activeElement).toBe(more))
+  })
+
   it('stars a message and puts the star back when the server refuses', async () => {
     server.messages = [mail('s1', 'mb-in', 2), mail('s2', 'mb-in', 1)]
     server.failUpdates.add('s2')
@@ -253,6 +328,19 @@ describe('message actions', () => {
     expect(jmapCalls('Email/set').filter((args) => args.destroy)).toEqual([expect.objectContaining({ destroy: ['tr1'] })])
   })
 
+  it('returns to the list after deleting selected mail that is not open', async () => {
+    server.messages = [mail('i1', 'mb-in', 1), mail('d1', 'mb-trash', 3), mail('d2', 'mb-trash', 2)]
+    await signIn('i1')
+    await fireEvent.click(within(nav()).getByRole('button', { name: /^Trash/ }))
+    await waitFor(() => expect(row('d2')).toBeTruthy())
+    await fireEvent.click(row('d1')!)
+    await fireEvent.click(check('d2'))
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete selected forever' }))
+    await fireEvent.click(within(await screen.findByRole('dialog', { name: 'Delete forever' })).getByRole('button', { name: 'Delete forever' }))
+    await waitFor(() => expect(server.messages.some((item) => item.id === 'd2')).toBe(false))
+    await waitFor(() => expect(document.activeElement).toBe(row('d1')))
+  })
+
   it('snoozes until tomorrow and brings back mail whose time has passed', async () => {
     server.mailboxes!.push({ id: 'mb-snz', name: 'Snoozed', role: 'snoozed' })
     const past = Math.floor(Date.now() / 1000) - 60
@@ -289,6 +377,29 @@ describe('message actions', () => {
     await waitFor(() => expect(boxesOf('old')).toEqual(['mb-in']))
     expect(boxesOf('s0')).toEqual(['mb-snz'])
   })
+
+  it('moves the selected conversations to the chosen folder without scrolling the list', async () => {
+    server.mailboxes!.push({ id: 'mb-trip', name: 'Trips' })
+    server.messages = [mail('t1', 'mb-in', 3), mail('t2', 'mb-in', 2), mail('t3', 'mb-in', 1)]
+    await signIn('t1')
+    await fireEvent.click(check('t2'))
+    await fireEvent.click(screen.getByRole('button', { name: 'Move selected to folder' }))
+    const focused = vi.spyOn(HTMLElement.prototype, 'focus')
+    const bounds = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      return new DOMRect(0, this.getAttribute('data-message-id') === 't1' ? -40 : 0, 0, 0)
+    })
+    try {
+      await fireEvent.click(within(await screen.findByRole('dialog', { name: 'Move to' })).getByRole('button', { name: 'Trips' }))
+      await waitFor(() => expect(boxesOf('t2')).toEqual(['mb-trip']))
+      expect(boxesOf('t1')).toEqual(['mb-in'])
+      await waitFor(() => expect(document.activeElement).toBe(row('t3')))
+      expect(focused.mock.calls.at(-1)).toEqual([{ preventScroll: true }])
+    } finally {
+      focused.mockRestore()
+      bounds.mockRestore()
+    }
+  })
+
   it('leaves Junk, Snoozed, Sent and Drafts out of Move to, since those need their own action', async () => {
     server.mailboxes!.push({ id: 'mb-snz', name: 'Snoozed', role: 'snoozed' })
     server.messages = [mail('v1', 'mb-in', 1)]

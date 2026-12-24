@@ -1,7 +1,10 @@
 <script lang="ts">
+  import { tick } from 'svelte'
   import { mentionsAttachment, serializeComposerHtml } from '../composeHtml'
   import { formatFingerprint } from '../pgp'
   import { attachmentState, draftBody, formatSendTime, type ComposeDraft, type DraftManager } from '../drafts.svelte'
+  import { handleMenuItemKeydown, menuItemsIn } from '../menuKeys'
+  import { appear, vanish } from '../motion'
   import type { MailAddress } from '../types'
   import RecipientField from './RecipientField.svelte'
   import RichEditor from './RichEditor.svelte'
@@ -25,6 +28,7 @@
   let confirm = $state<'subject' | 'attachment' | null>(null)
   let pendingWhen = $state<Date | undefined>(undefined)
   let laterOpen = $state(false)
+  let laterMenu = $state<HTMLDivElement>()
   let customOpen = $state(false)
   let customValue = $state('')
   let customError = $state('')
@@ -158,6 +162,35 @@
     void manager.attach(draft.key, files)
   }
 
+  function closeLater(returnFocus: boolean): void {
+    if (returnFocus) laterButton?.focus()
+    laterOpen = false
+  }
+
+  function laterKeydown(event: KeyboardEvent): void {
+    handleMenuItemKeydown(event, laterMenu, closeLater)
+  }
+
+  async function laterTriggerKeydown(event: KeyboardEvent): Promise<void> {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+    event.preventDefault()
+    laterOpen = true
+    customOpen = false
+    await tick()
+    menuItemsIn(laterMenu).at(event.key === 'ArrowDown' ? 0 : -1)?.focus()
+  }
+
+  function handleOutside(event: PointerEvent): void {
+    const target = event.target as Node
+    if (laterOpen && !laterMenu?.contains(target) && !laterButton?.contains(target)) closeLater(false)
+  }
+
+  function handleEscape(event: KeyboardEvent): void {
+    if (!laterOpen || event.key !== 'Escape' || event.defaultPrevented) return
+    event.preventDefault()
+    closeLater(true)
+  }
+
   function onKeydown(event: KeyboardEvent): void {
     if (event.key !== 'Escape' || event.defaultPrevented) return
     if (laterOpen || customOpen) {
@@ -176,6 +209,9 @@
     return `${Math.max(1, Math.round(bytes / 1024))} KB`
   }
 </script>
+
+<svelte:window onpointerdown={handleOutside} />
+<svelte:document onkeydown={handleEscape} />
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
@@ -401,8 +437,10 @@
           class="primary-button send-more"
           aria-label="Send later"
           title="Send later"
+          aria-haspopup="menu"
           aria-expanded={laterOpen}
           disabled={sendBlocked}
+          onkeydown={(event) => void laterTriggerKeydown(event)}
           onclick={() => {
             laterOpen = !laterOpen
             customOpen = false
@@ -411,9 +449,9 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
         </button>
         {#if laterOpen}
-          <div class="later-menu" role="menu" aria-label="Send later">
+          <div class="later-menu" role="menu" aria-label="Send later" bind:this={laterMenu} in:appear={{ y: 4 }} out:vanish={{ y: 4 }}>
             {#each laterChoices as choice (choice.label)}
-              <button type="button" role="menuitem" disabled={sendBlocked} onclick={() => trySend(choice.when)}>
+              <button type="button" role="menuitem" disabled={sendBlocked} onclick={() => trySend(choice.when)} onkeydown={laterKeydown}>
                 <span>{choice.label}</span>
                 <span class="later-time">{formatSendTime(choice.when)}</span>
               </button>
@@ -421,6 +459,7 @@
             <button
               type="button"
               role="menuitem"
+              onkeydown={laterKeydown}
               onclick={() => {
                 laterOpen = false
                 customOpen = true

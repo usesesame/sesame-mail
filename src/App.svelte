@@ -2,10 +2,12 @@
   import type * as OpenPGP from 'openpgp'
   import { onMount, tick, untrack } from 'svelte'
   import AccountMenu from './lib/components/AccountMenu.svelte'
+  import ActionMenu, { type ActionIcon, type MenuAction } from './lib/components/ActionMenu.svelte'
   import ComposeDock from './lib/components/ComposeDock.svelte'
   import MessageList from './lib/components/MessageList.svelte'
   import Composer from './lib/components/Composer.svelte'
   import SanitizedNodes from './lib/components/SanitizedNodes.svelte'
+  import SelectionBar from './lib/components/SelectionBar.svelte'
   import SesameMailMark from './lib/components/SesameMailMark.svelte'
   import StorageView from './lib/components/StorageView.svelte'
   import RulesSettings from './lib/components/RulesSettings.svelte'
@@ -14,6 +16,7 @@
   import { DraftManager, formatSendTime, partlyCanceledMessage } from './lib/drafts.svelte'
   import { NoticeCenter } from './lib/notices.svelte'
   import { slidingSelection } from './lib/slidingSelection'
+  import { settleOn, turning } from './lib/motion'
   import { AccountApiError, MailAccountApi, type SealedKeyBackup, type ServerMailPreferences } from './lib/accountApi'
   import { buildAccountLinks, formatBytes, formatStorage } from './lib/accountLinks'
   import {
@@ -102,7 +105,7 @@
   import { MailActions, WakeTimer, type MoveResult } from './lib/actions'
   import { MailNotifier, browserNotifyDeps } from './lib/notify'
   import { MAX_BLOCKED_SENDERS, blockedNotice, cleanBlockEntry } from './lib/serverSettings'
-  import { MAX_FOLDER_NAME, conversationRows, rangeIds, replyAllRecipients, shortcutFor, snoozeChoices, wakeTime, type ConversationRow, type Shortcut } from './lib/organise'
+  import { MAX_FOLDER_NAME, conversationRows, isTypingTarget, rangeIds, replyAllRecipients, shortcutFor, snoozeChoices, wakeTime, type ConversationRow, type Shortcut } from './lib/organise'
   import Dialog from './lib/components/Dialog.svelte'
   import type {
     FolderRole,
@@ -266,7 +269,6 @@
   let checked = $state.raw<Set<string>>(new Set())
   let checkAnchor = ''
   let mailDialog = $state<MailDialog | null>(null)
-  let moreOpen = $state(false)
   let aliases = $state<MailAlias[]>(isDemoMode ? createDemoAliases() : [])
   let domains = $state.raw<MailCustomDomain[]>([])
   let appPasswords = $state<MailAppPassword[]>(isDemoMode ? createDemoAppPasswords() : [])
@@ -632,17 +634,20 @@
     document.querySelector<HTMLElement>(selector)?.focus()
   }
 
-  async function restoreFocusIfLost(...selectors: string[]): Promise<void> {
-    await tick()
+  function hasFocus(): boolean {
     const active = document.activeElement
-    if (active && active !== document.body && active.isConnected && (active as HTMLElement).offsetParent !== null) return
-    for (const selector of selectors) {
-      const target = document.querySelector<HTMLElement>(selector)
-      if (target) {
-        target.focus()
-        return
-      }
-    }
+    return active instanceof HTMLElement && active !== document.body && active.isConnected && active.offsetParent !== null
+  }
+
+  async function returnToList(): Promise<void> {
+    await tick()
+    if (hasFocus()) return
+    const list = document.querySelector('.message-list')
+    const top = list?.getBoundingClientRect().top ?? 0
+    const rows = [...(list?.querySelectorAll<HTMLElement>('[data-row]:not([inert]) .message-row') ?? [])]
+    const target = rows.find((row) => row.getBoundingClientRect().top >= top) ?? rows[0]
+    if (target) target.focus({ preventScroll: true })
+    else document.querySelector<HTMLElement>('.search-box input')?.focus()
   }
 
   function startTurnOffAlias(aliasId: string): void {
@@ -702,7 +707,6 @@
 
   function closeMessage(): void {
     messageOpen = false
-    moreOpen = false
     void focusSelectedRow()
   }
 
@@ -952,7 +956,6 @@
 
   $effect(() => {
     void readingId
-    moreOpen = false
     if (readingPane) readingPane.scrollTop = 0
   })
 
@@ -1356,7 +1359,6 @@
   }
 
   const SIGN_OUT_WAIT_MS = 1000
-  const REFRESH_TURN_MS = 600
 
   function signOut(): void {
     let endSessionUrl: string | null = null
@@ -1576,10 +1578,10 @@
     checked = new Set()
   }
 
-  async function clearSelection(event: MouseEvent): Promise<void> {
-    const first = document.querySelector<HTMLInputElement>('.row-check:checked')
+  async function clearSelection(event?: MouseEvent): Promise<void> {
+    const first = document.querySelector<HTMLInputElement>('.message-list .row-check:checked')
     clearChecks()
-    if (event.detail !== 0) return
+    if (event && event.detail !== 0) return
     await tick()
     if (first?.isConnected) first.focus()
     else searchInputEl?.focus()
@@ -1591,6 +1593,52 @@
     const kept = [...checked].filter((key) => !keys.includes(key))
     checked = new Set(on ? [...kept, ...keys] : kept)
     checkAnchor = checked.size ? item.id : ''
+    if (on) void keepRowInView(item.row.latest.id)
+  }
+
+  function checkAll(): void {
+    checked = new Set(listRows.map((item) => item.id))
+    checkAnchor = ''
+  }
+
+  async function keepRowInView(id: string): Promise<void> {
+    await tick()
+    document.querySelector(`.message-row[data-message-id="${CSS.escape(id)}"]`)?.scrollIntoView?.({ block: 'nearest' })
+  }
+
+  function openMessageActions(message: MailMessage): MenuAction[] {
+    const junk = isJunkView(openIds('folder'))
+    return [
+      { label: 'Mark as unread', icon: 'unread', run: () => markUnread([message.id]) },
+      { label: 'Move to folder', icon: 'move', run: () => openMoveDialog(openIds('folder')) },
+      { label: 'Snooze', icon: 'snooze', run: () => openSnooze(openIds('folder')) },
+      { label: junk ? 'Not spam' : 'Report spam', icon: junk ? 'inbox' : 'spam', run: () => void reportJunk(openIds('folder'), !junk) },
+      ...(jmapClient || isDemoMode ? [{ label: 'Block sender', icon: 'block' as const, run: () => openBlockDialog(message, openIds('folder')) }] : []),
+      { label: 'Export EML', icon: 'export', run: () => void exportSelectedEml() },
+    ]
+  }
+
+  function checkedActions(): Array<MenuAction & { title: string }> {
+    const inTrash = inTrashScope(checkedIds('folder'))
+    const anyUnread = checkedIds('all').some((id) => store.get(id)?.unread)
+    return [
+      { title: 'Archive', label: 'Archive selected', icon: 'archive', run: () => void archive(checkedIds('folder')) },
+      { title: inTrash ? 'Delete forever' : 'Move to trash', label: inTrash ? 'Delete selected forever' : 'Move selected to trash', icon: 'trash', run: () => void remove(checkedIds('folder')) },
+      anyUnread
+        ? { title: 'Mark as read', label: 'Mark selected as read', icon: 'read', run: () => void setFlag(checkedIds('all'), '$seen', true) }
+        : { title: 'Mark as unread', label: 'Mark selected as unread', icon: 'unread', run: () => markUnread(checkedIds('all')) },
+      { title: 'Move to folder', label: 'Move selected to folder', icon: 'move', run: () => openMoveDialog(checkedIds('folder')) },
+    ]
+  }
+
+  function moreCheckedActions(): MenuAction[] {
+    const junk = isJunkView(checkedIds('folder'))
+    const allStarred = checkedIds('all').every((id) => store.get(id)?.keywords?.includes('$flagged'))
+    return [
+      { label: allStarred ? 'Remove star' : 'Star', icon: allStarred ? 'starred' : 'star', run: () => void setFlag(checkedIds('all'), '$flagged', !allStarred) },
+      { label: 'Snooze', icon: 'snooze', run: () => openSnooze(checkedIds('folder')) },
+      { label: junk ? 'Not spam' : 'Report spam', icon: junk ? 'inbox' : 'spam', run: () => void reportJunk(checkedIds('folder'), !junk) },
+    ]
   }
 
   function openRow(item: ListRow, event?: MouseEvent): void {
@@ -1609,11 +1657,12 @@
   function leaveMessage(ids: string[], openId: string): void {
     if (!openId || !ids.includes(openId)) return
     messageOpen = false
-    void restoreFocusIfLost('.message-list .message-row', '.search-box input')
+    void returnToList()
   }
 
   function settleMove(result: MoveResult, title: string): void {
     clearChecks()
+    void returnToList()
     if (result.failed.length) notices.showError(`${plural(result.failed.length, 'message', 'messages')} could not be moved.`)
     if (!result.moved.length) return
     notices.show(title, {
@@ -1682,6 +1731,7 @@
       mailDialog = null
       clearChecks()
       leaveMessage(result.destroyed, openId)
+      void returnToList()
       if (result.failed.length) notices.showError(`${plural(result.failed.length, 'message', 'messages')} could not be deleted.`)
       else notices.show(result.destroyed.length === 1 ? 'Deleted forever.' : `${result.destroyed.length} messages deleted forever.`)
     } catch (err) {
@@ -2640,7 +2690,7 @@
     if (refreshing) return
     refreshing = true
     try {
-      await Promise.all([refreshLiveMessages(), new Promise((resolve) => setTimeout(resolve, REFRESH_TURN_MS))])
+      await refreshLiveMessages()
     } finally {
       refreshing = false
     }
@@ -2724,8 +2774,9 @@
         closeNav()
         return
       }
-      if (event.key === 'Escape' && moreOpen) {
-        moreOpen = false
+      if (event.key === 'Escape' && !event.defaultPrevented && checked.size > 0 && !mailDialog && isMailView(activeView) && !isTypingTarget(event.target)) {
+        event.preventDefault()
+        void clearSelection()
         return
       }
       if (!session && !isDemoMode) return
@@ -2956,11 +3007,11 @@
 
   {#snippet refreshButton()}
     <button type="button" class="icon-button refresh-button" class:busy={refreshing} title="Refresh" aria-label="Refresh" aria-busy={refreshing} onclick={() => void refreshByHand()}>
-      {@render actionIcon('refresh')}
+      <span class="refresh-icon" use:turning={refreshing}>{@render actionIcon('refresh')}</span>
     </button>
   {/snippet}
 
-  {#snippet actionIcon(id: 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'starred' | 'move' | 'spam' | 'inbox' | 'snooze' | 'close' | 'replyAll' | 'forward' | 'more' | 'refresh')}
+  {#snippet actionIcon(id: ActionIcon)}
     <svg viewBox="0 0 24 24" fill={id === 'starred' ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       {#if id === 'archive' || id === 'trash' || id === 'inbox'}
         {@render folderIconPaths(id)}
@@ -2980,6 +3031,13 @@
         {@render folderIconPaths('junk')}
       {:else if id === 'snooze'}
         {@render folderIconPaths('snoozed')}
+      {:else if id === 'block'}
+        <circle cx="12" cy="12" r="9" />
+        <path d="m5.6 5.6 12.8 12.8" />
+      {:else if id === 'export'}
+        <path d="M12 3v12" />
+        <path d="m7 10 5 5 5-5" />
+        <path d="M5 21h14" />
       {:else if id === 'refresh'}
         <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8.25" />
         <path d="M21 3v5.25h-5.25" />
@@ -3087,7 +3145,7 @@
         <span class="nav-label">Compose</span>
       </button>
 
-      <nav class="sidebar-nav" aria-label="Mail folders">
+      <nav class="sidebar-nav" aria-label="Mail folders" use:slidingSelection>
         <div class="nav-group">
           {#each folders.filter((folder) => folder.role !== 'folder') as folder (folder.id)}
             {@const count = folderCount(folder)}
@@ -3312,42 +3370,18 @@
             {/if}
 
             {#if checked.size > 0}
-              {@const inTrash = inTrashScope(checkedIds('folder'))}
-              {@const inJunk = isJunkView(checkedIds('folder'))}
-              <div class="bulk-bar" role="toolbar" aria-label="Selected conversations">
-                <span class="bulk-count">{checked.size} selected</span>
-                <button type="button" class="icon-button" title="Clear selection" aria-label="Clear selection" onclick={clearSelection}>
-                  {@render actionIcon('close')}
-                </button>
-                <div class="toolbar">
-                  <button type="button" class="icon-button" title="Archive" aria-label="Archive selected" onclick={() => void archive(checkedIds('folder'))}>
-                    {@render actionIcon('archive')}
-                  </button>
-                  <button type="button" class="icon-button" title={inTrash ? 'Delete forever' : 'Move to trash'} aria-label={inTrash ? 'Delete selected forever' : 'Move selected to trash'} onclick={() => void remove(checkedIds('folder'))}>
-                    {@render actionIcon('trash')}
-                  </button>
-                  <button type="button" class="icon-button" title="Mark as read" aria-label="Mark selected as read" onclick={() => void setFlag(checkedIds('all'), '$seen', true)}>
-                    {@render actionIcon('read')}
-                  </button>
-                  <button type="button" class="icon-button" title="Mark as unread" aria-label="Mark selected as unread" onclick={() => markUnread(checkedIds('all'))}>
-                    {@render actionIcon('unread')}
-                  </button>
-                  <button type="button" class="icon-button" title="Star" aria-label="Star selected" onclick={() => void setFlag(checkedIds('all'), '$flagged', true)}>
-                    {@render actionIcon('star')}
-                  </button>
-                  <button type="button" class="icon-button" title="Move to folder" aria-label="Move selected to folder" onclick={() => openMoveDialog(checkedIds('folder'))}>
-                    {@render actionIcon('move')}
-                  </button>
-                  <button type="button" class="icon-button" title={inJunk ? 'Not spam' : 'Report spam'} aria-label={inJunk ? 'Selected are not spam' : 'Report selected as spam'} onclick={() => void reportJunk(checkedIds('folder'), !inJunk)}>
-                    {@render actionIcon(inJunk ? 'inbox' : 'spam')}
-                  </button>
-                  <button type="button" class="icon-button" title="Snooze" aria-label="Snooze selected" onclick={() => openSnooze(checkedIds('folder'))}>
-                    {@render actionIcon('snooze')}
-                  </button>
-                </div>
-              </div>
+              <SelectionBar
+                count={checked.size}
+                total={listRows.length}
+                actions={checkedActions()}
+                more={moreCheckedActions()}
+                icon={actionIcon}
+                onall={checkAll}
+                onclear={(event) => void clearSelection(event)}
+              />
             {/if}
 
+            {#key `${activeView}:${currentFolderId}:${activeAliasId}`}
             <MessageList
               bind:this={messageList}
               items={listRows}
@@ -3360,7 +3394,7 @@
                 {@const msg = item.row.latest}
                 {@const line = previewOf(msg)}
                 {@const current = selectedMessage && item.row.ids.includes(selectedMessage.id)}
-                <div class="message-item">
+                <div class="message-item" class:checked={checked.has(item.id)}>
                   <label class="row-selector">
                     <input
                       type="checkbox"
@@ -3414,6 +3448,7 @@
                 </div>
               {/snippet}
             </MessageList>
+            {/key}
           </div>
 
           <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
@@ -3430,7 +3465,7 @@
             onpointerdown={splitterPointerdown}
           ></div>
 
-          <article class="reading-pane" bind:this={readingPane}>
+          <article class="reading-pane" bind:this={readingPane} use:settleOn={readingId}>
             {#if selectedMessage}
               <div class="reading-head">
                 <div class="toolbar">
@@ -3475,35 +3510,7 @@
                   >
                     {@render actionIcon(selectedStarred ? 'starred' : 'star')}
                   </button>
-                  <div class="more-menu">
-                    <button
-                      type="button"
-                      class="icon-button"
-                      title="More"
-                      aria-label="More actions"
-                      aria-haspopup="menu"
-                      aria-expanded={moreOpen}
-                      onclick={() => (moreOpen = !moreOpen)}
-                    >
-                      {@render actionIcon('more')}
-                    </button>
-                    {#if moreOpen}
-                      <div class="menu-list" role="menu">
-                        <button type="button" role="menuitem" onclick={() => { moreOpen = false; markUnread([selectedMessage.id]) }}>Mark as unread</button>
-                        <button type="button" role="menuitem" onclick={() => { moreOpen = false; openMoveDialog(openIds('folder')) }}>Move to folder</button>
-                        <button type="button" role="menuitem" onclick={() => { moreOpen = false; openSnooze(openIds('folder')) }}>Snooze</button>
-                        {#if isJunkView(openIds('folder'))}
-                          <button type="button" role="menuitem" onclick={() => { moreOpen = false; void reportJunk(openIds('folder'), false) }}>Not spam</button>
-                        {:else}
-                          <button type="button" role="menuitem" onclick={() => { moreOpen = false; void reportJunk(openIds('folder'), true) }}>Report spam</button>
-                        {/if}
-                        {#if jmapClient || isDemoMode}
-                          <button type="button" role="menuitem" onclick={() => { moreOpen = false; if (selectedMessage) openBlockDialog(selectedMessage, openIds('folder')) }}>Block sender</button>
-                        {/if}
-                        <button type="button" role="menuitem" onclick={() => { moreOpen = false; void exportSelectedEml() }}>Export EML</button>
-                      </div>
-                    {/if}
-                  </div>
+                  <ActionMenu label="More actions" items={openMessageActions(selectedMessage)} icon={actionIcon} closeOn={selectedMessage.id} />
                 </div>
               </div>
 
@@ -4357,7 +4364,7 @@
     <Dialog title="Move to" onclose={() => (mailDialog = null)}>
       <div class="choice-list">
         {#each moveTargets() as folder (folder.id)}
-          <button type="button" class="choice-row" onclick={() => { mailDialog = null; void moveTo(ids, folder.id) }}>
+          <button type="button" class="choice-row" onclick={() => { void moveTo(ids, folder.id); mailDialog = null }}>
             <span>{folderLabel(folder)}</span>
           </button>
         {/each}

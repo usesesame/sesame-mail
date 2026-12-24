@@ -1,5 +1,6 @@
 <script lang="ts" generics="T extends { id: string }">
   import type { Snippet } from 'svelte'
+  import { closeUp, dropIn, slideAway } from '../motion'
   import { nearEnd, visibleRange } from '../virtualList'
 
   const {
@@ -21,12 +22,15 @@
   } = $props()
 
   const GAP = 3
+  const GLIDE_MS = 250
   let viewport = $state<HTMLDivElement | null>(null)
   let scrollTop = $state(0)
   let height = $state(0)
   let pitch = $state(0)
   let askedAt = -1
   let lastKey = ''
+  let known = new Set<string>()
+  let glideUntil = 0
 
   const range = $derived(visibleRange({ scrollTop, viewport: height, pitch, count: items.length }))
   const shown = $derived(items.slice(range.start, range.end))
@@ -37,6 +41,25 @@
     viewport.scrollTop = index * pitch
     scrollTop = viewport.scrollTop
   }
+
+  function isNew(id: string): boolean {
+    if (resetKey !== lastKey || known.has(id)) return false
+    return items.findIndex((item) => item.id === id) < known.size
+  }
+
+  function hasLeft(id: string): boolean {
+    return resetKey === lastKey && !items.some((item) => item.id === id)
+  }
+
+  $effect.pre(() => {
+    void shown
+    if (resetKey !== lastKey) glideUntil = 0
+    else if (known.size && (items.length !== known.size || items.some((item) => !known.has(item.id)))) glideUntil = performance.now() + GLIDE_MS
+  })
+
+  $effect(() => {
+    known = new Set(items.map((item) => item.id))
+  })
 
   $effect(() => {
     if (resetKey === lastKey) return
@@ -96,7 +119,7 @@
       style:padding-bottom={`${range.after}px`}
     >
       {#each shown as item (item.id)}
-        <div data-row>{@render row(item)}</div>
+        <div data-row animate:closeUp={{ skip: () => performance.now() > glideUntil }} in:dropIn={{ skip: !isNew(item.id) }} out:slideAway={{ skip: !hasLeft(item.id) }}>{@render row(item)}</div>
       {/each}
     </div>
   {/if}

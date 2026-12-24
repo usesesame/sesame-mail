@@ -226,6 +226,33 @@ describe('attachment recovery', () => {
   const file = () => new File(['notes'], 'notes.txt', { type: 'text/plain' })
   const blob = { blobId: 'Gnotes', type: 'text/plain', size: 5 }
 
+  it('opens Send later from the keyboard and closes it on a press elsewhere', async () => {
+    const { manager } = managerWith(null)
+    const draft = manager.openNew({ subject: 'Friday' })
+    const view = render(Composer, {
+      props: { draft, manager, fromOptions: [], contacts: [], sendLater: true, sendLaterLimitSeconds: 86400 * 10 },
+    })
+    try {
+      const later = view.getByRole('button', { name: 'Send later' })
+      await fireEvent.keyDown(later, { key: 'ArrowDown' })
+      await waitFor(() => expect(document.activeElement?.textContent).toContain('Tomorrow morning'))
+      await fireEvent.keyDown(document.activeElement!, { key: 'End' })
+      expect(document.activeElement?.textContent).toContain('Pick a time')
+      await fireEvent.pointerDown(document.activeElement!)
+      expect(view.queryByRole('menu')).toBeTruthy()
+      await fireEvent.pointerDown(document.body)
+      expect(view.queryByRole('menu')).toBeNull()
+      expect(draft.state).toBe('open')
+      await fireEvent.click(later)
+      await fireEvent.keyDown(document.body, { key: 'Escape' })
+      expect(view.queryByRole('menu')).toBeNull()
+      expect(document.activeElement).toBe(later)
+    } finally {
+      view.unmount()
+      await manager.discard(draft.key)
+    }
+  })
+
   it('blocks an open schedule form during upload and restores keyboard focus after removal', async () => {
     const upload = deferred<typeof blob>()
     const { manager } = managerWith({ uploadBlob: () => upload.promise })

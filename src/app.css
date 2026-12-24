@@ -171,9 +171,23 @@ select:focus-visible {
   outline-offset: -2px;
 }
 
-.nav-item:active,
-.nav-item.active {
+.nav-item:active:not(.active) {
+  background: var(--control-hover);
+}
+
+.sidebar-nav {
+  position: relative;
+}
+
+.sidebar-nav > .segment-marker {
+  border-radius: var(--radius-lg);
   background: var(--mail-selected);
+  box-shadow: none;
+}
+
+.sidebar-nav .nav-item {
+  isolation: isolate;
+  z-index: 1;
 }
 
 .nav-item.active {
@@ -333,8 +347,14 @@ select:focus-visible {
   height: 18px;
 }
 
-.refresh-button.busy svg {
-  animation: refresh-turn 0.6s linear infinite;
+.refresh-icon {
+  display: grid;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .refresh-button.busy .refresh-icon {
+    opacity: 0.45;
+  }
 }
 
 .header-actions {
@@ -407,7 +427,11 @@ select:focus-visible {
   color: var(--mail-muted);
   background: transparent;
   line-height: 0;
-  transition: background-color 0.14s ease, color 0.14s ease;
+  transition: background-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
+}
+
+.icon-button:active {
+  transform: var(--control-press);
 }
 
 .icon-button:hover {
@@ -508,6 +532,7 @@ select:focus-visible {
 }
 
 .message-list {
+  animation: list-in 0.2s var(--ease-out);
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   min-height: 0;
@@ -517,6 +542,7 @@ select:focus-visible {
 }
 
 .message-window {
+  position: relative;
   transition-property: none;
   overflow-anchor: none;
   display: grid;
@@ -533,8 +559,16 @@ select:focus-visible {
   background: var(--control-hover);
 }
 
+.message-item {
+  transition: background-color 0.16s ease;
+}
+
+.selecting .message-item.checked {
+  background: var(--mail-selected);
+}
+
 @media (min-width: 861px) {
-  .message-item:has(.message-row.selected) {
+  .mail-layout:not(.selecting) .message-item:has(.message-row.selected) {
     background: var(--control-active-bg);
   }
 }
@@ -581,12 +615,19 @@ select:focus-visible {
   background: var(--mail-ink);
 }
 
-.row-check:checked::after {
+.row-check::after {
   content: '';
   width: 4px;
   height: 8px;
   border: solid var(--mail-item);
   border-width: 0 2px 2px 0;
+  opacity: 0;
+  transform: translateY(-1px) rotate(45deg) scale(0.3);
+  transition: opacity 0.2s var(--ease-out), transform 0.2s var(--ease-out);
+}
+
+.row-check:checked::after {
+  opacity: 1;
   transform: translateY(-1px) rotate(45deg);
 }
 
@@ -595,7 +636,7 @@ select:focus-visible {
     appearance: auto;
   }
 
-  .row-check:checked::after {
+  .row-check::after {
     content: none;
   }
 }
@@ -631,34 +672,115 @@ select:focus-visible {
 }
 
 .bulk-bar {
+  container-type: inline-size;
+  position: relative;
+  z-index: 5;
+  order: 1;
   display: flex;
-  flex-wrap: wrap;
+  flex: none;
   align-items: center;
-  justify-content: space-between;
-  gap: 2px var(--space-2);
   margin-top: var(--space-2);
-  padding: 2px;
-  border-radius: var(--radius-sm);
-  background: var(--mail-control);
+  padding: 5px;
+  border-radius: var(--radius-xl);
+  color: var(--on-accent);
+  background: var(--accent);
+  box-shadow: var(--shadow-btn);
 }
 
-.bulk-bar .toolbar {
-  flex: 1 0 100%;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 0;
+.bulk-all {
+  display: flex;
+  min-height: var(--control-h-md);
+  flex: none;
+  align-items: center;
+  gap: var(--space-2);
+  padding-inline: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+
+.bulk-all:focus-within:has(:focus-visible) {
+  outline: var(--focus-outline);
+  outline-color: var(--on-accent);
 }
 
 .bulk-count {
-  margin-left: var(--space-2);
-  color: var(--mail-ink);
   font-size: var(--type-2);
   font-weight: var(--weight-bold);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.bulk-all .row-check {
+  border-color: var(--gold);
+  background: var(--gold);
+  outline: none;
+}
+
+.bulk-all .row-check:checked::after {
+  border-color: var(--gold-mark-text);
+}
+
+.bulk-all .row-check:indeterminate::after {
+  width: 8px;
+  height: 2px;
+  border: 0;
+  opacity: 1;
+  transform: none;
+  border-radius: 1px;
+  background: var(--gold-mark-text);
+}
+
+.bulk-actions {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: var(--space-1);
+  border-left: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+}
+
+.bulk-actions .icon-button {
+  width: var(--control-h-md);
+  height: var(--control-h-md);
+  flex: 0 1 auto;
+  color: inherit;
+}
+
+.bulk-actions .icon-button svg {
+  width: 17px;
+  height: 17px;
+}
+
+.bulk-actions .icon-button:is(:hover, [aria-expanded='true']) {
+  color: inherit;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+
+.bulk-actions .icon-button:focus-visible {
+  outline-color: var(--on-accent);
+}
+
+@container (max-width: 330px) {
+  .bulk-word {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .bulk-actions .icon-button {
+    width: 32px;
+  }
 }
 
 .star-button.on {
   color: var(--gold-text);
+}
+
+.star-button.on svg {
+  animation: star-pop 0.32s var(--ease-out);
 }
 
 .more-menu {
@@ -672,6 +794,7 @@ select:focus-visible {
   right: 0;
   display: grid;
   width: 200px;
+  transform-origin: top right;
   gap: 2px;
   padding: 5px;
   border-radius: var(--radius-lg);
@@ -679,10 +802,29 @@ select:focus-visible {
   box-shadow: var(--shadow-pop);
 }
 
+.more-menu.up .menu-list {
+  top: auto;
+  bottom: calc(100% + 10px);
+  transform-origin: bottom right;
+}
+
+.reading-head .more-menu .icon-button[aria-expanded='true'] {
+  color: var(--mail-ink);
+  background: var(--button-secondary-hover-bg);
+}
+
+.menu-list > button svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--mail-muted);
+}
+
 .menu-list > button {
   display: flex;
-  min-height: 34px;
+  min-height: 36px;
   align-items: center;
+  gap: var(--space-3);
   border: 0;
   border-radius: var(--radius-sm);
   padding: var(--space-2) var(--space-3);
@@ -793,6 +935,7 @@ select:focus-visible {
 
 .message-row {
   display: grid;
+  transition: background-color 0.16s ease;
   width: 100%;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: 1.25em 1.25em 1.25em;
@@ -825,8 +968,12 @@ select:focus-visible {
 }
 
 @media (min-width: 861px) {
-  .message-row.selected {
+  .mail-layout:not(.selecting) .message-row.selected {
     background: var(--mail-selected);
+  }
+
+  .mail-layout.selecting .message-item:not(.checked) .message-row.selected {
+    background: var(--control-hover);
   }
 }
 
@@ -1606,8 +1753,13 @@ select:focus-visible {
   color: var(--text);
 }
 
+.mail-dialog[open] {
+  animation: dialog-in 0.22s var(--ease-out);
+}
+
 .mail-dialog::backdrop {
   background: var(--backdrop);
+  animation: fade-enter 0.16s ease;
 }
 
 .dialog-text {
@@ -1946,6 +2098,9 @@ select:focus-visible {
 
 .segment-marker[data-placed] {
   opacity: 1;
+}
+
+.segment-marker[data-moving] {
   transition: transform 0.22s var(--ease-out), width 0.22s var(--ease-out), height 0.22s var(--ease-out), opacity 0.12s ease;
 }
 
@@ -2258,7 +2413,6 @@ select:focus-visible {
   box-shadow: var(--shadow-toast);
   font-size: var(--type-2);
   pointer-events: auto;
-  animation: toast-in 0.22s var(--ease-out) both;
   overflow: hidden;
 }
 
@@ -2994,7 +3148,6 @@ select:focus-visible {
   border-radius: var(--radius-md);
   background: var(--mail-item);
   box-shadow: var(--shadow-pop);
-  animation: menu-in 0.14s var(--ease-out) both;
 }
 
 .later-menu button {
@@ -3191,8 +3344,20 @@ select:focus-visible {
   margin: var(--space-3) var(--space-2) 0;
 }
 
-@keyframes refresh-turn {
-  to { transform: rotate(1turn); }
+@keyframes star-pop {
+  40% { transform: scale(1.28) rotate(-10deg); }
+}
+
+@keyframes list-in {
+  from { opacity: 0; transform: translateY(6px); }
+}
+
+@keyframes dialog-in {
+  from { opacity: 0; transform: translateY(10px) scale(0.98); }
+}
+
+@keyframes pane-in {
+  from { opacity: 0; transform: translateX(24px); }
 }
 
 @keyframes toast-in {
@@ -3293,6 +3458,14 @@ select:focus-visible {
     padding-bottom: calc(var(--space-7) + var(--space-5) + env(safe-area-inset-bottom, 0px));
   }
 
+  .mail-layout.selecting .message-list {
+    padding-bottom: 0;
+  }
+
+  .bulk-bar {
+    margin-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
   .search-box kbd {
     display: none;
   }
@@ -3309,6 +3482,7 @@ select:focus-visible {
 
   .mail-layout.message-open .reading-pane {
     display: block;
+    animation: pane-in 0.24s var(--ease-out);
   }
 
   .reading-pane .back-button {
@@ -3463,19 +3637,18 @@ select:focus-visible {
 @media (prefers-reduced-motion: reduce) {
   .sidebar,
   .app-shell,
-  .segment-marker[data-placed],
+  .segment-marker[data-moving],
   .storage-seg,
   .nav-item .nav-chevron,
+  .row-check::after,
   .switch,
   .switch::after {
     transition: none;
   }
 
-  .toast,
   .composer,
   .settings-pane,
   .suggestions,
-  .later-menu,
   .format-toolbar,
   .nav-sub,
   .compose-dock.has-expanded::before {

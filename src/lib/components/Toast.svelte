@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { appear, vanish } from '../motion'
   import type { NoticeCenter } from '../notices.svelte'
 
   const { center }: { center: NoticeCenter } = $props()
@@ -39,6 +40,8 @@
         class:has-action={Boolean(center.notice.action)}
         class:fixed-time={center.notice.expiresAt !== undefined}
         data-toast
+        in:appear={{ y: 12, duration: 220 }}
+        out:vanish={{ y: 8, duration: center.notice ? 0 : 140 }}
         style={`--toast-ms: ${center.notice.durationMs}ms`}
         role="group"
         aria-label={center.notice.title}
@@ -68,7 +71,7 @@
     {/key}
   {/if}
   {#if center.error}
-    <div class="toast toast-error" role="alert">
+    <div class="toast toast-error" role="alert" in:appear={{ y: 12, duration: 220 }} out:vanish={{ y: 8, duration: 140 }}>
       <span class="toast-icon" aria-hidden="true">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="M12 8v5M12 16.5v.01" /></svg>
       </span>
