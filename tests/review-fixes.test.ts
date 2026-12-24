@@ -158,6 +158,7 @@ describe('account menu keys after a click', () => {
       links: buildAccountLinks('https://account.example.test'),
       theme: 'system' as ThemePreference,
       onThemeChange: () => {},
+      onOpenMail: () => {},
       onOpenSettings: () => {},
     }
   }
@@ -308,6 +309,7 @@ describe('second review fixes', () => {
         links: null,
         theme: 'system' as ThemePreference,
         onThemeChange: () => {},
+        onOpenMail: () => {},
         onOpenSettings: () => {},
       },
     })

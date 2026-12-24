@@ -673,6 +673,13 @@
     unlockForm?.focus()
   }
 
+  async function openMailFromMenu(): Promise<void> {
+    searchQuery = ''
+    openMailFolder(store.ids.inbox)
+    await tick()
+    viewHeadingEl?.focus()
+  }
+
   async function openSettingsFromMenu(): Promise<void> {
     openSettings()
     await tick()
@@ -2939,6 +2946,7 @@
       {placement}
       {compact}
       onThemeChange={setTheme}
+      onOpenMail={() => void openMailFromMenu()}
       onOpenSettings={() => void openSettingsFromMenu()}
       onSignOut={session ? signOut : undefined}
       onLockKey={unlockedPrivateKey ? () => void lockKey() : undefined}
