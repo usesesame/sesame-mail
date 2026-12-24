@@ -14,6 +14,7 @@
     placement?: 'up' | 'down'
     compact?: boolean
     onThemeChange: (theme: ThemePreference) => void
+    onOpenMail: () => void
     onOpenSettings: () => void
     onSignOut?: () => void
     onLockKey?: () => void
@@ -29,6 +30,7 @@
     placement = 'up',
     compact = false,
     onThemeChange,
+    onOpenMail,
     onOpenSettings,
     onSignOut,
     onLockKey,
@@ -92,6 +94,11 @@
     handleMenuItemKeydown(event, container, close)
   }
 
+  function chooseMail(): void {
+    close(false)
+    onOpenMail()
+  }
+
   function chooseSettings(): void {
     close(false)
     onOpenSettings()
@@ -145,9 +152,6 @@
       </div>
       <div class="account-separator"></div>
       <div id={menuId} class="account-items" role="menu" aria-label="Account">
-        <button type="button" role="menuitem" tabindex="-1" onclick={chooseSettings} onkeydown={itemKeydown}>
-          Settings
-        </button>
         {#if links}
           <a
             role="menuitem"
@@ -158,10 +162,16 @@
             onclick={() => close(true)}
             onkeydown={itemKeydown}
           >
-            Manage account
+            Account
           </a>
         {/if}
+        <button type="button" role="menuitem" tabindex="-1" aria-current="true" onclick={chooseMail} onkeydown={itemKeydown}>
+          Mail
+        </button>
         <div class="account-separator" role="separator"></div>
+        <button type="button" role="menuitem" tabindex="-1" onclick={chooseSettings} onkeydown={itemKeydown}>
+          Settings
+        </button>
         <div class="account-theme" role="group" aria-label="Theme">
           <span class="account-theme-label" aria-hidden="true">Theme</span>
           <div class="account-theme-options" use:slidingSelection={'.selected'}>
@@ -184,7 +194,6 @@
             {/each}
           </div>
         </div>
-        <div class="account-separator" role="separator"></div>
         {#if links}
           <a
             role="menuitem"
@@ -208,6 +217,7 @@
           </button>
         {/if}
         {#if onSignOut}
+          <div class="account-separator" role="separator"></div>
           <button type="button" role="menuitem" tabindex="-1" onclick={chooseSignOut} onkeydown={itemKeydown}>
             Sign out
           </button>
@@ -368,6 +378,11 @@
     font-size: var(--type-2);
     text-align: left;
     text-decoration: none;
+  }
+
+  .account-items > button[aria-current] {
+    color: var(--mail-ink);
+    background: var(--mail-selected);
   }
 
   .account-items > button:hover,

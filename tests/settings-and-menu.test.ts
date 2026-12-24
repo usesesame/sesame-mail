@@ -19,7 +19,7 @@ import {
 const links = buildAccountLinks('https://account.example.test')
 
 function menuProps(overrides: Record<string, unknown> = {}) {
-  const calls = { theme: [] as ThemePreference[], settings: 0, signOut: 0 }
+  const calls = { theme: [] as ThemePreference[], mail: 0, settings: 0, signOut: 0 }
   const props = {
     name: 'Mira Kalne',
     address: 'mira@mail.example.test',
@@ -28,6 +28,9 @@ function menuProps(overrides: Record<string, unknown> = {}) {
     theme: 'system' as ThemePreference,
     onThemeChange: (value: ThemePreference) => {
       calls.theme.push(value)
+    },
+    onOpenMail: () => {
+      calls.mail += 1
     },
     onOpenSettings: () => {
       calls.settings += 1
@@ -228,6 +231,20 @@ describe('account menu', () => {
     expect(screen.getByText(address)).toBeTruthy()
   })
 
+  it('names Account and Mail first and Sign out last, like the other products', async () => {
+    const names = () => screen.getAllByRole('menuitem').map((item) => item.textContent?.trim())
+    const { props } = menuProps({ onLockKey: () => undefined })
+    const view = render(AccountMenu, { props })
+    await fireEvent.click(screen.getByRole('button', { name: /Account menu/ }))
+    expect(names()).toEqual(['Account', 'Mail', 'Settings', 'Help', 'Lock mail', 'Sign out'])
+    expect(screen.getByRole('menuitem', { name: 'Mail' }).getAttribute('aria-current')).toBe('true')
+    expect(screen.getByRole('menuitem', { name: 'Account' }).getAttribute('aria-current')).toBeNull()
+    view.unmount()
+    render(AccountMenu, { props: { ...props, links: null } })
+    await fireEvent.click(screen.getByRole('button', { name: /Account menu/ }))
+    expect(names()).toEqual(['Mail', 'Settings', 'Lock mail', 'Sign out'])
+  })
+
   it('opens from the trigger and lists settings, account, theme, help and sign out', async () => {
     const { props } = menuProps()
     render(AccountMenu, { props })
@@ -237,10 +254,10 @@ describe('account menu', () => {
     expect(trigger.getAttribute('aria-expanded')).toBe('true')
     expect(screen.getByText('mira@mail.example.test')).toBeTruthy()
     expect(screen.getByText('2.1 GB of 15 GB used')).toBeTruthy()
-    const manage = screen.getByRole('menuitem', { name: 'Manage account' })
-    expect(manage.getAttribute('href')).toBe('https://account.example.test/account')
-    expect(manage.getAttribute('target')).toBe('_blank')
-    expect(manage.getAttribute('rel')).toContain('noopener')
+    const account = screen.getByRole('menuitem', { name: 'Account' })
+    expect(account.getAttribute('href')).toBe('https://account.example.test/account')
+    expect(account.getAttribute('target')).toBe('_blank')
+    expect(account.getAttribute('rel')).toContain('noopener')
     expect(screen.getByRole('menuitem', { name: 'Help' }).getAttribute('href')).toBe(
       'https://account.example.test/support',
     )
@@ -255,15 +272,15 @@ describe('account menu', () => {
     trigger.focus()
     await fireEvent.keyDown(trigger, { key: 'ArrowDown' })
     await tick()
-    const settings = screen.getByRole('menuitem', { name: 'Settings' })
-    expect(document.activeElement).toBe(settings)
-    await fireEvent.keyDown(settings, { key: 'ArrowDown' })
-    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Manage account' }))
+    const account = screen.getByRole('menuitem', { name: 'Account' })
+    expect(document.activeElement).toBe(account)
+    await fireEvent.keyDown(account, { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Mail' }))
     await fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'End' })
     expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Sign out' }))
     await fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'ArrowDown' })
-    expect(document.activeElement).toBe(settings)
-    await fireEvent.keyDown(settings, { key: 'Escape' })
+    expect(document.activeElement).toBe(account)
+    await fireEvent.keyDown(account, { key: 'Escape' })
     expect(screen.queryByRole('menu')).toBeNull()
     expect(document.activeElement).toBe(trigger)
   })
@@ -297,7 +314,7 @@ describe('account menu', () => {
     expect(screen.queryByRole('menuitem', { name: 'Unlock mail' })).toBeNull()
   })
 
-  it('runs settings, theme and sign out callbacks', async () => {
+  it('runs mail, settings, theme and sign out callbacks', async () => {
     const { props, calls } = menuProps()
     render(AccountMenu, { props })
     const trigger = screen.getByRole('button', { name: /Account menu/ })
@@ -305,6 +322,10 @@ describe('account menu', () => {
     await fireEvent.click(screen.getByRole('menuitemradio', { name: 'Dark' }))
     expect(calls.theme).toEqual(['dark'])
     expect(screen.getByRole('menu')).toBeTruthy()
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Mail' }))
+    expect(calls.mail).toBe(1)
+    expect(screen.queryByRole('menu')).toBeNull()
+    await fireEvent.click(trigger)
     await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }))
     expect(calls.settings).toBe(1)
     expect(screen.queryByRole('menu')).toBeNull()
@@ -317,7 +338,7 @@ describe('account menu', () => {
     const { props } = menuProps({ links: null, onSignOut: undefined, name: '' })
     render(AccountMenu, { props })
     await fireEvent.click(screen.getByRole('button', { name: 'Account menu for mira@mail.example.test' }))
-    expect(screen.queryByRole('menuitem', { name: 'Manage account' })).toBeNull()
+    expect(screen.queryByRole('menuitem', { name: 'Account' })).toBeNull()
     expect(screen.queryByRole('menuitem', { name: 'Help' })).toBeNull()
     expect(screen.queryByRole('menuitem', { name: 'Sign out' })).toBeNull()
   })
@@ -341,6 +362,37 @@ describe('mail app settings', () => {
     const packages = [...document.querySelectorAll('.message-subject')].map((item) => item.textContent)
     expect(packages).toEqual(['Order #4819 is out for delivery', 'Your lamp has shipped'])
     expect(screen.queryByText('Light', { selector: '.view-header *' })).toBeNull()
+  })
+
+  it('goes to the inbox from Mail in the account menu, wherever the person was', async () => {
+    const openMail = async () => {
+      const trigger = screen.getAllByRole('button', { name: /Account menu/ })[0]
+      trigger.focus()
+      await fireEvent.click(trigger)
+      await fireEvent.click(screen.getByRole('menuitem', { name: 'Mail' }))
+      await tick()
+    }
+    const heading = () => screen.getByRole('heading', { level: 1 })
+    render(App)
+    const rows = () => [...document.querySelectorAll('.message-subject')].map((item) => item.textContent)
+    const inbox = rows()
+    await openSettings()
+    expect(heading().textContent).toBe('Settings')
+    let shownOnFocus: string | null = null
+    heading().addEventListener('focus', () => (shownOnFocus = heading().textContent), { once: true })
+    await openMail()
+    expect(shownOnFocus).toBe('Inbox')
+    expect(heading().textContent).toBe('Inbox')
+    expect(document.activeElement).toBe(heading())
+    await fireEvent.input(screen.getByRole('searchbox'), { target: { value: 'lamp' } })
+    expect(rows()).not.toEqual(inbox)
+    await openSettings()
+    await openMail()
+    expect(heading().textContent).toBe('Inbox')
+    expect(rows()).toEqual(inbox)
+    await fireEvent.click(screen.getByRole('button', { name: 'Sent' }))
+    await openMail()
+    expect(heading().textContent).toBe('Inbox')
   })
 
   it('applies and remembers the theme chosen in Settings', async () => {
@@ -413,7 +465,7 @@ describe('mail app settings', () => {
     const trigger = screen.getAllByRole('button', { name: /Account menu/ })[0]
     await fireEvent.click(trigger)
     expect(screen.queryByRole('menuitem', { name: 'Sign out' })).toBeNull()
-    expect(screen.queryByRole('menuitem', { name: 'Manage account' })).toBeNull()
+    expect(screen.queryByRole('menuitem', { name: 'Account' })).toBeNull()
   })
 
   it('opens a message on its own screen and goes back to the list', async () => {
