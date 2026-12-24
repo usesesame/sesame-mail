@@ -38,7 +38,7 @@ describe('Sesame account sign-in scope', () => {
     const issued = ['openid', 'email', 'profile', 'offline_access', 'sesame:products']
     const requested = MAIL_OIDC_SCOPE.split(' ')
     expect(requested.every((scope) => issued.includes(scope))).toBe(true)
-    expect(requested).toEqual(['openid', 'email', 'profile'])
+    expect(requested).toEqual(['openid', 'email', 'profile', 'offline_access'])
   })
 })
 

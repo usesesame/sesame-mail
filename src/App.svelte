@@ -41,6 +41,7 @@
     buildAuthorizationRequest,
     buildEndSessionUrl,
     completeAuthorizationCallback,
+    renewAccess,
     discoverOidcEndpoints,
     MAIL_OIDC_SCOPE,
     type OidcConfig,
@@ -67,6 +68,7 @@
     type ThemePreference,
   } from './lib/preferences'
   import {
+    decryptBytes,
     formatFingerprint,
     generateLocalKeyPair,
     exportOpenKey,
@@ -77,11 +79,14 @@
   import { lockMessages, openSealedDraftMessage, revealSubject, sameEncryptedSource, readEncryptedMessage, type E2eeContext, type OpenedMessage } from './lib/e2ee'
   import { formatPinMark, parsePinMark, type PinMarks, type PinStoreState } from './lib/keyPins'
   import { KEY_NOT_PUBLISHED_MESSAGE, KeySession, MAILBOX_NOT_READY_MESSAGE, normalizeFingerprint, type PinCarryStore } from './lib/keySession'
-  import type { MimeBody } from './lib/mime'
+  import { parseMime, type MimeBody } from './lib/mime'
   import { FileVault } from './lib/fileVault'
   import { forgetDeviceKey, hasDeviceKey, openDeviceKey, saveDeviceKey } from './lib/deviceKey'
-  import { IdleLock } from './lib/idleLock'
-  import { OpenKeyStore } from './lib/openKey'
+  import { LiveTokens } from './lib/liveTokens'
+  import { OpenKeyStore, TAB_RETURN_MS, TAB_SEEN_EVERY_MS, type KeepKey } from './lib/openKey'
+  import { OpenTabs, type TabNews } from './lib/openTabs'
+  import { SvelteMap } from 'svelte/reactivity'
+  import { PREVIEW_MAX_BYTES, PreviewReader, previewSource, previewText, type OpenedPreview } from './lib/previews'
   import { backupMatches, openKeyBackup, sealKeyBackup, type KeyBackupState } from './lib/keyBackup'
   import KeyUnlock from './lib/components/KeyUnlock.svelte'
   import NewKeyForm from './lib/components/NewKeyForm.svelte'
@@ -90,7 +95,7 @@
   import { DEMO_CHANGED_ADDRESS, createDemoEncryption, createDemoPinApi, demoWkdLookup } from './lib/demoData'
   import { sanitizeEmailHtml } from './lib/sanitize'
   import { SessionGuard } from './lib/sessionGuard'
-  import { navigateTo } from './lib/navigate'
+  import { navigateTo, replaceWith } from './lib/navigate'
   import { MailSearchIndex, folderMatcher, messageMatches, parseQuery } from './lib/search'
   import { MailStore } from './lib/mailStore'
   import { MailWorkspace } from './lib/workspace'
@@ -181,6 +186,7 @@
   let claimError = $state('')
   let accountAddress = $state(isDemoMode ? DEMO_ACCOUNT_ADDRESS : '')
   let authBusy = $state(false)
+  let signedOut = $state(false)
   let authError = $state('')
 
   let activeView = $state<NavView>('folder')
@@ -276,6 +282,9 @@
   let newAliasNote = $state('')
   let newPasswordLabel = $state('')
   const openKeys = new OpenKeyStore()
+  let openTabs: OpenTabs | null = null
+  let liveTokens: LiveTokens | null = null
+  let finishingSignIn = false
   let unlockForm = $state<{ focus: () => void } | null>(null)
   let reopeningKey = $state(false)
   let replacingKey = $state(false)
@@ -461,6 +470,8 @@
 
   function clearDecrypted(): void {
     decryptedFiles.clear()
+    previewReader.clear()
+    openedPreviews.clear()
     store.patchAll((message) => lockMessages([message])[0])
     workspace.closeCache()
   }
@@ -485,10 +496,26 @@
   }
 
   async function lockKey(): Promise<void> {
+    openTabs?.tell('locked')
+    if (await lockThisTab()) notices.show('Mail locked.')
+  }
+
+  async function lockThisTab(): Promise<boolean> {
     void openKeys.clear()
-    if (!(await keySession.lock())) return
+    if (!(await keySession.lock())) return false
     showSecurityDetail = false
-    notices.show('Key locked.')
+    return true
+  }
+
+  function heardFromAnotherTab(news: TabNews): void {
+    if (news === 'locked') {
+      void lockThisTab()
+      return
+    }
+    if (!session && !finishingSignIn) return
+    rememberSignedOut()
+    signOutLive()
+    authBusy = false
   }
 
   const NEW_KEY_NOT_UNLOCKED_MESSAGE = "Your new key is ready but couldn't be unlocked here. Enter its passphrase to try again."
@@ -526,8 +553,8 @@
     preferencesStored = savePreferences(preferenceStorage, next)
   }
 
-  function sharedLock(): Pick<MailPreferences, 'lockWhenIdle'> {
-    return { lockWhenIdle: (preferenceStorage && preferencesStored ? loadPreferences(preferenceStorage) : preferences).lockWhenIdle }
+  function sharedLock(): Pick<MailPreferences, 'lockOnClose'> {
+    return { lockOnClose: (preferenceStorage && preferencesStored ? loadPreferences(preferenceStorage) : preferences).lockOnClose }
   }
 
   function updatePreferences(patch: Partial<MailPreferences>): void {
@@ -657,6 +684,12 @@
     await tick()
     messageList?.reveal(rowIndex())
     await focusAfterRender('.message-row[aria-current="true"]')
+  }
+
+  function clearSearch(): void {
+    searchQuery = ''
+    clearChecks()
+    searchInputEl?.focus()
   }
 
   function closeMessage(): void {
@@ -856,7 +889,7 @@
     if (!searching) return ''
     const notes: string[] = []
     if (!workspace.everyFolderLoaded()) notes.push('Older mail is still loading.')
-    if (searchOutcome?.unreadableBodies) notes.push(unlockedPrivateKey ? 'Encrypted mail is searched inside after you open it.' : 'Unlock your key to search inside encrypted mail.')
+    if (searchOutcome?.unreadableBodies) notes.push(unlockedPrivateKey ? 'Encrypted mail is searched inside after you open it.' : 'Unlock your mail to search inside encrypted mail.')
     return notes.join(' ')
   })
 
@@ -1130,25 +1163,54 @@
     }
   }
 
-  async function startLiveSignIn(): Promise<void> {
+  const SIGNED_OUT_ITEM = 'sesame-mail.signed-out'
+
+  function rememberSignedOut(): void {
+    signedOut = true
+    try {
+      window.sessionStorage.setItem(SIGNED_OUT_ITEM, '1')
+    } catch {
+      return
+    }
+  }
+
+  function wasSignedOut(): boolean {
+    try {
+      return window.sessionStorage.getItem(SIGNED_OUT_ITEM) !== null
+    } catch {
+      return true
+    }
+  }
+
+  function forgetSignedOut(): void {
+    signedOut = false
+    try {
+      window.sessionStorage.removeItem(SIGNED_OUT_ITEM)
+    } catch {
+      return
+    }
+  }
+
+  async function startLiveSignIn(go: (url: string) => void = navigateTo): Promise<void> {
     if (!isLiveConfigured) return
     authBusy = true
     authError = ''
+    forgetSignedOut()
     try {
       const cfg = oidcConfig()
       const endpoints = await discoverOidcEndpoints(cfg.issuer)
       const req = await buildAuthorizationRequest(cfg, window.sessionStorage, endpoints)
-      navigateTo(req.url)
+      go(req.url)
     } catch (err) {
       authError = err instanceof Error ? err.message : 'Unable to start sign-in.'
       authBusy = false
     }
   }
 
-  async function hydrateLiveWorkspace(activeSession: OidcSession): Promise<void> {
+  async function hydrateLiveWorkspace(tokens: LiveTokens): Promise<void> {
     const gen = guard.snapshot()
-    jmapClient = new JmapClient(runtime.jmapUrl, activeSession.accessToken)
-    accountApi = new MailAccountApi(runtime.accountApiUrl, activeSession.accessToken)
+    jmapClient = new JmapClient(runtime.jmapUrl, tokens)
+    accountApi = new MailAccountApi(runtime.accountApiUrl, tokens)
     let profile
     try {
       profile = await accountApi.getMailbox()
@@ -1230,7 +1292,8 @@
   }
 
   async function handleClaimMailbox(passphrase: string): Promise<boolean> {
-    if (!session || !accountApi) return false
+    const tokens = liveTokens
+    if (!session || !accountApi || !tokens) return false
     claimBusy = true
     claimError = ''
     const api = accountApi
@@ -1263,7 +1326,7 @@
         if (!guard.isCurrent(gen)) return false
         keyNotice = `Your mailbox is open, but your key isn't ready. Create it in Settings under Encryption. ${keyErr instanceof Error ? keyErr.message : ''}`.trim()
       }
-      await hydrateLiveWorkspace(session)
+      await hydrateLiveWorkspace(tokens)
       if (keyNotice) notices.showError(keyNotice)
       return true
     } catch (err) {
@@ -1284,6 +1347,7 @@
   }
 
   const SIGN_OUT_WAIT_MS = 1000
+  const REFRESH_TURN_MS = 600
 
   function signOut(): void {
     let endSessionUrl: string | null = null
@@ -1298,6 +1362,8 @@
     } catch {
       endSessionUrl = null
     }
+    rememberSignedOut()
+    openTabs?.tell('signed-out')
     const erased = signOutLive()
     if (!endSessionUrl) return
     const target = endSessionUrl
@@ -1326,6 +1392,8 @@
     prefsSaveChain = Promise.resolve()
     jmapClient = null
     accountApi = null
+    liveTokens?.close()
+    liveTokens = null
     session = null
     needsMailboxActivation = false
     accountAddress = ''
@@ -2203,8 +2271,8 @@
   }
 
   function keepOpenKey(key: OpenPGP.PrivateKey, account: string): void {
-    if (isDemoMode || locksWhenIdle() || keySession.key !== key) return
-    void openKeys.save(account, key.getFingerprint(), exportOpenKey(key))
+    if (isDemoMode || keySession.key !== key) return
+    void openKeys.save(account, key.getFingerprint(), exportOpenKey(key), keepsKeyIn())
   }
 
   async function keepLockedKey(account: string, armored: string, passphrase: string, gen: number): Promise<void> {
@@ -2220,7 +2288,7 @@
   const KEPT_KEY_CHANGED_MESSAGE = 'The kept key changed.'
 
   async function reopenKey(account: string): Promise<void> {
-    if (locksWhenIdle() || !keyPublished) {
+    if (!keyPublished) {
       void openKeys.clear()
       return
     }
@@ -2229,7 +2297,7 @@
     const untouched = (): boolean => guard.isCurrent(gen) && token === openKeys.token && keySession.phase === 'locked'
     reopeningKey = true
     try {
-      const armored = await openKeys.load(account, keyFingerprint)
+      const armored = await openKeys.load(account, keyFingerprint, keepsKeyIn())
       if (!armored || !untouched()) return
       const key = await importOpenKey(armored)
       if (!untouched()) return
@@ -2242,14 +2310,18 @@
     }
   }
 
-  function locksWhenIdle(): boolean {
-    return preferences.lockWhenIdle || (preferenceStorage !== null && loadPreferences(preferenceStorage).lockWhenIdle)
+  function locksOnClose(): boolean {
+    return preferences.lockOnClose || (preferenceStorage !== null && loadPreferences(preferenceStorage).lockOnClose)
   }
 
-  function setLockWhenIdle(on: boolean): void {
-    updatePreferences({ lockWhenIdle: on })
-    if (on) void openKeys.clear()
-    else if (unlockedPrivateKey) keepOpenKey(unlockedPrivateKey, keyAccount())
+  function keepsKeyIn(): KeepKey {
+    return locksOnClose() ? 'tab' : 'browser'
+  }
+
+  function setLockOnClose(on: boolean): void {
+    updatePreferences({ lockOnClose: on })
+    void openKeys.clear()
+    if (unlockedPrivateKey) keepOpenKey(unlockedPrivateKey, keyAccount())
   }
 
   function unlockProblem(err: unknown): string {
@@ -2327,6 +2399,34 @@
     return readEncryptedMessage(context, armored, message.from.email, ownAddresses(), () => e2eeContext?.gen === context.gen)
   }
 
+  const openedPreviews = new SvelteMap<string, OpenedPreview>()
+  const previewReader = new PreviewReader<MailMessage>(readPreview, (id, preview) => openedPreviews.set(id, preview))
+  let shownMessages = $state.raw<MailMessage[]>([])
+
+  async function readPreview(message: MailMessage): Promise<{ text: string; subject?: string } | null> {
+    const key = e2eeContext?.ownKey
+    if (!key) return null
+    const armored = message.pgpArmor ?? (message.pgpBlobId && jmapClient ? await jmapClient.downloadPreview(message.pgpBlobId, PREVIEW_MAX_BYTES) : null)
+    if (!armored || e2eeContext?.ownKey !== key) return null
+    try {
+      const body = parseMime((await decryptBytes(armored, key)).data)
+      return { text: previewText(body), subject: revealSubject({ subject: message.subject }, body.protectedSubject).subject }
+    } catch {
+      return null
+    }
+  }
+
+  function previewOf(message: MailMessage): { subject: string; preview: string } {
+    const opened = message.security.decrypted ? undefined : openedPreviews.get(message.id)
+    if (!opened || opened.source !== previewSource(message)) return message
+    return { subject: opened.subject ?? message.subject, preview: opened.text || message.preview }
+  }
+
+  $effect(() => {
+    const messages = shownMessages.filter((message) => message.id !== selectedMessage?.id)
+    if (e2eeContext && pinState !== 'loading') untrack(() => previewReader.want(messages))
+  })
+
   function openingProblem(err: unknown): string {
     const reason = err instanceof Error ? err.message : ''
     if (/no decryption key packets|session key decryption failed/i.test(reason)) return "This message was locked with a different key, so it can't open."
@@ -2361,7 +2461,7 @@
               bodyLoaded: true,
               textBody: body.text,
               htmlBody: body.html || undefined,
-              preview: body.text.slice(0, 120),
+              preview: previewText(body),
               decryptedAttachments: files.length ? files : undefined,
               security: {
                 encrypted: true,
@@ -2524,6 +2624,18 @@
     await loadScheduled()
   }
 
+  let refreshing = $state(false)
+
+  async function refreshByHand(): Promise<void> {
+    if (refreshing) return
+    refreshing = true
+    try {
+      await Promise.all([refreshLiveMessages(), new Promise((resolve) => setTimeout(resolve, REFRESH_TURN_MS))])
+    } finally {
+      refreshing = false
+    }
+  }
+
   async function loadScheduled(): Promise<void> {
     if (!jmapClient || !sendCaps.futureRelease || sessionExpired) return
     const client = jmapClient
@@ -2617,8 +2729,19 @@
       runShortcut(shortcut)
     }
     window.addEventListener('keydown', onKeyDown)
-    const idleLock = new IdleLock({ isActive: () => locksWhenIdle() && keySession.phase !== 'locked', onLock: () => void lockKey() })
-    const stopIdleLock = idleLock.start(window)
+    openTabs = new OpenTabs(heardFromAnotherTab)
+    let leftAt = 0
+    const markOpen = (): void => openKeys.stillOpen()
+    function onPageHide(): void {
+      leftAt = Date.now()
+      markOpen()
+    }
+    function onPageShow(event: PageTransitionEvent): void {
+      if (event.persisted && locksOnClose() && Math.abs(Date.now() - leftAt) > TAB_RETURN_MS) void lockThisTab()
+    }
+    const openMarker = setInterval(markOpen, TAB_SEEN_EVERY_MS)
+    window.addEventListener('pagehide', onPageHide)
+    window.addEventListener('pageshow', onPageShow)
     if (isDemoMode) {
       void refreshDeviceKey()
       void createDemoEncryption().then(async (demo) => {
@@ -2645,6 +2768,8 @@
 
     if (isLiveConfigured && window.location.pathname === '/callback') {
       authBusy = true
+      finishingSignIn = true
+      const gen = guard.snapshot()
       const params = new URLSearchParams(window.location.search)
       window.history.replaceState({}, '', '/')
       const cfg = oidcConfig()
@@ -2654,24 +2779,38 @@
           return completeAuthorizationCallback(cfg, params, fetch, window.sessionStorage, endpoints)
         })
         .then(async (activeSession) => {
-          await hydrateLiveWorkspace(activeSession)
-          session = activeSession
+          const endpoints = oidcEndpoints
+          if (!endpoints || !guard.isCurrent(gen)) return
+          const tokens = new LiveTokens(activeSession, (refreshToken) => renewAccess(cfg, endpoints, refreshToken))
+          liveTokens = tokens
+          await hydrateLiveWorkspace(tokens)
+          if (guard.isCurrent(gen)) session = activeSession
         })
         .catch((err: unknown) => {
+          if (!guard.isCurrent(gen)) return
+          liveTokens?.close()
+          liveTokens = null
           jmapClient = null
           accountApi = null
           session = null
           authError = err instanceof Error ? err.message : 'Sign-in failed.'
         })
         .finally(() => {
+          finishingSignIn = false
           authBusy = false
         })
+    } else if (isLiveConfigured) {
+      if (wasSignedOut()) signedOut = true
+      else void startLiveSignIn(replaceWith)
     }
 
     return () => {
       window.removeEventListener('beforeunload', onBeforeUnload)
       window.removeEventListener('keydown', onKeyDown)
-      stopIdleLock()
+      openTabs?.close()
+      window.removeEventListener('pagehide', onPageHide)
+      window.removeEventListener('pageshow', onPageShow)
+      clearInterval(openMarker)
       darkQuery?.removeEventListener('change', onSchemeChange)
       wideQuery?.removeEventListener('change', onWidthChange)
       document.removeEventListener('visibilitychange', onVisibility)
@@ -2701,25 +2840,23 @@
         <SesameMailMark size={44} />
         <h1>Sesame Mail</h1>
       </div>
-      <p class="auth-copy">Sign in with your Sesame account to open your mailbox, or create a new Sesame account.</p>
-      {#if authError}
-        <p class="form-error" role="alert">{authError}</p>
-      {/if}
-      <div class="auth-actions">
-        <button
-          type="button"
-          class="primary-button full-width"
-          disabled={authBusy}
-          onclick={() => void startLiveSignIn()}
-        >
-          {authBusy ? 'Signing in...' : 'Sign in with Sesame'}
-        </button>
-        {#if accountRegisterUrl}
-          <a class="secondary-button secondary-link full-width" href={accountRegisterUrl}>
-            Create Sesame account
-          </a>
+      {#if authBusy}
+        <p class="auth-copy auth-opening" role="status">Opening your mail...</p>
+      {:else}
+        {#if authError}
+          <p class="form-error" role="alert">{authError}</p>
+        {:else}
+          <p class="auth-copy">{signedOut ? "You're signed out." : 'Sign in to open your mailbox.'}</p>
         {/if}
-      </div>
+        <div class="auth-actions">
+          <button type="button" class="primary-button full-width" onclick={() => void startLiveSignIn()}>
+            {authError ? 'Try again' : 'Sign in'}
+          </button>
+          {#if accountRegisterUrl && !authError}
+            <a class="secondary-button secondary-link full-width" href={accountRegisterUrl}>Create an account</a>
+          {/if}
+        </div>
+      {/if}
     </div>
   </main>
 {:else if isLiveConfigured && session && needsMailboxActivation}
@@ -2806,7 +2943,13 @@
     />
   {/snippet}
 
-  {#snippet actionIcon(id: 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'starred' | 'move' | 'spam' | 'inbox' | 'snooze' | 'close' | 'replyAll' | 'forward' | 'more')}
+  {#snippet refreshButton()}
+    <button type="button" class="icon-button refresh-button" class:busy={refreshing} title="Refresh" aria-label="Refresh" aria-busy={refreshing} onclick={() => void refreshByHand()}>
+      {@render actionIcon('refresh')}
+    </button>
+  {/snippet}
+
+  {#snippet actionIcon(id: 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'starred' | 'move' | 'spam' | 'inbox' | 'snooze' | 'close' | 'replyAll' | 'forward' | 'more' | 'refresh')}
     <svg viewBox="0 0 24 24" fill={id === 'starred' ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       {#if id === 'archive' || id === 'trash' || id === 'inbox'}
         {@render folderIconPaths(id)}
@@ -2826,6 +2969,9 @@
         {@render folderIconPaths('junk')}
       {:else if id === 'snooze'}
         {@render folderIconPaths('snoozed')}
+      {:else if id === 'refresh'}
+        <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8.25" />
+        <path d="M21 3v5.25h-5.25" />
       {:else if id === 'close'}
         <path d="M18 6 6 18" />
         <path d="m6 6 12 12" />
@@ -2905,7 +3051,7 @@
 
     <aside class="sidebar" id="mail-sidebar" bind:this={sidebarEl}>
       <div class="brand">
-        <SesameMailMark size={28} />
+        <SesameMailMark size={32} />
         <span class="brand-wordmark">Sesame Mail</span>
         <button
           type="button"
@@ -3088,17 +3234,54 @@
     <main class="workspace" inert={navOpen}>
       <header class="view-header" class:narrow={activeView === 'settings'}>
         <h1 bind:this={viewHeadingEl} tabindex="-1">{searching && isMailView(activeView) ? 'Search' : viewTitle(activeView)}</h1>
+        {#if isMailView(activeView)}
+          <div class="search-tools">
+            <div class="search-box">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8" />
+                <path d="m21 21-4.3-4.3" />
+              </svg>
+              <input
+                bind:this={searchInputEl}
+                type="search"
+                bind:value={searchQuery}
+                oninput={clearChecks}
+                placeholder="Search mail"
+                aria-label="Search mail"
+                aria-keyshortcuts="/"
+                onfocus={() => (messageOpen = false)}
+              />
+              {#if searchQuery}
+                <button type="button" class="icon-button" aria-label="Clear search" onclick={clearSearch}>
+                  {@render actionIcon('close')}
+                </button>
+              {:else}
+                <kbd aria-hidden="true">/</kbd>
+              {/if}
+            </div>
+            {#if !sessionExpired}
+              {@render refreshButton()}
+            {/if}
+          </div>
+        {/if}
         <div class="header-actions">
+          {#if isMailView(activeView)}
+            <button type="button" class="primary-button mobile-compose" onclick={openCompose}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 20h9" />
+                <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+              </svg>
+              <span>Compose</span>
+            </button>
+          {/if}
           {#if folderScoped && currentFolder?.role === 'folder'}
             <button type="button" class="secondary-button" onclick={() => openFolderDialog('rename', currentFolder)}>Rename</button>
             <button type="button" class="secondary-button" onclick={() => openDeleteFolder(currentFolder)}>Delete folder</button>
           {/if}
           {#if session && sessionExpired}
             <button type="button" class="primary-button" onclick={() => void startLiveSignIn()}>Sign in</button>
-          {:else if session && activeView !== 'settings'}
-            <button type="button" class="secondary-button" onclick={() => void refreshLiveMessages()}>
-              Refresh
-            </button>
+          {:else if session && activeView === 'scheduled'}
+            {@render refreshButton()}
           {/if}
         </div>
       </header>
@@ -3113,21 +3296,6 @@
           aria-label="Messages"
         >
           <div class="list-panel">
-            <label class="search-box">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="11" cy="11" r="8" />
-                <path d="m21 21-4.3-4.3" />
-              </svg>
-              <input
-                bind:this={searchInputEl}
-                type="search"
-                bind:value={searchQuery}
-                oninput={clearChecks}
-                placeholder="Search mail"
-                aria-label="Search mail"
-              />
-              <kbd>/</kbd>
-            </label>
             {#if searchNote}
               <p class="search-note" role="status">{searchNote}</p>
             {/if}
@@ -3175,16 +3343,18 @@
               hasMore={folderHasMore}
               resetKey={`${activeView}:${currentFolderId}:${activeAliasId}:${searchQuery}`}
               onNearEnd={() => void workspace.loadMore(currentFolderId)}
+              onShown={(rows) => (shownMessages = rows.map((item) => item.row.latest))}
             >
               {#snippet row(item: ListRow)}
                 {@const msg = item.row.latest}
+                {@const line = previewOf(msg)}
                 {@const current = selectedMessage && item.row.ids.includes(selectedMessage.id)}
                 <div class="message-item">
                   <label class="row-selector">
                     <input
                       type="checkbox"
                       class="row-check"
-                      aria-label={`Select ${msg.subject || 'No subject'}`}
+                      aria-label={`Select ${line.subject || 'No subject'}`}
                       checked={checked.has(item.id)}
                       onclick={(event) => toggleCheck(item, event)}
                     />
@@ -3214,18 +3384,22 @@
                         <span class="row-star" aria-label="Starred">{@render actionIcon('starred')}</span>
                       {/if}
                       {#if item.row.unread > 0}
-                        <span class="unread-dot" aria-label="Unread"></span>
+                        <span class="unread-dot" role="img" aria-label="Unread"></span>
                       {/if}
                       <time class="message-time" datetime={msg.receivedAt} title={formatTime(msg.receivedAt, true)}>{formatTime(msg.receivedAt)}</time>
                     </div>
-                    <div class="message-subject">{msg.subject || 'No subject'}</div>
-                    <div class="message-preview">{msg.preview}</div>
+                    <div class="message-subject">{line.subject || 'No subject'}</div>
+                    <div class="message-preview">{line.preview}</div>
                   </button>
                 </div>
               {/snippet}
               {#snippet empty()}
                 <div class="empty-state">
-                  <p>{folderHasMore ? 'Loading mail.' : emptyText(activeView)}</p>
+                  {#if searching}
+                    <p aria-live="polite">No messages match your search.</p>
+                  {:else}
+                    <p>{folderHasMore ? 'Loading mail.' : emptyText(activeView)}</p>
+                  {/if}
                 </div>
               {/snippet}
             </MessageList>
@@ -3434,7 +3608,7 @@
                     <KeyUnlock
                       bind:this={unlockForm}
                       stored={passphraseIsEnough}
-                      note={preferences.lockWhenIdle ? 'Your mail locks again after 15 minutes without use.' : 'You do this once in this browser. Your mail then stays open until you sign out.'}
+                      note={`The copy we store is locked, so Sesame can't read it. ${preferences.lockOnClose ? 'Your mail stays open until you close Mail.' : "You won't be asked again in this browser until you sign out."}`}
                       onunlock={unlockKey}
                       hasLockedCopy={hasLockedCopy}
                       onsource={(file) => void chooseKeySource(file)}
@@ -3455,7 +3629,6 @@
                 <div class="inset-panel">
                   <div class="parser-head">
                     <strong>{localParsed.title}</strong>
-                    <span>Local parser</span>
                   </div>
                   <div class="parser-grid">
                     {#each localParsed.fields as field (field.label)}
@@ -3537,13 +3710,6 @@
             {/if}
           </article>
         </section>
-        <button type="button" class="primary-button compose-fab" onclick={openCompose}>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 20h9" />
-            <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
-          </svg>
-          <span>Compose</span>
-        </button>
       {:else if activeView === 'scheduled'}
         <section class="scheduled-view" aria-label="Scheduled mail">
           <div class="surface-list">
@@ -3853,10 +4019,10 @@
                   <div class="list-row">
                     <div>
                       <div class="row-title">Unlocked</div>
-                      <p class="row-note">{preferences.lockWhenIdle ? 'It locks after 15 minutes without use.' : 'Your mail stays open in this browser until you sign out.'}</p>
+                      <p class="row-note">{preferences.lockOnClose ? 'Your mail stays open until you close Mail.' : 'Your mail stays open in this browser until you sign out.'}</p>
                     </div>
                     <div class="row-actions">
-                      <button type="button" class="secondary-button" onclick={() => void lockKey()}>Lock key</button>
+                      <button type="button" class="secondary-button" onclick={() => void lockKey()}>Lock mail</button>
                     </div>
                   </div>
                   {#if pinState === 'error' || pinState === 'rollback' || pinState === 'unreadable'}
@@ -3888,12 +4054,12 @@
                     </div>
                   {/if}
                 {:else if findingKey}
-                  <div class="list-row"><p class="row-note" role="status">Opening your key...</p></div>
+                  <div class="list-row"><p class="row-note" role="status">Unlocking your mail...</p></div>
                 {:else if keyFingerprint}
                   <div class="list-row">
                     <div>
                       <div class="row-title">Locked</div>
-                      <p class="row-note">Unlock your key to read and send encrypted mail.</p>
+                      <p class="row-note">Unlock your mail to read what's in it and send encrypted mail.</p>
                     </div>
                   </div>
                   <KeyUnlock bind:this={unlockForm} stored={passphraseIsEnough} {hasLockedCopy} onunlock={unlockKey} onsource={(file) => void chooseKeySource(file)} />
@@ -3920,7 +4086,7 @@
                         {:else if unlockedPrivateKey}
                           Saves a locked copy of your key in your account that Sesame can't open. Without it, you need your key file after you sign out.
                         {:else}
-                          Off. Unlock your key to turn this on.
+                          Off. Unlock your mail to turn this on.
                         {/if}
                       </p>
                     </div>
@@ -3943,17 +4109,17 @@
                 {/if}
                 <div class="list-row">
                   <div>
-                    <div class="row-title" id="pref-lock">Lock after 15 minutes</div>
-                    <p class="row-note">Asks for your passphrase again after a break. Good for a shared computer.</p>
+                    <div class="row-title" id="pref-lock">Lock when I close Mail</div>
+                    <p class="row-note">Mail locks within 2 minutes of closing. Good for a shared computer.</p>
                   </div>
                   <button
                     type="button"
                     class="switch"
-                    class:on={preferences.lockWhenIdle}
+                    class:on={preferences.lockOnClose}
                     role="switch"
-                    aria-checked={preferences.lockWhenIdle}
+                    aria-checked={preferences.lockOnClose}
                     aria-labelledby="pref-lock"
-                    onclick={() => setLockWhenIdle(!preferences.lockWhenIdle)}
+                    onclick={() => setLockOnClose(!preferences.lockOnClose)}
                   ></button>
                 </div>
               </div>

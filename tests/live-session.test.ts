@@ -343,6 +343,9 @@ vi.mock('../src/lib/navigate', () => ({
   navigateTo: (url: string) => {
     navigation.urls.push(url)
   },
+  replaceWith: (url: string) => {
+    navigation.urls.push(url)
+  },
 }))
 
 describe('scheduled mail', () => {
@@ -491,12 +494,11 @@ describe('sign in', () => {
   it('asks the account server for its own client id and scopes when the build left the client id empty', async () => {
     vi.stubEnv('VITE_SESAME_OIDC_CLIENT_ID', '')
     render(App)
-    await fireEvent.click(await screen.findByRole('button', { name: 'Sign in with Sesame' }))
     await waitFor(() => expect(navigation.urls).toHaveLength(1))
     const target = new URL(navigation.urls[0])
     expect(`${target.origin}${target.pathname}`).toBe(`${ISSUER}/oauth/authorize`)
     expect(target.searchParams.get('client_id')).toBe('sesame-mail')
-    expect(target.searchParams.get('scope')).toBe('openid email profile')
+    expect(target.searchParams.get('scope')).toBe('openid email profile offline_access')
     expect(target.searchParams.get('redirect_uri')).toBe(`${window.location.origin}/callback`)
   })
 })
@@ -514,7 +516,7 @@ describe('sign out', () => {
   it('ends the account session through the end session address after clearing Mail', async () => {
     await signIn()
     await signOutFromMenu()
-    expect(screen.getByRole('button', { name: 'Sign in with Sesame' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy()
     await waitFor(() => expect(navigation.urls).toHaveLength(1))
     const target = new URL(navigation.urls[0])
     expect(`${target.origin}${target.pathname}`).toBe(`${ISSUER}/oauth/end_session`)
@@ -530,7 +532,7 @@ describe('sign out', () => {
     )
     await signIn()
     await signOutFromMenu()
-    expect(screen.getByRole('button', { name: 'Sign in with Sesame' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy()
     expect(navigation.urls).toEqual([])
   })
 

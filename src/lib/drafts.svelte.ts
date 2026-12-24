@@ -705,7 +705,7 @@ export class DraftManager {
       if (!context || !context.ownUsable) {
         draft.saveBlocked = true
         draft.saveState = 'error'
-        draft.error = context ? "Your key can't encrypt, so this draft can't be saved. Make a new key in Settings." : 'Unlock your key to save this draft.'
+        draft.error = context ? "Your key can't encrypt, so this draft can't be saved. Make a new key in Settings." : 'Unlock your mail to save this draft.'
         return
       }
       draft.sealed = true
