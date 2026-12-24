@@ -113,6 +113,23 @@ describe('live mailbox', () => {
     expect(await screen.findByRole('button', { name: `Turn off ${alias}` })).toBeTruthy()
   })
 
+  it.each([
+    ['true', { billing: true }, true],
+    ['false', { billing: false }, false],
+    ['missing', {}, false],
+    ['a word', { billing: 'true' }, false],
+  ])('links to billing only when the server says it is on, with %s', async (_, extra, shown) => {
+    server.route(`GET ${ACCOUNT_API}/v1/mail/mailbox`, () =>
+      json({ primaryAddress: ADDRESS, aliases: [], customDomains: [], planTier: 'free', quotaBytes: 15e9, usedBytes: 0, ...extra }),
+    )
+    await signIn()
+    await openSettings()
+    await fireEvent.click(screen.getByRole('button', { name: 'Account' }))
+    expect(screen.getByRole('link', { name: 'Password and passkeys' })).toBeTruthy()
+    expect(screen.getByRole('link', { name: 'Email notifications' })).toBeTruthy()
+    expect(Boolean(screen.queryByRole('link', { name: 'Plan and billing' }))).toBe(shown)
+  })
+
   it('shows existing domain records without offering setup or DNS instructions', async () => {
     const customDomains = [
       { id: 'a', domain: 'studio.example.test', status: 'verified' },

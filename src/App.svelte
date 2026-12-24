@@ -199,6 +199,7 @@
       : false,
   )
   let planTier = $state(isDemoMode ? 'free' : '')
+  let billingOn = $state(false)
   let quotaBytes = $state(isDemoMode ? 15_000_000_000 : 0)
   let usedBytes = $state(isDemoMode ? 2_140_000_000 : 0)
   let identityId = $state('')
@@ -1170,6 +1171,7 @@
       : []
     domains = Array.isArray(profile.customDomains) ? profile.customDomains : []
     planTier = typeof profile.planTier === 'string' ? profile.planTier : ''
+    billingOn = profile.billing === true
     quotaBytes = typeof profile.quotaBytes === 'number' ? profile.quotaBytes : 0
     usedBytes = typeof profile.usedBytes === 'number' ? profile.usedBytes : 0
     if (profile.pgpFingerprint) {
@@ -1360,6 +1362,7 @@
     newAppPasswordSecret = ''
     newAppPasswordLabel = ''
     planTier = ''
+    billingOn = false
     quotaBytes = 0
     usedBytes = 0
     activeView = 'folder'
@@ -4043,7 +4046,7 @@
               {#if accountLinks}
                 <h3 class="section-label">On your Sesame account</h3>
                 <div class="surface-list link-list">
-                  {#each [[accountLinks.security, 'Password and passkeys'], [accountLinks.sessions, 'Signed-in devices'], [accountLinks.plan, 'Plan and billing'], [accountLinks.notifications, 'Email notifications']] as [href, label] (label)}
+                  {#each [[accountLinks.security, 'Password and passkeys'], [accountLinks.sessions, 'Signed-in devices'], ...(billingOn ? [[accountLinks.plan, 'Plan and billing']] : []), [accountLinks.notifications, 'Email notifications']] as [href, label] (label)}
                     <a class="list-row" {href} target="_blank" rel="noopener noreferrer">
                       <span class="row-title">{label}</span>
                       <svg class="external-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

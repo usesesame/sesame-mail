@@ -54,6 +54,7 @@ export interface MailboxProfileResponse {
   primaryAddress: string
   mailShard: string
   planTier: string
+  billing?: boolean
   emailVerified: boolean
   pgpFingerprint?: string
   quotaBytes: number
