@@ -212,10 +212,10 @@ describe('pictures in a message', () => {
   })
 
   it('gives a description the plain look of Mail, with room for its text', () => {
-    const { root } = show('<style>.logo{width:28px;height:28px;overflow:hidden} img{display:none;color:#123456}</style><p style="font-size:0px;line-height:0"><img class="logo" src="https://images.example.test/a.png" alt="Service resumes on Monday" width="28" style="max-height:28px;color:#123456"></p>')
+    const { root } = show('<style>.logo{width:28px;height:28px;overflow:hidden;font-size:0px;line-height:0} img{display:none;color:#123456}</style><p style="font-size:0px;line-height:0"><img class="logo" src="https://images.example.test/a.png" alt="Service resumes on Monday" width="28" style="max-height:28px;color:#123456"></p>')
     const text = root.querySelector<HTMLElement>('img-text')!
-    const { display, width, height, fontSize, color } = getComputedStyle(text)
-    expect([text.textContent, text.getAttribute('style'), display, width, height, fontSize]).toEqual(['Service resumes on Monday', null, 'inline', 'auto', 'auto', '14px'])
+    const { display, width, height, fontSize, lineHeight, color } = getComputedStyle(text)
+    expect([text.textContent, text.getAttribute('style'), display, width, height, fontSize, lineHeight]).toEqual(['Service resumes on Monday', null, 'inline', 'auto', 'auto', '14px', '19.6px'])
     expect(color).not.toBe('rgb(18, 52, 86)')
   })
 

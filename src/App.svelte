@@ -2830,7 +2830,8 @@
         return
       }
       if (!session && !isDemoMode) return
-      const target = event.target instanceof Element ? event.target : document.activeElement
+      const [origin] = event.composedPath()
+      const target = origin instanceof Element ? origin : document.activeElement
       const shortcut = shortcutFor(
         { key: event.key, ctrlKey: event.ctrlKey, metaKey: event.metaKey, altKey: event.altKey, target, isComposing: event.isComposing, defaultPrevented: event.defaultPrevented },
         mailDialog !== null || navOpen || activeView === 'settings',

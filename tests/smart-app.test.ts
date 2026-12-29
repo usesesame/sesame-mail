@@ -240,6 +240,15 @@ describe('links in a message', () => {
     expect(middle).toBe(false)
     expect(screen.getByRole('dialog', { name: 'Check this link' })).toBeTruthy()
   })
+
+  it('leaves Enter on a link to the link, and keeps the shortcuts of Mail elsewhere', async () => {
+    server.messages = [html('m-links', 1, '<p><a href="https://harbor-bank.example.test/help">Help</a></p>')]
+    render(App)
+    await open('m-links')
+    const press = (target: Element, key: string) => fireEvent.keyDown(target, { key, composed: true })
+    expect(await press(messageRoot()!.querySelector('a')!, 'Enter')).toBe(true)
+    expect(await press(messageRoot()!.querySelector('p')!, 'Enter')).toBe(false)
+  })
 })
 
 describe('remote images', () => {
