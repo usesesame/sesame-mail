@@ -970,11 +970,10 @@
     })),
   )
 
-  const selectedMessage = $derived.by(() => {
-    const open = selectedId ? messages.find((m) => m.id === selectedId) : undefined
-    const listed = open && listRows.some(({ row }) => row.ids.includes(open.id) || (open.threadId && row.latest.threadId === open.threadId))
-    return listed ? open : (listRows[0]?.row.latest ?? null)
-  })
+  const listedIds = $derived(new Set(listRows.flatMap(({ row }) => row.ids)))
+  const selectedMessage = $derived(
+    (listedIds.has(selectedId) && messages.find((m) => m.id === selectedId)) || (listRows[0]?.row.latest ?? null),
+  )
 
   const readingId = $derived(selectedMessage?.id)
   let readingPane = $state<HTMLElement>()
@@ -996,7 +995,7 @@
     const thread = selectedMessage?.threadId
     if (!thread) return []
     return messages
-      .filter((message) => message.threadId === thread && message.mailbox !== 'drafts' && !hiddenFolder(message))
+      .filter((message) => message.threadId === thread && listedIds.has(message.id) && message.mailbox !== 'drafts' && !hiddenFolder(message))
       .sort((a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt) || (a.id < b.id ? -1 : 1))
   })
 

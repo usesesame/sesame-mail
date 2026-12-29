@@ -474,6 +474,51 @@ describe('mail filter', () => {
     expect(boxesOf('seen')).toEqual(['mb-in'])
   })
 
+  it('deletes and stars the shown result, never a hidden message of the same conversation', async () => {
+    const same = { threadId: 'plan' }
+    server.messages = [
+      mail('i1', 'mb-in', 1),
+      mail('hidden', 'mb-trash', 3, same),
+      mail('shown', 'mb-trash', 2, { ...same, keywords: { $seen: true, $flagged: true } }),
+    ]
+    await signIn('i1')
+    await fireEvent.click(within(nav()).getByRole('button', { name: /^Trash/ }))
+    await waitFor(() => expect(listed()).toEqual(['hidden']))
+    await fireEvent.click(within(nav()).getByRole('button', { name: /^Inbox/ }))
+    await waitFor(() => expect(listed()).toEqual(['i1']))
+    await fireEvent.input(screen.getByRole('searchbox', { name: 'Search mail' }), { target: { value: 'in:trash' } })
+    await waitFor(() => expect(listed()).toEqual(['hidden', 'shown']))
+    await fireEvent.click(row('hidden')!)
+    await filterBy(/Starred/)
+    expect(listed()).toEqual(['shown'])
+    expect(pane().querySelector('h2')?.textContent).toBe('Subject shown')
+    await fireEvent.keyDown(document.body, { key: 's' })
+    await waitFor(() => expect(keywordsOf('shown')).toEqual(['$seen']))
+    expect(keywordsOf('hidden')).toEqual(['$seen'])
+    await fireEvent.keyDown(document.body, { key: 'Delete' })
+    await fireEvent.click(within(await screen.findByRole('dialog', { name: 'Delete forever' })).getByRole('button', { name: 'Delete forever' }))
+    await waitFor(() => expect(server.messages.map((item) => item.id)).toEqual(['i1', 'hidden']))
+  })
+
+  it('keeps to the results when a search is narrowed or an opened result is binned', async () => {
+    const same = { threadId: 'plan' }
+    server.messages = [mail('one', 'mb-in', 3, same), mail('two', 'mb-in', 2, same)]
+    await signIn('one')
+    const search = screen.getByRole('searchbox', { name: 'Search mail' })
+    await fireEvent.input(search, { target: { value: 'from:lena' } })
+    await waitFor(() => expect(listed()).toEqual(['one', 'two']))
+    await fireEvent.click(row('one')!)
+    expect(within(pane()).getByRole('list', { name: 'Conversation' }).children).toHaveLength(2)
+    await fireEvent.input(search, { target: { value: 'subject:two' } })
+    await waitFor(() => expect(listed()).toEqual(['two']))
+    expect(pane().querySelector('h2')?.textContent).toBe('Subject two')
+    expect(within(pane()).queryByRole('list', { name: 'Conversation' })).toBeNull()
+    await fireEvent.click(row('two')!)
+    await fireEvent.keyDown(document.body, { key: 'Delete' })
+    await waitFor(() => expect(boxesOf('two')).toEqual(['mb-trash']))
+    expect(boxesOf('one')).toEqual(['mb-in'])
+  })
+
   it('shows all mail again after a change of folder', async () => {
     await signIn('read')
     await filterBy(/Starred/)
