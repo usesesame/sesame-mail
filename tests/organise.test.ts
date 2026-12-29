@@ -42,6 +42,7 @@ describe('mail with files', () => {
     expect(hasFiles(message('m2', { hasAttachment: true }))).toBe(true)
     expect(hasFiles(message('m3', { attachments: [{ name: 'logo.png', size: 12, contentId: 'logo' }] }))).toBe(false)
     expect(hasFiles(message('m4'))).toBe(false)
+    expect(hasFiles(message('m6', { decryptedAttachments: [{ id: 'm6:0', name: 'lease.pdf', type: 'application/pdf', size: 12, contentId: 'lease' }] }))).toBe(true)
     expect(conversationRows([message('m5', { attachments: [file] })], 'in', { trash: '', junk: '' })[0].hasAttachment).toBe(true)
   })
 })

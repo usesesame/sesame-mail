@@ -130,7 +130,8 @@ function timeOf(message: MailMessage): number {
 }
 
 export function hasFiles(message: MailMessage): boolean {
-  return Boolean(message.hasAttachment || message.attachments?.some((file) => !file.contentId) || message.decryptedAttachments?.some((file) => !file.contentId))
+  const files = [...(message.attachments ?? []), ...(message.decryptedAttachments ?? [])]
+  return Boolean(message.hasAttachment) || files.some((file) => !file.contentId || (file.type && !file.type.startsWith('image/')))
 }
 
 export function conversationRows(

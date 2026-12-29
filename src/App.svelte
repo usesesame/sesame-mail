@@ -971,11 +971,9 @@
   )
 
   const selectedMessage = $derived.by(() => {
-    const listed = filteredMessages.find((m) => m.id === selectedId)
-    if (listed) return listed
-    const member = selectedId ? messages.find((m) => m.id === selectedId) : undefined
-    if (member?.threadId && listRows.some((item) => item.row.latest.threadId === member.threadId)) return member
-    return listRows[0]?.row.latest ?? null
+    const open = selectedId ? messages.find((m) => m.id === selectedId) : undefined
+    const listed = open && listRows.some(({ row }) => row.ids.includes(open.id) || (open.threadId && row.latest.threadId === open.threadId))
+    return listed ? open : (listRows[0]?.row.latest ?? null)
   })
 
   const readingId = $derived(selectedMessage?.id)
@@ -1628,15 +1626,12 @@
   }
 
   function chooseFilter(next: MailFilter): void {
-    const open = viewRows.find(({ row }) => selectedMessage && row.ids.includes(selectedMessage.id))
     clearChecks()
-    if (!open || !passesFilter(open.row, next)) {
-      const match = viewRows.find(({ row }) => passesFilter(row, next))?.row.latest
-      selectedId = match?.id ?? ''
-      if (match && !match.bodyLoaded) void workspace.loadBodies([match.id])
-    }
     listedInFilter = new Set()
     mailFilter = next
+    const shown = selectedMessage
+    selectedId = shown?.id ?? ''
+    if (shown && !shown.bodyLoaded) void workspace.loadBodies([shown.id])
   }
 
   function showEverything(): void {
@@ -3459,7 +3454,7 @@
       {#if isMailView(activeView)}
         <section
           class="mail-layout"
-          class:message-open={messageOpen && selectedMessage}
+          class:message-open={messageOpen && selectedMessage && !selecting}
           class:dragging={listDragging}
           class:selecting
           aria-label="Messages"
