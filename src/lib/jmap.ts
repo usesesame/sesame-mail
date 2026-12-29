@@ -158,6 +158,9 @@ function submissionAdvice(type: string, description: unknown): string | null {
   const paused = 'Outbound mail is temporarily paused for this mailbox'
   const review = 'Sending paused. Ask for a review in Help.'
   if (type === 'forbiddenMailFrom' && description === `Server rejected MAIL-FROM: 550 5.7.1 ${paused}`) return review
+  if (type === 'forbiddenToSend' && description === 'Server rejected DATA: 451 4.7.1 Sending outside Sesame is paused for everyone. Try again later.') {
+    return 'Sending outside Sesame is paused for everyone right now. Your message is not sent. Try again later.'
+  }
   const prefix = 'Server rejected DATA: 550 5.7.1 '
   if (type !== 'forbiddenToSend' || !description.startsWith(prefix)) return null
   const reason = description.slice(prefix.length)
@@ -169,6 +172,8 @@ function submissionAdvice(type: string, description: unknown): string | null {
   if (limit) return `Your limit is ${limit[1]} external ${limit[1] === '1' ? 'recipient' : 'recipients'} in ${limit[2]}. Try later or ask for more in Help.`
   const burst = /^Sending paused\. This message exceeds the limit of ([1-9]\d{0,9}) external recipients in 60 minutes\. Contact Support for review\.$/.exec(reason)
   if (burst) return `Sending paused. This message exceeded ${burst[1]} external recipients in 60 minutes. Ask for a review in Help.`
+  const large = /^Sending paused\. A message to more than ([1-9]\d{0,9}) external recipients pauses sending\. Contact Support for review\.$/.exec(reason)
+  if (large) return `Sending paused. A message to more than ${large[1]} external recipients pauses sending. Ask for a review in Help.`
   return null
 }
 
