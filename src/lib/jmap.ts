@@ -158,6 +158,9 @@ function submissionAdvice(type: string, description: unknown): string | null {
   const paused = 'Outbound mail is temporarily paused for this mailbox'
   const review = 'Sending paused. Ask for a review in Help.'
   if (type === 'forbiddenMailFrom' && description === `Server rejected MAIL-FROM: 550 5.7.1 ${paused}`) return review
+  if (type === 'forbiddenToSend' && description === 'Server rejected DATA: 451 4.7.1 Sending outside Sesame is paused for everyone. Try again later.') {
+    return 'Sending outside Sesame is paused for everyone right now. Your message is not sent. Try again later.'
+  }
   const prefix = 'Server rejected DATA: 550 5.7.1 '
   if (type !== 'forbiddenToSend' || !description.startsWith(prefix)) return null
   const reason = description.slice(prefix.length)

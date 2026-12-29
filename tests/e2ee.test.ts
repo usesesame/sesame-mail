@@ -3424,7 +3424,9 @@ describe.each(['plain', 'encrypted'])('%s submission result', (mode) => {
     ['Sending paused. This message exceeds the limit of 30 external recipients in 60 minutes. Contact Support for review.', 'Sending paused'],
     ['Verify your email address in Account before sending outside Sesame.', 'Verify your email'],
     ['Limit of 50 external recipients in 24 hours. Visit an unknown site.', 'The message was not sent.'],
-  ])('handles a refused submission %# with %s', async (reason, expected, stage = 'DATA') => {
+    ['Sending outside Sesame is paused for everyone. Try again later.', 'paused for everyone right now', 'DATA', '451 4.7.1'],
+    ['Sending outside Sesame is paused for everyone. Visit an unknown site.', 'The message was not sent.', 'DATA', '451 4.7.1'],
+  ])('handles a refused submission %# with %s', async (reason, expected, stage = 'DATA', code = '550 5.7.1') => {
     const { client } = fakeEngine({
       api: (methods) => defaultApi(methods).map((response) => {
         const [name, , tag] = response as Call
@@ -3432,7 +3434,7 @@ describe.each(['plain', 'encrypted'])('%s submission result', (mode) => {
         const key = mode === 'plain' ? 'sub0' : 'sm'
         const refusal = stage === 'MAIL-FROM'
           ? { type: 'forbiddenMailFrom', description: `Server rejected MAIL-FROM: 550 5.7.1 ${reason}` }
-          : { type: 'forbiddenToSend', description: `Server rejected DATA: 550 5.7.1 ${reason}` }
+          : { type: 'forbiddenToSend', description: `Server rejected DATA: ${code} ${reason}` }
         return [name, { notCreated: { [key]: refusal } }, tag]
       }),
     })
