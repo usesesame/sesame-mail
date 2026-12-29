@@ -17,7 +17,7 @@
     html { display: block; }
     body { display: block; margin: 0; }
     img { max-width: 100%; object-fit: contain; }
-    img-text { font-size: 14px; line-height: 1.4; }
+    img-text { font-size: 14px !important; line-height: 1.4 !important; }
     pre { white-space: pre-wrap; }
     a { color: var(--accent-link); text-underline-offset: 2px; }
     p { margin: 0 0 1em; }

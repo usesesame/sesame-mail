@@ -219,6 +219,19 @@ describe('pictures in a message', () => {
     expect(color).not.toBe('rgb(18, 52, 86)')
   })
 
+  it('keeps a description readable when a banner takes the size from everything inside it', () => {
+    const { root, rerender } = show('<style>.banner,.banner *{font-size:0;line-height:0}</style><table><tr><td class="banner"><a href="https://rail.example.test/time"><img src="https://images.example.test/time.png" alt="Board by 16:30"></a></td></tr></table>')
+    const size = () => {
+      const { fontSize, lineHeight } = getComputedStyle(root.querySelector('a img-text')!)
+      return [root.querySelector('a')!.textContent, fontSize, lineHeight]
+    }
+    expect(size()).toEqual(['Board by 16:30', '14px', '19.6px'])
+    void rerender({ showImages: true })
+    flushSync()
+    root.querySelector('img')!.dispatchEvent(new Event('error'))
+    expect(size()).toEqual(['Board by 16:30', '14px', '19.6px'])
+  })
+
   it.each([
     ['the hidden mark', 'hidden'], ['no display', 'style="display:none"'], ['no width', 'width="0"'], ['no height', 'height="0px"'], ['a style without height', 'style="height:0"'], ['a style without room', 'style="max-height:0;overflow:hidden"'],
   ])('leaves out the description of a picture with %s', (_name, attributes) => {
