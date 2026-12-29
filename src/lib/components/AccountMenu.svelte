@@ -381,7 +381,8 @@
   .account-items > a:hover,
   .account-items > button:focus-visible,
   .account-items > a:focus-visible {
-    outline: none;
+    outline: .125rem solid transparent;
+    outline-offset: -.125rem;
     background: var(--frame-hover);
   }
 

@@ -128,6 +128,27 @@ describe('rules the server acts on', () => {
     await waitFor(() => expect(server.rules).toHaveLength(0))
   })
 
+  it('saves the comparison and the action that are shown', async () => {
+    server.messages = [mail('m1', 'mb-in', 1)]
+    server.scripts = [{ id: 'sc-managed', name: 'managed', isActive: true }]
+    await signIn('m1')
+    await openRules()
+    for (const [match, action, saved] of [['is', 'Star', { $flagged: true }], ['contains', 'Mark as read', { $seen: true }]] as const) {
+      const filter = screen.getByRole('form', { name: 'New filter' })
+      await pick(within(filter).getByRole('button', { name: 'How to match' }), match)
+      await pick(within(filter).getByRole('button', { name: 'Then' }), action)
+      await fireEvent.input(within(filter).getByLabelText('Text to match'), { target: { value: `kai-${match}@example.test` } })
+      const before = server.rules.length
+      await fireEvent.click(within(filter).getByRole('button', { name: 'Add filter' }))
+      await waitFor(() => expect(server.rules).toHaveLength(before + 1))
+      const rule = server.rules.at(-1) as { actions: Record<string, unknown> }
+      expect(rule.actions.addKeywords).toEqual(saved)
+      expect(JSON.stringify(rule)).toContain(`"operator":"${match}"`)
+      expect(rule.actions.moveTo).toBeUndefined()
+      await screen.findByText(`From ${match} kai-${match}@example.test`)
+    }
+  })
+
   it('asks before replacing filters another app made active', async () => {
     server.messages = [mail('m1', 'mb-in', 1)]
     server.scripts = [{ id: 'sc-1', name: 'Desk filters', isActive: true }]

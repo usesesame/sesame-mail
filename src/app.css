@@ -962,7 +962,8 @@ select:focus-visible {
 
 .menu-list > button:hover,
 .menu-list > button:focus-visible {
-  outline: none;
+  outline: .125rem solid transparent;
+  outline-offset: -.125rem;
   background: var(--control-hover);
 }
 
@@ -1864,7 +1865,7 @@ textarea:not(.editor):hover:not(:focus) {
 
 input:not([type='checkbox'], [type='radio'], .search-box input, .chip-input input, .subject-field input):focus,
 textarea:not(.editor):focus {
-  outline: none;
+  outline: .125rem solid transparent;
   background: var(--field-focus);
   box-shadow: var(--well-focus);
 }
@@ -2875,8 +2876,12 @@ textarea::placeholder {
 }
 
 .select-menu button:is(:hover, :focus) {
-  outline: none;
   background: var(--control-hover);
+}
+
+.select-menu button:focus {
+  outline: .125rem solid transparent;
+  outline-offset: -.125rem;
 }
 
 .select-menu button:focus-visible {

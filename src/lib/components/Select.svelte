@@ -31,13 +31,13 @@
     if (returnFocus) trigger?.focus({ preventScroll: true })
   }
 
-  async function show(index: number): Promise<void> {
+  async function show(): Promise<void> {
     const { top, bottom } = trigger!.getBoundingClientRect()
     const below = window.innerHeight - bottom
     above = below < Math.min(320, window.innerHeight * 0.4) + 8 && top > below
     open = true
     await tick()
-    menuItemsIn(container).at(index)?.focus()
+    menuItemsIn(container).at(Math.max(0, selected))?.focus()
   }
 
   function outside(event: Event): void {
@@ -53,7 +53,7 @@
   function pick(next: Value): void {
     window.addEventListener('click', dropSecondClick, { capture: true, once: true })
     close(true)
-    if (next !== value) onpick(next)
+    if (next !== value || kind === 'filter') onpick(next)
   }
 </script>
 
@@ -69,8 +69,8 @@
     aria-describedby={id}
     aria-haspopup="menu"
     aria-expanded={open}
-    onclick={() => (open ? close(true) : void show(Math.max(0, selected)))}
-    onkeydown={(event) => handleMenuTriggerKeydown(event, (index) => void show(index))}
+    onclick={() => (open ? close(true) : void show())}
+    onkeydown={(event) => handleMenuTriggerKeydown(event, () => void show())}
   >
     <span {id}>{options[selected]?.label ?? value}</span>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>

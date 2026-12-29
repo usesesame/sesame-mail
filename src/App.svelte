@@ -106,7 +106,7 @@
   import { MailActions, WakeTimer, type MoveResult } from './lib/actions'
   import { MailNotifier, browserNotifyDeps } from './lib/notify'
   import { MAX_BLOCKED_SENDERS, blockedNotice, cleanBlockEntry } from './lib/serverSettings'
-  import { MAX_FOLDER_NAME, conversationRows, isTypingTarget, passesFilter, rangeIds, replyAllRecipients, shortcutFor, snoozeChoices, wakeTime, type ConversationRow, type MailFilter, type Shortcut } from './lib/organise'
+  import { MAX_FOLDER_NAME, conversationRows, hasFiles, isTypingTarget, passesFilter, rangeIds, replyAllRecipients, shortcutFor, snoozeChoices, wakeTime, type ConversationRow, type MailFilter, type Shortcut } from './lib/organise'
   import Dialog from './lib/components/Dialog.svelte'
   import type {
     FolderRole,
@@ -279,7 +279,7 @@
   let checked = $state.raw<Set<string>>(new Set())
   let selectMode = $state(false)
   let mailFilter = $state<MailFilter>('all')
-  let openedInFilter = $state.raw<string[]>([])
+  let listedInFilter = $state.raw(new Set<string>())
   let checkAnchor = ''
   let mailDialog = $state<MailDialog | null>(null)
   let aliases = $state<MailAlias[]>(isDemoMode ? createDemoAliases() : [])
@@ -936,7 +936,7 @@
       count: 1,
       unread: message.unread ? 1 : 0,
       flagged: message.keywords?.includes('$flagged') ?? false,
-      hasAttachment: Boolean(message.hasAttachment),
+      hasAttachment: hasFiles(message),
     }
   }
 
@@ -952,7 +952,7 @@
   })
 
   const listRows = $derived(
-    mailFilter === 'all' ? viewRows : viewRows.filter(({ row }) => passesFilter(row, mailFilter) || row.ids.some((id) => id === selectedId || openedInFilter.includes(id))),
+    mailFilter === 'all' ? viewRows : viewRows.filter(({ id, row }) => listedInFilter.has(id) || (passesFilter(row, mailFilter) && listedInFilter.add(id))),
   )
   const pickedRows = $derived(listRows.filter((item) => checked.has(item.id)))
   const selecting = $derived(selectMode || pickedRows.length > 0)
@@ -1532,7 +1532,6 @@
   function showMessage(msg: MailMessage): void {
     if (selectedId !== msg.id) openedAttempt = ''
     selectedId = msg.id
-    if (mailFilter !== 'all') openedInFilter = [...openedInFilter, msg.id]
     messageOpen = true
     showSecurityDetail = false
     void focusAfterRender('.reading-pane .back-button')
@@ -1631,14 +1630,17 @@
   function chooseFilter(next: MailFilter): void {
     const open = viewRows.find(({ row }) => selectedMessage && row.ids.includes(selectedMessage.id))
     clearChecks()
-    if (!open || !passesFilter(open.row, next)) selectedId = viewRows.find(({ row }) => passesFilter(row, next))?.row.latest.id ?? ''
-    openedInFilter = []
+    if (!open || !passesFilter(open.row, next)) {
+      const match = viewRows.find(({ row }) => passesFilter(row, next))?.row.latest
+      selectedId = match?.id ?? ''
+      if (match && !match.bodyLoaded) void workspace.loadBodies([match.id])
+    }
+    listedInFilter = new Set()
     mailFilter = next
   }
 
   function showEverything(): void {
     clearChecks()
-    openedInFilter = []
     mailFilter = 'all'
   }
 
@@ -2094,7 +2096,6 @@
       return
     }
     if (!listed) return
-    const bulk = pickedRows.length > 0
     if (shortcut === 'next') return stepRow(1)
     if (shortcut === 'previous') return stepRow(-1)
     const current = listRows[rowIndex()]
@@ -2103,11 +2104,12 @@
       return
     }
     if (shortcut === 'open') {
-      if (current) openRow(current)
+      if (current && !selecting) openRow(current)
       return
     }
-    const folderIds = bulk ? checkedIds('folder') : openIds('folder')
-    const allIds = bulk ? checkedIds('all') : openIds('all')
+    if (selecting && !pickedRows.length) return
+    const folderIds = selecting ? checkedIds('folder') : openIds('folder')
+    const allIds = selecting ? checkedIds('all') : openIds('all')
     if (shortcut === 'archive') return void archive(folderIds)
     if (shortcut === 'delete') return void remove(folderIds)
     if (shortcut === 'spam') return void reportJunk(folderIds, !isJunkView(folderIds))
@@ -2120,7 +2122,7 @@
       if (unread) return void setFlag(allIds, '$seen', true)
       return markUnread(allIds)
     }
-    if (!message || message.mailbox === 'drafts') return
+    if (selecting || !message || message.mailbox === 'drafts') return
     if (shortcut === 'reply') return void replyTo(message)
     if (shortcut === 'replyAll') return replyAllTo(message)
     if (shortcut === 'forward') return void forward(message)
@@ -2708,9 +2710,9 @@
   }
 
   async function exportSelectedEml(): Promise<void> {
-    const message = selectedMessage
-    if (!message) return
     const gen = guard.snapshot()
+    const message = selectedMessage && (await withText(selectedMessage))
+    if (!message || !guard.isCurrent(gen)) return
     const { armor, missing } = await encryptedArmor([message])
     if (!guard.isCurrent(gen)) return
     if (missing.size) {
@@ -2877,7 +2879,7 @@
       const target = origin instanceof Element ? origin : document.activeElement
       const shortcut = shortcutFor(
         { key: event.key, ctrlKey: event.ctrlKey, metaKey: event.metaKey, altKey: event.altKey, target, isComposing: event.isComposing, defaultPrevented: event.defaultPrevented },
-        mailDialog !== null || navOpen || activeView === 'settings',
+        mailDialog !== null || navOpen || activeView === 'settings' || document.querySelector('[role="menu"]') !== null,
       )
       if (!shortcut) return
       event.preventDefault()

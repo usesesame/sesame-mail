@@ -1,4 +1,5 @@
 import { fireEvent, screen, within } from '@testing-library/svelte'
+import { expect } from 'vitest'
 
 export async function openSettings(): Promise<void> {
   await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
@@ -8,6 +9,7 @@ export async function openSettings(): Promise<void> {
 export async function pick(trigger: HTMLElement, option: string): Promise<void> {
   await fireEvent.click(trigger)
   await fireEvent.click(within(trigger.parentElement!).getByRole('menuitemradio', { name: option }))
+  expect(trigger.textContent?.trim()).toBe(option)
 }
 
 export async function pasteKey(armored: string, passphrase: string): Promise<void> {

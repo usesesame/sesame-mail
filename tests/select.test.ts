@@ -34,6 +34,17 @@ describe('dropdown', () => {
     expect(document.activeElement).toBe(trigger)
   })
 
+  it('shows the chosen option while closed and starts on it from the keyboard', async () => {
+    for (const key of ['Enter', ' ', 'ArrowDown', 'ArrowUp']) {
+      const { trigger } = open()
+      expect(trigger.textContent?.trim()).toBe('To')
+      await fireEvent.keyDown(trigger, { key })
+      await tick()
+      expect(document.activeElement).toBe(screen.getByRole('menuitemradio', { name: 'To' }))
+      cleanup()
+    }
+  })
+
   it('leaves the choice alone on Escape, Tab, an outside press or the same option', async () => {
     const { onpick, trigger } = open()
     for (const leave of [() => press('Escape'), () => press('Tab'), () => fireEvent.pointerDown(document.body), () => fireEvent.click(document.activeElement!)]) {
@@ -82,6 +93,16 @@ describe('dropdown', () => {
     await press('Escape')
     await fireEvent.keyDown(document.body, { key: 'x' })
     expect(document.querySelector('.bulk-bar')).not.toBeNull()
+  })
+
+  it('keeps a letter from acting on the mail while a menu opened with the mouse is up', async () => {
+    window.localStorage.clear()
+    render(App)
+    const more = await screen.findByRole('button', { name: 'More actions' })
+    more.focus()
+    await fireEvent.click(more)
+    await press('x')
+    expect(document.querySelector('.bulk-bar')).toBeNull()
   })
 
   it('closes on Escape without putting the message away', async () => {

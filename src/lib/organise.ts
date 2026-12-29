@@ -129,6 +129,10 @@ function timeOf(message: MailMessage): number {
   return Number.isFinite(value) ? value : 0
 }
 
+export function hasFiles(message: MailMessage): boolean {
+  return Boolean(message.hasAttachment || message.attachments?.some((file) => !file.contentId) || message.decryptedAttachments?.some((file) => !file.contentId))
+}
+
 export function conversationRows(
   messages: readonly MailMessage[],
   folderId: string,
@@ -159,7 +163,7 @@ export function conversationRows(
       count: list.length,
       unread: list.filter((message) => message.unread).length,
       flagged: list.some((message) => message.keywords?.includes('$flagged')),
-      hasAttachment: list.some((message) => message.hasAttachment),
+      hasAttachment: list.some(hasFiles),
     })
   }
   return rows.sort((a, b) => timeOf(b.latest) - timeOf(a.latest) || (a.key < b.key ? -1 : 1))
