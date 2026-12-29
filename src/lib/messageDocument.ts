@@ -96,7 +96,6 @@ function isFolded(picture: HTMLImageElement): boolean {
 
 function describePicture(picture: HTMLImageElement): HTMLElement {
   const holder = document.createElement(PICTURE_TEXT)
-  holder.className = picture.className
   holder.textContent = isFolded(picture) ? '' : picture.alt
   return holder
 }
