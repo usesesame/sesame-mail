@@ -1,8 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
 import { afterEach, describe, expect, it } from 'vitest'
 import App from '../src/App.svelte'
-import SanitizedNodes from '../src/lib/components/SanitizedNodes.svelte'
-import { sanitizeEmailHtml } from '../src/lib/sanitize'
 import { openSettings } from './support/ui'
 
 afterEach(() => {
@@ -100,20 +98,6 @@ describe('Sesame Mail UI', () => {
     await fireEvent.click(current())
     expect(within(current()).queryByRole('img', { name: 'Unread' })).toBeNull()
     expect(list.getAllByRole('checkbox').every((box) => !(box as HTMLInputElement).checked)).toBe(true)
-  })
-
-  it('keeps remote images out of the DOM until showImages is explicitly enabled', () => {
-    const body = sanitizeEmailHtml(
-      '<p>Hello</p><img src="https://tracker.invalid/pixel.gif" alt="pixel">',
-    )
-    const first = render(SanitizedNodes, { props: { nodes: body.nodes, showImages: false } })
-    expect(first.container.querySelector('img')).toBeNull()
-    cleanup()
-
-    const second = render(SanitizedNodes, { props: { nodes: body.nodes, showImages: true } })
-    const img = second.container.querySelector('img')
-    expect(img?.getAttribute('src')).toBe('https://tracker.invalid/pixel.gif')
-    expect(img?.getAttribute('referrerpolicy')).toBe('no-referrer')
   })
 
   it('uses a multiline autocomplete-off textarea for armored private keys in Encryption settings', async () => {

@@ -6,7 +6,7 @@
   import ComposeDock from './lib/components/ComposeDock.svelte'
   import MessageList from './lib/components/MessageList.svelte'
   import Composer from './lib/components/Composer.svelte'
-  import SanitizedNodes from './lib/components/SanitizedNodes.svelte'
+  import MessageBody from './lib/components/MessageBody.svelte'
   import SelectionBar from './lib/components/SelectionBar.svelte'
   import SesameMailMark from './lib/components/SesameMailMark.svelte'
   import StorageView from './lib/components/StorageView.svelte'
@@ -96,7 +96,7 @@
   import { lookupWkdKey } from './lib/wkd'
   import { readRuntimeConfig } from './lib/runtimeConfig'
   import { DEMO_CHANGED_ADDRESS, createDemoEncryption, createDemoPinApi, demoWkdLookup } from './lib/demoData'
-  import { sanitizeEmailHtml } from './lib/sanitize'
+  import { MAX_INLINE_IMAGE_BYTES, buildMessage } from './lib/messageDocument'
   import { SessionGuard } from './lib/sessionGuard'
   import { navigateTo, replaceWith } from './lib/navigate'
   import { MailSearchIndex, folderMatcher, messageMatches, parseQuery } from './lib/search'
@@ -200,7 +200,10 @@
   let settingsSection = $state<SettingsSection>('general')
   let settingsSectionOpen = $state(false)
   let navOpen = $state(false)
+  const WIDE_LAYOUT = '(min-width: 861px)'
   let messageOpen = $state(false)
+  let wideLayout = $state(typeof window === 'undefined' || typeof window.matchMedia !== 'function' || window.matchMedia(WIDE_LAYOUT).matches)
+  const readingShown = $derived(wideLayout || messageOpen)
   let preferences = $state<MailPreferences>(loadPreferences(preferenceStorage))
   let prefersDark = $state(
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -977,10 +980,26 @@
       .sort((a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt) || (a.id < b.id ? -1 : 1))
   })
 
-  const sanitizedBody = $derived.by(() => {
-    if (!selectedMessage?.htmlBody || !selectedMessage.security.decrypted) return null
-    return sanitizeEmailHtml(selectedMessage.htmlBody)
+  const shownHtml = $derived(selectedMessage?.security.decrypted ? selectedMessage.htmlBody : undefined)
+  const messagePage = $derived.by(() => {
+    void readingId
+    return shownHtml ? buildMessage(shownHtml) : null
   })
+  const attachedFiles = $derived.by(() => {
+    const files = selectedMessage?.decryptedAttachments ?? []
+    const inside = new Set(messagePage?.images.map(({ source }) => source.kind === 'attached' ? source.id : ''))
+    const placed = files.filter((file) => file.type.startsWith('image/') && !!file.contentId && inside.delete(file.contentId))
+    return { listed: files.filter((file) => !placed.includes(file)), placed }
+  })
+
+  async function attachedImage(contentId: string): Promise<Uint8Array | null> {
+    const message = selectedMessage
+    const opened = message?.decryptedAttachments?.find((file) => file.contentId === contentId)
+    if (opened) return decryptedFiles.get(opened.id) ?? null
+    const stored = message?.attachments?.find((file) => file.contentId === contentId)
+    if (!stored?.blobId || !jmapClient) return null
+    return jmapClient.downloadBlob(stored.blobId, MAX_INLINE_IMAGE_BYTES, stored.name, stored.type)
+  }
 
   const localParsed = $derived.by(() => {
     if (!selectedMessage || !selectedMessage.security.decrypted) return null
@@ -1072,8 +1091,8 @@
   }
 
   function checkLink(event: MouseEvent): void {
-    const target = event.target instanceof Element ? event.target : null
-    const anchor = target?.closest('a[href]')
+    const target = event.composedPath()[0]
+    const anchor = target instanceof Element ? target.closest('a[href]') : null
     if (!(anchor instanceof HTMLAnchorElement)) return
     const mismatch = linkMismatch(anchor.textContent ?? '', anchor.href)
     if (!mismatch) return
@@ -2514,7 +2533,7 @@
       const files = body.attachments.map((att, index) => {
         const id = `${targetId}:${index}`
         decryptedFiles.set(id, att.bytes)
-        return { id, name: att.name, type: att.type, size: att.bytes.byteLength }
+        return { id, name: att.name, type: att.type, size: att.bytes.byteLength, ...(att.contentId ? { contentId: att.contentId } : {}) }
       })
       store.patch(targetId, (item) =>
         sameEncryptedSource(item, message)
@@ -2811,7 +2830,8 @@
         return
       }
       if (!session && !isDemoMode) return
-      const target = event.target instanceof Element ? event.target : document.activeElement
+      const [origin] = event.composedPath()
+      const target = origin instanceof Element ? origin : document.activeElement
       const shortcut = shortcutFor(
         { key: event.key, ctrlKey: event.ctrlKey, metaKey: event.metaKey, altKey: event.altKey, target, isComposing: event.isComposing, defaultPrevented: event.defaultPrevented },
         mailDialog !== null || navOpen || activeView === 'settings',
@@ -2848,8 +2868,9 @@
       prefersDark = event.matches
     }
     darkQuery?.addEventListener('change', onSchemeChange)
-    const wideQuery = typeof window.matchMedia === 'function' ? window.matchMedia('(min-width: 861px)') : null
+    const wideQuery = typeof window.matchMedia === 'function' ? window.matchMedia(WIDE_LAYOUT) : null
     function onWidthChange(event: MediaQueryListEvent): void {
+      wideLayout = event.matches
       if (event.matches) navOpen = false
     }
     wideQuery?.addEventListener('change', onWidthChange)
@@ -3696,7 +3717,7 @@
                 </div>
               {/if}
 
-              {#if preferences.remoteImages === 'ask' && sanitizedBody && sanitizedBody.blockedImageCount > 0 && !imagesShownFor.has(selectedMessage.id)}
+              {#if preferences.remoteImages === 'ask' && messagePage && messagePage.remoteImages > 0 && !imagesShownFor.has(selectedMessage.id)}
                 <div class="inset-panel image-notice">
                   <span>Remote images are blocked so the sender cannot see your IP address.</span>
                   <button
@@ -3718,21 +3739,24 @@
 
               <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
               <div class="reading-body" onclick={checkLink} onauxclick={checkMiddleClick}>
-                {#if sanitizedBody && !messageLocked}
-                  <SanitizedNodes
-                    nodes={sanitizedBody.nodes}
+                {#if messagePage && !messageLocked && readingShown}
+                  <MessageBody
+                    message={messagePage}
+                    dark={resolvedTheme === 'dark'}
                     showImages={preferences.remoteImages === 'ask' && imagesShownFor.has(selectedMessage.id)}
+                    attached={attachedImage}
                   />
-                {:else if !messageLocked}
+                  {#if messagePage.shortened}<p class="row-note">This message is too long to show in full.</p>{/if}
+                {:else if !messagePage && !messageLocked}
                   {#each selectedMessage.textBody.split('\n\n') as para, idx (idx)}
                     <p>{para}</p>
                   {/each}
                 {/if}
               </div>
 
-              {#if selectedMessage.decryptedAttachments?.length}
-                <ul class="decrypted-files" aria-label="Attachments">
-                  {#each selectedMessage.decryptedAttachments as file (file.id)}
+              {#snippet fileList(files: typeof attachedFiles.listed, label: string)}
+                <ul class="decrypted-files" aria-label={label}>
+                  {#each files as file (file.id)}
                     <li>
                       <span class="decrypted-file-name">{file.name}</span>
                       <span class="decrypted-file-size">{formatBytes(file.size)}</span>
@@ -3740,6 +3764,15 @@
                     </li>
                   {/each}
                 </ul>
+              {/snippet}
+              {#if attachedFiles.listed.length}{@render fileList(attachedFiles.listed, 'Attachments')}{/if}
+              {#if attachedFiles.placed.length}
+                {#key readingId}
+                  <details class="placed-files">
+                    <summary>Pictures in this message</summary>
+                    {@render fileList(attachedFiles.placed, 'Pictures in this message')}
+                  </details>
+                {/key}
               {/if}
 
               {#if inlineDraft}

@@ -1,7 +1,9 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
-import { ACCOUNT_API, ADDRESS, FakeServer, endLiveSession, json, startLiveSession } from './support/liveServer'
+import { JmapClient } from '../src/lib/jmap'
+import { ACCOUNT_API, ADDRESS, FakeServer, JMAP, endLiveSession, json, startLiveSession } from './support/liveServer'
+import { messageRoot, openSettings, readingText } from './support/ui'
 
 vi.mock('../src/lib/navigate', () => ({ navigateTo: () => undefined }))
 
@@ -41,7 +43,7 @@ function row(id: string): HTMLElement | null {
 async function open(id: string): Promise<void> {
   await waitFor(() => expect(row(id)).toBeTruthy())
   await fireEvent.click(row(id) as HTMLElement)
-  await waitFor(() => expect(document.querySelector('.reading-body')?.textContent ?? '').not.toBe(''))
+  await waitFor(() => expect(readingText()).not.toBe(''))
 }
 
 function unsubscribeCalls(): Array<{ method: string; body: unknown }> {
@@ -217,26 +219,35 @@ describe('links in a message', () => {
     ]
     render(App)
     await open('m-links')
-    const [bad, good] = [...document.querySelectorAll<HTMLAnchorElement>('.reading-body a')]
+    const [bad, good] = [...messageRoot()!.querySelectorAll<HTMLAnchorElement>('a')]
     expect(bad.getAttribute('href')).toBe('https://evil.example.test/login?id=4')
     expect(good.getAttribute('href')).toBe('https://harbor-bank.example.test/help')
     expect(good.getAttribute('title')).toBe('harbor-bank.example.test')
-    const fine = await fireEvent.click(good)
+    const fine = await fireEvent.click(good, { composed: true })
     expect(fine).toBe(true)
     expect(screen.queryByRole('dialog')).toBeNull()
-    const blocked = await fireEvent.click(bad)
+    const blocked = await fireEvent.click(bad, { composed: true })
     expect(blocked).toBe(false)
     const dialog = screen.getByRole('dialog', { name: 'Check this link' })
     expect(dialog.textContent).toContain('The link says harbor-bank.example.test but opens evil.example.test.')
     await fireEvent.click(within(dialog).getByRole('button', { name: 'Open evil.example.test' }))
     expect(opened).toEqual([['https://evil.example.test/login?id=4', '_blank', 'noopener,noreferrer']])
     expect(screen.queryByRole('dialog')).toBeNull()
-    const right = await fireEvent(bad, new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 2 }))
+    const right = await fireEvent(bad, new MouseEvent('auxclick', { bubbles: true, composed: true, cancelable: true, button: 2 }))
     expect(right).toBe(true)
     expect(screen.queryByRole('dialog')).toBeNull()
-    const middle = await fireEvent(bad, new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+    const middle = await fireEvent(bad, new MouseEvent('auxclick', { bubbles: true, composed: true, cancelable: true, button: 1 }))
     expect(middle).toBe(false)
     expect(screen.getByRole('dialog', { name: 'Check this link' })).toBeTruthy()
+  })
+
+  it('leaves Enter on a link to the link, and keeps the shortcuts of Mail elsewhere', async () => {
+    server.messages = [html('m-links', 1, '<p><a href="https://harbor-bank.example.test/help">Help</a></p>')]
+    render(App)
+    await open('m-links')
+    const press = (target: Element, key: string) => fireEvent.keyDown(target, { key, composed: true })
+    expect(await press(messageRoot()!.querySelector('a')!, 'Enter')).toBe(true)
+    expect(await press(messageRoot()!.querySelector('p')!, 'Enter')).toBe(false)
   })
 })
 
@@ -247,14 +258,118 @@ describe('remote images', () => {
     server.messages = [picture('m-a', 2), picture('m-b', 1)]
     render(App)
     await open('m-a')
-    expect(document.querySelector('.reading-body img')).toBeNull()
+    expect(messageRoot()!.querySelector('img')).toBeNull()
     await fireEvent.click(screen.getByRole('button', { name: 'Show images' }))
-    expect(document.querySelector('.reading-body img')?.getAttribute('src')).toBe('https://images.example.test/m-a.png')
+    expect(messageRoot()?.querySelector('img')?.getAttribute('src')).toBe('https://images.example.test/m-a.png')
     await open('m-b')
-    expect(document.querySelector('.reading-body img')).toBeNull()
+    expect(messageRoot()!.querySelector('img')).toBeNull()
     await fireEvent.click(screen.getByRole('button', { name: 'Show images' }))
     await open('m-a')
-    expect(document.querySelector('.reading-body img')?.getAttribute('src')).toBe('https://images.example.test/m-a.png')
-    expect(document.querySelector('.reading-body img')?.getAttribute('referrerpolicy')).toBe('no-referrer')
+    expect(messageRoot()?.querySelector('img')?.getAttribute('src')).toBe('https://images.example.test/m-a.png')
+    expect(messageRoot()?.querySelector('img')?.getAttribute('referrerpolicy')).toBe('no-referrer')
+  })
+})
+
+describe('a designed message', () => {
+  const PNG = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+
+  it('shows a picture that is stored with the message, and asks only our own server for it', async () => {
+    vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: () => 'blob:stored', revokeObjectURL: () => undefined }))
+    server.messages = [html('m-logo', 1, '<p>Hello</p><img src="cid:mark@example.test" alt="Mark"><img src="cid:gone@example.test" alt="Gone">', {
+      attachments: [{ partId: '3', blobId: 'blob-mark', type: 'image/png', name: 'mark.png', size: 8, cid: 'mark@example.test' }],
+    })]
+    server.route(`GET ${JMAP}/jmap/session`, () => json({
+      apiUrl: `${JMAP}/jmap/api`, downloadUrl: `${JMAP}/jmap/download/{accountId}/{blobId}/{name}?type={type}`, username: ADDRESS,
+      primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acct1' }, accounts: { acct1: { accountCapabilities: {} } },
+    }))
+    server.route(`GET ${JMAP}/jmap/download/acct1/blob-mark/mark.png`, () => new Response(PNG))
+    render(App)
+    await open('m-logo')
+    await waitFor(() => expect(messageRoot()!.querySelector('img')?.getAttribute('src')).toBe('blob:stored'))
+    expect(messageRoot()!.querySelectorAll('img')).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: 'Show images' })).toBeNull()
+    expect(server.calls.filter((call) => call.url.includes('/download/'))).toHaveLength(1)
+    const asked = server.calls.flatMap((call) => (call.body as { methodCalls?: [string, { bodyProperties?: string[]; fetchHTMLBodyValues?: boolean }][] } | undefined)?.methodCalls ?? []).filter(([name, args]) => name === 'Email/get' && args.bodyProperties)
+    expect(asked.length).toBeGreaterThan(0)
+    expect(asked.every(([, args]) => args.bodyProperties?.includes('cid'))).toBe(true)
+  })
+
+  function withPictures(...names: string[]) {
+    server.route(`GET ${JMAP}/jmap/session`, () => json({
+      apiUrl: `${JMAP}/jmap/api`, downloadUrl: `${JMAP}/jmap/download/{accountId}/{blobId}/{name}?type={type}`, username: ADDRESS,
+      primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acct1' }, accounts: { acct1: { accountCapabilities: {} } },
+    }))
+    for (const name of names) server.route(`GET ${JMAP}/jmap/download/acct1/blob-${name}/${name}.png`, () => new Response(PNG))
+    return names.map((name) => ({ partId: name, blobId: `blob-${name}`, type: 'image/png', name: `${name}.png`, size: 8, cid: 'mark@example.test' }))
+  }
+
+  it('reads the picture of the open message, also when the one before looked the same', async () => {
+    vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: () => 'blob:stored', revokeObjectURL: () => undefined }))
+    const [first, second] = withPictures('first', 'second')
+    const same = '<p>Hello</p><img src="cid:mark@example.test">'
+    server.messages = [html('m-first', 2, same, { attachments: [first] }), html('m-second', 1, same, { attachments: [second] })]
+    render(App)
+    await open('m-first')
+    const asked = () => server.calls.filter((call) => call.url.includes('/download/')).map((call) => new URL(call.url).pathname.split('/').at(-1))
+    await waitFor(() => expect(asked()).toEqual(['first.png']))
+    await open('m-second')
+    await waitFor(() => expect(asked()).toEqual(['first.png', 'second.png']))
+    await open('m-first')
+    await waitFor(() => expect(asked()).toEqual(['first.png', 'second.png', 'first.png']))
+  })
+
+  it('lets go of its pictures when a phone goes back to the list, also one still on its way', async () => {
+    const turns: ((event: MediaQueryListEvent) => void)[] = []
+    vi.stubGlobal('matchMedia', (query: string) => ({ matches: false, media: query, addEventListener: (_type: string, turn: (event: MediaQueryListEvent) => void) => query.includes('width') && turns.push(turn), removeEventListener: () => undefined }))
+    const dropped: string[] = []
+    let made = 0
+    vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: () => `blob:stored/${++made}`, revokeObjectURL: (address: string) => dropped.push(address) }))
+    const stored = (name: string) => ({ partId: name, blobId: `blob-${name}`, type: 'image/png', name: `${name}.png`, size: 8, cid: `${name}@example.test` })
+    server.messages = [html('m-phone', 1, '<p>Hello</p><img src="cid:quick@example.test"><img src="cid:slow@example.test">', { attachments: [stored('quick'), stored('slow')] })]
+    server.route(`GET ${JMAP}/jmap/session`, () => json({
+      apiUrl: `${JMAP}/jmap/api`, downloadUrl: `${JMAP}/jmap/download/{accountId}/{blobId}/{name}?type={type}`, username: ADDRESS,
+      primaryAccounts: { 'urn:ietf:params:jmap:mail': 'acct1' }, accounts: { acct1: { accountCapabilities: {} } },
+    }))
+    const downloads = vi.spyOn(JmapClient.prototype, 'downloadBlob')
+    let answer!: (response: Response) => void
+    server.route(`GET ${JMAP}/jmap/download/acct1/blob-quick/quick.png`, () => new Response(PNG))
+    server.route(`GET ${JMAP}/jmap/download/acct1/blob-slow/slow.png`, () => new Promise<Response>((resolve) => { answer = resolve }))
+    render(App)
+    await open('m-phone')
+    await waitFor(() => expect(messageRoot()!.querySelectorAll('img')).toHaveLength(1))
+    await waitFor(() => expect(answer).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: /^Back/ }))
+    expect(messageRoot()).toBeNull()
+    expect(dropped).toEqual(['blob:stored/1'])
+    answer(new Response(PNG))
+    expect(await Promise.all(downloads.mock.results.map((download) => download.value))).toEqual([PNG, PNG])
+    await new Promise((resolve) => setTimeout(resolve))
+    expect(made).toBe(1)
+    downloads.mockRestore()
+    expect(document.querySelector('.reading-body')?.textContent?.trim()).toBe('')
+    for (const turn of turns) turn({ matches: true } as MediaQueryListEvent)
+    await waitFor(() => expect(messageRoot()?.textContent).toContain('Hello'))
+  })
+
+  it('says when a message is too long to show in full', async () => {
+    server.messages = [html('m-long', 2, '<i>a</i>'.repeat(13_000)), html('m-short', 1, '<i>a</i>')]
+    render(App)
+    await open('m-short')
+    expect(screen.queryByText('This message is too long to show in full.')).toBeNull()
+    await open('m-long')
+    expect(await screen.findByText('This message is too long to show in full.')).toBeTruthy()
+  })
+
+  it('is drawn again with dark colours when the theme changes', async () => {
+    server.messages = [html('m-paper', 1, '<p style="color:#000">Hello</p>')]
+    render(App)
+    await open('m-paper')
+    const paper = () => document.querySelector('.message-body')?.classList.contains('paper')
+    expect(paper()).toBe(false)
+    await openSettings()
+    await fireEvent.click(screen.getByRole('radio', { name: 'Dark' }))
+    await fireEvent.click(screen.getByRole('button', { name: /^Inbox/ }))
+    await open('m-paper')
+    expect(paper()).toBe(true)
   })
 })

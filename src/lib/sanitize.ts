@@ -67,13 +67,13 @@ function hasControlChars(value: string): boolean {
   return false
 }
 
-export function sanitizeLinkHref(raw: string | null): string | null {
+export function sanitizeLinkHref(raw: string | null, plainHttp = false): string | null {
   if (!raw) return null
   const trimmed = raw.trim()
   if (!trimmed || hasControlChars(trimmed)) return null
   try {
     const parsed = new URL(trimmed)
-    if (parsed.protocol === 'https:') {
+    if (parsed.protocol === 'https:' || (plainHttp && parsed.protocol === 'http:')) {
       if (parsed.username || parsed.password) return null
       return parsed.toString()
     }

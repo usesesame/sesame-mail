@@ -1,13 +1,14 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
 import { IDBFactory } from 'fake-indexeddb'
 import type * as OpenPGP from 'openpgp'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
 import { DraftManager } from '../src/lib/drafts.svelte'
 import { TAB_RETURN_MS, TAB_SEEN_EVERY_MS } from '../src/lib/openKey'
+import { JmapClient } from '../src/lib/jmap'
 import { KeySession } from '../src/lib/keySession'
 import { ACCOUNT_API, ADDRESS, FakeServer, JMAP, endLiveSession, json, startLiveSession } from './support/liveServer'
-import { enterPassphrase, newPassphrase, openSettings, pasteKey } from './support/ui'
+import { enterPassphrase, messageRoot, newPassphrase, openSettings, pasteKey } from './support/ui'
 
 const keys = vi.hoisted(() => ({
   generated: [] as Array<{ fingerprint: string; privateKeyArmored: string; publicKeyArmored: string }>,
@@ -264,6 +265,77 @@ describe('keys in a signed-in mailbox', () => {
     expect(document.body.textContent).not.toContain('secret body 9901')
   })
 
+
+  describe('pictures that came inside an encrypted message', () => {
+    const part = (type: string, head: string, body: string) => `--b\r\nContent-Type: ${type}\r\n${head}\r\n${body}\r\n`
+    const picture = (id: string, name: string, body = 'iVBORw0KGgo=') => part('image/png', `Content-ID: <${id}@example.test>\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: inline; filename="${name}"\r\n`, body)
+    const sealed = (html: string, ...pictures: string[]) => `Content-Type: multipart/related; boundary=b\r\n\r\n${part('text/html', '', html)}${pictures.join('')}--b--\r\n`
+    const listed = (label = 'Attachments') => [...document.querySelectorAll(`[aria-label="${label}"] .decrypted-file-name`)].map((name) => name.textContent)
+    const image = () => messageRoot()!.querySelector('img') as HTMLImageElement
+    const group = () => screen.getByText('Pictures in this message').closest('details') as HTMLDetailsElement
+    const row = (id: string) => document.querySelector(`[data-message-id="${id}"]`) as HTMLElement
+
+    async function openSealed(plaintext: string): Promise<void> {
+      published = FP_A
+      keys.plaintext = plaintext
+      server.messages = ['m-secret', 'm-next'].map((id, index) => ({
+        id, mailboxIds: { 'mb-in': true }, subject: `Sealed ${id}`, from: [{ name: 'Lena', email: 'lena@example.test' }], receivedAt: `2026-12-07T1${index}:00:00Z`, keywords: { $seen: true },
+        textBody: [{ partId: '1' }], bodyValues: { '1': { value: `-----BEGIN PGP MESSAGE-----\n\nwcBMA0fake990${index}\n-----END PGP MESSAGE-----` } },
+      }))
+      await signIn()
+      await openEncryption()
+      await unlockA()
+      await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+      await fireEvent.click(screen.getAllByRole('button', { name: /^Inbox/ })[0])
+      await waitFor(() => expect(row('m-secret')).toBeTruthy())
+      await fireEvent.click(row('m-secret'))
+      await waitFor(() => expect(image()?.getAttribute('src')).toBe('blob:fictional'))
+    }
+
+    function watchSaves(): string[] {
+      const saved: string[] = []
+      vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { saved.push(this.download) })
+      return saved
+    }
+
+    afterEach(() => { vi.restoreAllMocks() })
+
+    it('are shown where they belong, and every file stays within reach', async () => {
+      const downloads = vi.spyOn(JmapClient.prototype, 'downloadBlob')
+      await openSealed(sealed('<h1>Sealed page</h1><img src="cid:mark@example.test" alt="Mark"><img src="cid:fake@example.test" alt="Fake"><img src="cid:plan@example.test" alt="Plan">',
+        picture('mark', 'mark.png'), picture('fake', 'fake.png', btoa('<svg/>')), picture('mark', 'second.png'), picture('loose', 'loose.png'), picture('plan', 'plan.pdf').replace('image/png', 'application/pdf')))
+      await waitFor(() => expect([...messageRoot()!.querySelectorAll('img')].map(({ alt }) => alt)).toContain('Mark'))
+      expect(messageRoot()!.textContent).toContain('Fake')
+      expect(listed()).toEqual(['second.png', 'loose.png', 'plan.pdf'])
+      expect(listed('Pictures in this message')).toEqual(['mark.png', 'fake.png'])
+      await fireEvent(image(), new Event('error'))
+      expect(listed('Pictures in this message')).toEqual(['mark.png', 'fake.png'])
+      expect(downloads).not.toHaveBeenCalled()
+      expect(screen.queryByRole('button', { name: 'Show images' })).toBeNull()
+    })
+
+    it('can be saved when they are the only files', async () => {
+      const saved = watchSaves()
+      await openSealed(sealed('<img src="cid:pass@example.test" alt="Pass">', picture('pass', 'pass.png')))
+      expect(group().open).toBe(false)
+      expect(screen.queryByRole('list', { name: 'Attachments' })).toBeNull()
+      await fireEvent.click(screen.getByText('Pictures in this message'))
+      await fireEvent.click(within(group()).getByRole('button', { name: 'Save' }))
+      await waitFor(() => expect(saved).toEqual(['pass.png']))
+    })
+
+    it('stay open when the message is drawn again, and start closed in the next message', async () => {
+      await openSealed(sealed('<img src="cid:pass@example.test" alt="Pass"><img src="https://images.example.test/a.png">', picture('pass', 'pass.png')))
+      const opened = group()
+      await fireEvent.click(screen.getByText('Pictures in this message'))
+      await fireEvent.click(screen.getByRole('button', { name: 'Show images' }))
+      await waitFor(() => expect(messageRoot()!.querySelectorAll('img')).toHaveLength(2))
+      expect([group() === opened, opened.open]).toEqual([true, true])
+      await fireEvent.click(row('m-next'))
+      await waitFor(() => expect(group()).not.toBe(opened))
+      expect(group().open).toBe(false)
+    })
+  })
 
   it('shows the subject from inside the encrypted part once the message is decrypted', async () => {
     published = FP_A

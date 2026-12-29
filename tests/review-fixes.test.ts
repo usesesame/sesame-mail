@@ -8,7 +8,7 @@ import { buildAccountLinks } from '../src/lib/accountLinks'
 import { JmapClient, cleanIdentityInput, type OutgoingMessage } from '../src/lib/jmap'
 import { SessionGuard } from '../src/lib/sessionGuard'
 import type { ThemePreference } from '../src/lib/preferences'
-import { openSettings } from './support/ui'
+import { messageRoot, openSettings } from './support/ui'
 
 beforeEach(() => {
   window.localStorage.clear()
@@ -46,17 +46,17 @@ describe('remote images', () => {
     render(App)
     await fireEvent.click(within(document.querySelector('.message-list') as HTMLElement).getByText('Birch Books'))
     await fireEvent.click(screen.getByRole('button', { name: 'Show images' }))
-    expect(document.querySelector('.reading-body img')).not.toBeNull()
+    expect(messageRoot()!.querySelector('img')).not.toBeNull()
     await openSettingsSection('General')
     await fireEvent.click(screen.getByRole('radio', { name: 'Never load' }))
     await fireEvent.click(screen.getByRole('button', { name: /^Inbox/ }))
     await fireEvent.click(within(document.querySelector('.message-list') as HTMLElement).getByText('Birch Books'))
-    expect(document.querySelector('.reading-body img')).toBeNull()
+    expect(messageRoot()!.querySelector('img')).toBeNull()
     await openSettingsSection('General')
     await fireEvent.click(screen.getByRole('radio', { name: 'Ask' }))
     await fireEvent.click(screen.getByRole('button', { name: /^Inbox/ }))
     await fireEvent.click(within(document.querySelector('.message-list') as HTMLElement).getByText('Birch Books'))
-    expect(document.querySelector('.reading-body img')).toBeNull()
+    expect(messageRoot()!.querySelector('img')).toBeNull()
     expect(screen.getByRole('button', { name: 'Show images' })).toBeTruthy()
   })
 })

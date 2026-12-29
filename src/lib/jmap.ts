@@ -1,3 +1,4 @@
+import { contentId } from './contentId'
 import { MAILBOX_PROPERTIES, assignMailboxRoles, baseRole, cleanMailboxRecords, placeOf, type JmapMailboxRecord } from './mailboxes'
 import { MAX_BLOCKED_SENDERS, MAX_RULES, cleanBlockEntry, foreignActiveScript, ruleFromServer, type MailRuleJson, type ServerRule, type VacationPatch, type VacationState } from './serverSettings'
 import type { SentCopy, StoredMessage } from './e2ee'
@@ -234,6 +235,7 @@ interface JmapBodyPart {
   blobId?: string
   type?: string
   name?: string | null
+  cid?: string | null
   size?: number
   subParts?: JmapBodyPart[]
 }
@@ -293,7 +295,7 @@ export const META_PROPERTIES = [
   ...HEADER_PROPERTIES,
 ]
 const BODY_PROPERTIES = [...META_PROPERTIES, 'textBody', 'htmlBody', 'bodyValues']
-const BODY_PART_PROPERTIES = ['partId', 'blobId', 'type', 'name', 'size', 'disposition', 'subParts']
+const BODY_PART_PROPERTIES = ['partId', 'blobId', 'type', 'name', 'size', 'disposition', 'cid', 'subParts']
 
 function cleanState(value: unknown): string {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_STATE_LENGTH && !hasUnsafeTextChars(value) ? value : ''
@@ -577,6 +579,7 @@ function draftAttachments(parts: JmapBodyPart[] | undefined): MailMessage['attac
       name: cleanAttachmentName(part.name ?? ''),
       type: cleanMimeType(part.type ?? ''),
       size: part.size as number,
+      ...(contentId(part.cid) ? { contentId: contentId(part.cid) } : {}),
     }))
   return list.length ? list : undefined
 }
