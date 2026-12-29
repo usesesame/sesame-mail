@@ -172,6 +172,8 @@ function submissionAdvice(type: string, description: unknown): string | null {
   if (limit) return `Your limit is ${limit[1]} external ${limit[1] === '1' ? 'recipient' : 'recipients'} in ${limit[2]}. Try later or ask for more in Help.`
   const burst = /^Sending paused\. This message exceeds the limit of ([1-9]\d{0,9}) external recipients in 60 minutes\. Contact Support for review\.$/.exec(reason)
   if (burst) return `Sending paused. This message exceeded ${burst[1]} external recipients in 60 minutes. Ask for a review in Help.`
+  const large = /^Sending paused\. A message to more than ([1-9]\d{0,9}) external recipients pauses sending\. Contact Support for review\.$/.exec(reason)
+  if (large) return `Sending paused. A message to more than ${large[1]} external recipients pauses sending. Ask for a review in Help.`
   return null
 }
 

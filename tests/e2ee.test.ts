@@ -3422,6 +3422,8 @@ describe.each(['plain', 'encrypted'])('%s submission result', (mode) => {
     ['Limit of 15 external recipients in 60 minutes. Try later or ask Support for a higher limit.', '15 external recipients in 60 minutes'],
     ['Limit of 150 external recipients in 24 hours. Try later or ask Support for a higher limit.', '150 external recipients in 24 hours'],
     ['Sending paused. This message exceeds the limit of 30 external recipients in 60 minutes. Contact Support for review.', 'Sending paused'],
+    ['Sending paused. A message to more than 15 external recipients pauses sending. Contact Support for review.', 'more than 15 external recipients pauses sending. Ask for a review in Help.'],
+    ['Sending paused. A message to more than 15 external recipients pauses sending. Visit an unknown site.', 'The message was not sent.'],
     ['Verify your email address in Account before sending outside Sesame.', 'Verify your email'],
     ['Limit of 50 external recipients in 24 hours. Visit an unknown site.', 'The message was not sent.'],
     ['Sending outside Sesame is paused for everyone. Try again later.', 'paused for everyone right now', 'DATA', '451 4.7.1'],
