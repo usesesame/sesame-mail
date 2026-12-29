@@ -6,7 +6,7 @@ import App from '../src/App.svelte'
 import AccountMenu from '../src/lib/components/AccountMenu.svelte'
 import { buildAccountLinks, formatStorage } from '../src/lib/accountLinks'
 import { JmapClient, cleanIdentityInput } from '../src/lib/jmap'
-import { openSettings } from './support/ui'
+import { messageRoot, openSettings } from './support/ui'
 import {
   DEFAULT_PREFERENCES,
   PREFERENCES_STORAGE_KEY,
@@ -419,9 +419,9 @@ describe('mail app settings', () => {
   it('asks before loading remote images by default', async () => {
     render(App)
     await fireEvent.click(screen.getByText('Birch Books'))
-    expect(document.querySelector('.reading-body img')).toBeNull()
+    expect(messageRoot()!.querySelector('img')).toBeNull()
     await fireEvent.click(screen.getByRole('button', { name: 'Show images' }))
-    expect(document.querySelector('.reading-body img')?.getAttribute('src')).toBe(
+    expect(messageRoot()?.querySelector('img')?.getAttribute('src')).toBe(
       'https://images.birch-books.test/receipt-logo.png',
     )
   })
@@ -435,7 +435,7 @@ describe('mail app settings', () => {
     expect(screen.queryByText('Tracking')).toBeNull()
     await fireEvent.click(screen.getByText('Birch Books'))
     expect(screen.queryByRole('button', { name: 'Show images' })).toBeNull()
-    expect(document.querySelector('.reading-body img')).toBeNull()
+    expect(messageRoot()!.querySelector('img')).toBeNull()
   })
 
   it('saves the display name and signature and refuses a name with a control character', async () => {

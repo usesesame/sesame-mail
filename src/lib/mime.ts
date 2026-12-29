@@ -1,9 +1,11 @@
+import { contentId } from './contentId'
 import { cleanAttachmentName, cleanMimeType } from './jmap'
 
 export interface MimeAttachment {
   name: string
   type: string
   bytes: Uint8Array
+  contentId?: string
 }
 
 export interface MimeBody {
@@ -281,6 +283,7 @@ interface ParsedHeaders {
   encoding: string
   disposition: string
   dispositionParams: Record<string, string>
+  contentId: string
 }
 
 function decodeRfc2231(value: string): string {
@@ -382,6 +385,7 @@ function parseHeaderBlock(block: string): ParsedHeaders {
     encoding: (fields.get('content-transfer-encoding') ?? '7bit').trim().toLowerCase(),
     disposition: dispRaw.trim().toLowerCase(),
     dispositionParams: parseParams(dispParams),
+    contentId: contentId(fields.get('content-id')),
   }
 }
 
@@ -480,7 +484,7 @@ export function parseMime(bytes: Uint8Array): MimeBody {
       return
     }
     if (result.attachments.length >= MAX_MIME_PARTS) return
-    result.attachments.push({ name: cleanAttachmentName(filename ?? 'attachment'), type: cleanMimeType(headers.type), bytes: data })
+    result.attachments.push({ name: cleanAttachmentName(filename ?? 'attachment'), type: cleanMimeType(headers.type), bytes: data, ...(headers.contentId ? { contentId: headers.contentId } : {}) })
   }
 
   const raw = bytesToBinaryString(bytes)

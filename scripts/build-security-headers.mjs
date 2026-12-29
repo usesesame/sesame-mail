@@ -23,7 +23,7 @@ export function securityHeaderLines(env) {
     const origin = parseOrigin(env[envKey])
     if (origin) connectOrigins.add(origin)
   }
-  const imageOrigins = new Set(["'self'", 'https:'])
+  const imageOrigins = new Set(["'self'", 'https:', 'blob:'])
   const proxyOrigin = parseOrigin(env.VITE_SESAME_IMAGE_PROXY_ORIGIN)
   if (proxyOrigin) imageOrigins.add(proxyOrigin)
   return [

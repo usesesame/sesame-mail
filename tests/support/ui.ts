@@ -22,3 +22,11 @@ export async function newPassphrase(passphrase: string, button: string, repeated
   await fireEvent.input(screen.getByLabelText('Repeat passphrase'), { target: { value: repeated } })
   await fireEvent.click(screen.getByRole('button', { name: button }))
 }
+
+export function messageRoot(): ShadowRoot | null {
+  return document.querySelector('.message-body')?.shadowRoot ?? null
+}
+
+export function readingText(): string {
+  return messageRoot()?.textContent ?? document.querySelector('.reading-body')?.textContent ?? ''
+}

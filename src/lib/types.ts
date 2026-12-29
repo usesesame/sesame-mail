@@ -104,7 +104,7 @@ export interface MailMessage {
   messageId?: string[]
   references?: string[]
   sizeBytes?: number
-  attachments?: Array<{ name: string; size: number; blobId?: string; type?: string }>
+  attachments?: Array<{ name: string; size: number; blobId?: string; type?: string; contentId?: string }>
   inReplyTo?: string[]
   receivedAt: string
   subject: string
@@ -114,7 +114,7 @@ export interface MailMessage {
   pgpArmor?: string
   pgpBlobId?: string
   keywords?: string[]
-  decryptedAttachments?: Array<{ id: string; name: string; type: string; size: number }>
+  decryptedAttachments?: Array<{ id: string; name: string; type: string; size: number; contentId?: string }>
   deliveredToAliasId?: string
   security: MessageSecurity
 }
