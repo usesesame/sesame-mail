@@ -5,6 +5,7 @@
 
   const {
     items,
+    loaded = items.length,
     hasMore = false,
     resetKey = '',
     onNearEnd,
@@ -13,6 +14,7 @@
     empty,
   }: {
     items: T[]
+    loaded?: number
     hasMore?: boolean
     resetKey?: string
     onNearEnd?: () => void
@@ -102,8 +104,8 @@
 
   $effect(() => {
     const count = items.length
-    if (!hasMore || !onNearEnd || !nearEnd(range, count) || askedAt === count) return
-    askedAt = count
+    if (!hasMore || !onNearEnd || !nearEnd(range, count) || askedAt === loaded) return
+    askedAt = loaded
     onNearEnd()
   })
 </script>

@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  export type ActionIcon = 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'starred' | 'move' | 'spam' | 'inbox' | 'snooze' | 'close' | 'replyAll' | 'forward' | 'more' | 'refresh' | 'block' | 'export'
+  export type ActionIcon = 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'starred' | 'move' | 'spam' | 'inbox' | 'snooze' | 'close' | 'replyAll' | 'forward' | 'more' | 'refresh' | 'block' | 'export' | 'attach' | 'select'
 
   export interface MenuAction {
     label: string

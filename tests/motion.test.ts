@@ -1,8 +1,11 @@
+import { readFileSync } from 'node:fs'
 import { cleanup, fireEvent, render } from '@testing-library/svelte'
 import { createRawSnippet, tick } from 'svelte'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import MessageList from '../src/lib/components/MessageList.svelte'
+import Toast from '../src/lib/components/Toast.svelte'
 import { appear, closeUp, isCalm, slideAway, turning, vanish } from '../src/lib/motion'
+import { NoticeCenter } from '../src/lib/notices.svelte'
 
 interface Played {
   node: Element
@@ -54,6 +57,21 @@ describe('movement', () => {
     expect(closeUp(node, moved, { skip: () => false })).toEqual({ duration: 0 })
     turning(node, true)
     expect(played).toEqual([])
+  })
+
+  it('slides a message in when it appears, also the first one', async () => {
+    const center = new NoticeCenter()
+    render(Toast, { center })
+    center.show('Archived')
+    await tick()
+    await vi.waitFor(() => expect(played.some(({ node }) => node.matches('.toast'))).toBe(true))
+    center.dismiss()
+  })
+
+  it('stops every animation in the styles when the device asks for less motion', () => {
+    const css = readFileSync('src/app.css', 'utf8')
+    const calm = css.slice(css.lastIndexOf('@media (prefers-reduced-motion: reduce)'))
+    expect(calm).toMatch(/\*,\s*\*::before,\s*\*::after \{[^}]*animation-duration: \.01ms !important;[^}]*transition-duration: \.01ms !important;/)
   })
 
   it.each([

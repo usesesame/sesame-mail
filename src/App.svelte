@@ -7,6 +7,7 @@
   import MessageList from './lib/components/MessageList.svelte'
   import Composer from './lib/components/Composer.svelte'
   import MessageBody from './lib/components/MessageBody.svelte'
+  import Select from './lib/components/Select.svelte'
   import SelectionBar from './lib/components/SelectionBar.svelte'
   import SesameMailMark from './lib/components/SesameMailMark.svelte'
   import StorageView from './lib/components/StorageView.svelte'
@@ -16,7 +17,7 @@
   import { COPY_LEFT_MESSAGE, DraftManager, formatSendTime, partlyCanceledMessage } from './lib/drafts.svelte'
   import { NoticeCenter } from './lib/notices.svelte'
   import { slidingSelection } from './lib/slidingSelection'
-  import { settleOn, turning } from './lib/motion'
+  import { settleOn, turning, unfold } from './lib/motion'
   import { AccountApiError, MailAccountApi, type SealedKeyBackup, type ServerMailPreferences } from './lib/accountApi'
   import { buildAccountLinks, formatBytes, formatStorage } from './lib/accountLinks'
   import {
@@ -105,7 +106,7 @@
   import { MailActions, WakeTimer, type MoveResult } from './lib/actions'
   import { MailNotifier, browserNotifyDeps } from './lib/notify'
   import { MAX_BLOCKED_SENDERS, blockedNotice, cleanBlockEntry } from './lib/serverSettings'
-  import { MAX_FOLDER_NAME, conversationRows, isTypingTarget, rangeIds, replyAllRecipients, shortcutFor, snoozeChoices, wakeTime, type ConversationRow, type Shortcut } from './lib/organise'
+  import { MAX_FOLDER_NAME, conversationRows, isTypingTarget, passesFilter, rangeIds, replyAllRecipients, shortcutFor, snoozeChoices, wakeTime, type ConversationRow, type MailFilter, type Shortcut } from './lib/organise'
   import Dialog from './lib/components/Dialog.svelte'
   import type {
     FolderRole,
@@ -200,6 +201,12 @@
   let settingsSection = $state<SettingsSection>('general')
   let settingsSectionOpen = $state(false)
   let navOpen = $state(false)
+  const MAIL_FILTERS: ReadonlyArray<{ value: MailFilter; label: string; icon: ActionIcon }> = [
+    { value: 'all', label: 'All mail', icon: 'inbox' },
+    { value: 'unread', label: 'Unread', icon: 'unread' },
+    { value: 'starred', label: 'Starred', icon: 'star' },
+    { value: 'files', label: 'With files', icon: 'attach' },
+  ]
   const WIDE_LAYOUT = '(min-width: 861px)'
   let messageOpen = $state(false)
   let wideLayout = $state(typeof window === 'undefined' || typeof window.matchMedia !== 'function' || window.matchMedia(WIDE_LAYOUT).matches)
@@ -270,6 +277,9 @@
   })
   const wakeTimer = new WakeTimer(() => actions.nextWake(), () => actions.wakeDue())
   let checked = $state.raw<Set<string>>(new Set())
+  let selectMode = $state(false)
+  let mailFilter = $state<MailFilter>('all')
+  let openedInFilter = $state.raw<string[]>([])
   let checkAnchor = ''
   let mailDialog = $state<MailDialog | null>(null)
   let aliases = $state<MailAlias[]>(isDemoMode ? createDemoAliases() : [])
@@ -683,13 +693,6 @@
     unlockForm?.focus()
   }
 
-  async function openMailFromMenu(): Promise<void> {
-    searchQuery = ''
-    openMailFolder(store.ids.inbox)
-    await tick()
-    viewHeadingEl?.focus()
-  }
-
   async function openSettingsFromMenu(): Promise<void> {
     openSettings()
     await tick()
@@ -725,7 +728,7 @@
   }
 
   function openFolder(folder: SmartView | 'scheduled', aliasId = ''): void {
-    clearChecks()
+    showEverything()
     activeView = folder
     activeAliasId = folder === 'alias' ? aliasId : ''
     messageOpen = false
@@ -733,7 +736,7 @@
   }
 
   function openMailFolder(folderId: string): void {
-    clearChecks()
+    showEverything()
     activeView = 'folder'
     activeFolderId = folderId
     activeAliasId = ''
@@ -937,7 +940,7 @@
     }
   }
 
-  const listRows = $derived.by((): ListRow[] => {
+  const viewRows = $derived.by((): ListRow[] => {
     void storeVersion
     if (activeView === 'folder' && !searching && currentFolder?.role !== 'drafts') {
       const shown = new Set(filteredMessages.map((message) => message.id))
@@ -948,12 +951,31 @@
     return filteredMessages.map((message) => ({ id: `m:${message.id}`, row: singleRow(message) }))
   })
 
+  const listRows = $derived(
+    mailFilter === 'all' ? viewRows : viewRows.filter(({ row }) => passesFilter(row, mailFilter) || row.ids.some((id) => id === selectedId || openedInFilter.includes(id))),
+  )
+  const pickedRows = $derived(listRows.filter((item) => checked.has(item.id)))
+  const selecting = $derived(selectMode || pickedRows.length > 0)
+  const everyRowPicked = $derived(pickedRows.length > 0 && pickedRows.length === listRows.length)
+
+  const olderMailComing = $derived.by(() => {
+    void storeVersion
+    return folderScoped ? folderHasMore : !workspace.everyFolderLoaded()
+  })
+
+  const filterOptions = $derived(
+    MAIL_FILTERS.map((option) => ({
+      ...option,
+      count: `${viewRows.filter(({ row }) => passesFilter(row, option.value)).length}${olderMailComing ? '+' : ''}`,
+    })),
+  )
+
   const selectedMessage = $derived.by(() => {
     const listed = filteredMessages.find((m) => m.id === selectedId)
     if (listed) return listed
     const member = selectedId ? messages.find((m) => m.id === selectedId) : undefined
     if (member?.threadId && listRows.some((item) => item.row.latest.threadId === member.threadId)) return member
-    return filteredMessages[0] ?? null
+    return listRows[0]?.row.latest ?? null
   })
 
   const readingId = $derived(selectedMessage?.id)
@@ -1140,6 +1162,11 @@
   })
 
   function emptyText(view: NavView): string {
+    if (searching) return 'No messages match your search.'
+    if (mailFilter === 'all' ? folderHasMore : olderMailComing) return 'Loading mail.'
+    if (mailFilter === 'unread') return 'No unread mail.'
+    if (mailFilter === 'starred') return 'No starred mail.'
+    if (mailFilter === 'files') return 'No mail with files.'
     if (view === 'people') return 'Mail from people shows up here.'
     if (view === 'codes') return 'Sign-in and verification codes show up here.'
     if (view === 'newsletters') return 'Newsletters and mailing lists show up here.'
@@ -1441,7 +1468,7 @@
     cancelingScheduled = []
     scheduledLoadSeq += 1
     selectedId = ''
-    clearChecks()
+    showEverything()
     keySession.close()
     keyFingerprint = ''
     keyPublished = false
@@ -1505,6 +1532,7 @@
   function showMessage(msg: MailMessage): void {
     if (selectedId !== msg.id) openedAttempt = ''
     selectedId = msg.id
+    if (mailFilter !== 'all') openedInFilter = [...openedInFilter, msg.id]
     messageOpen = true
     showSecurityDetail = false
     void focusAfterRender('.reading-pane .back-button')
@@ -1577,12 +1605,8 @@
     return folderScoped ? currentFolderId : undefined
   }
 
-  function checkedRows(): ListRow[] {
-    return listRows.filter((item) => checked.has(item.id))
-  }
-
   function checkedIds(scope: 'all' | 'folder'): string[] {
-    const ids = checkedRows().flatMap((item) => item.row.ids)
+    const ids = pickedRows.flatMap((item) => item.row.ids)
     return scope === 'folder' ? inCurrentFolder(ids) : ids
   }
 
@@ -1594,18 +1618,36 @@
     return inFolder.length ? inFolder : [selectedMessage.id]
   }
 
-  function clearChecks(): void {
+  function uncheckAll(): void {
     checkAnchor = ''
     checked = new Set()
   }
 
-  async function clearSelection(event?: MouseEvent): Promise<void> {
+  function clearChecks(): void {
+    uncheckAll()
+    selectMode = false
+  }
+
+  function chooseFilter(next: MailFilter): void {
+    const open = viewRows.find(({ row }) => selectedMessage && row.ids.includes(selectedMessage.id))
+    clearChecks()
+    if (!open || !passesFilter(open.row, next)) selectedId = viewRows.find(({ row }) => passesFilter(row, next))?.row.latest.id ?? ''
+    openedInFilter = []
+    mailFilter = next
+  }
+
+  function showEverything(): void {
+    clearChecks()
+    openedInFilter = []
+    mailFilter = 'all'
+  }
+
+  async function leaveSelecting(): Promise<void> {
     const first = document.querySelector<HTMLInputElement>('.message-list .row-check:checked')
     clearChecks()
-    if (event && event.detail !== 0) return
     await tick()
-    if (first?.isConnected) first.focus()
-    else searchInputEl?.focus()
+    if (first?.isConnected && getComputedStyle(first).visibility !== 'hidden') first.focus()
+    else document.querySelector<HTMLElement>('.select-button')?.focus()
   }
 
   function toggleCheck(item: ListRow, event: MouseEvent): void {
@@ -1617,9 +1659,10 @@
     if (on) void keepRowInView(item.row.latest.id)
   }
 
-  function checkAll(): void {
-    checked = new Set(listRows.map((item) => item.id))
+  function toggleAll(): void {
+    selectMode = true
     checkAnchor = ''
+    checked = new Set(everyRowPicked ? [] : listRows.map((item) => item.id))
   }
 
   async function keepRowInView(id: string): Promise<void> {
@@ -1663,7 +1706,7 @@
   }
 
   function openRow(item: ListRow, event?: MouseEvent): void {
-    if (event?.shiftKey && checkAnchor) {
+    if (event && (selecting || (event.shiftKey && checkAnchor))) {
       toggleCheck(item, event)
       return
     }
@@ -2051,7 +2094,7 @@
       return
     }
     if (!listed) return
-    const bulk = checked.size > 0
+    const bulk = pickedRows.length > 0
     if (shortcut === 'next') return stepRow(1)
     if (shortcut === 'previous') return stepRow(-1)
     const current = listRows[rowIndex()]
@@ -2824,9 +2867,9 @@
         closeNav()
         return
       }
-      if (event.key === 'Escape' && !event.defaultPrevented && checked.size > 0 && !mailDialog && isMailView(activeView) && !isTypingTarget(event.target)) {
+      if (event.key === 'Escape' && !event.defaultPrevented && selecting && !mailDialog && isMailView(activeView) && !isTypingTarget(event.target)) {
         event.preventDefault()
-        void clearSelection()
+        void leaveSelecting()
         return
       }
       if (!session && !isDemoMode) return
@@ -2938,7 +2981,7 @@
   <main class="auth-shell">
     <div class="auth-card">
       <div class="auth-brand">
-        <SesameMailMark size={44} />
+        <SesameMailMark size={48} />
         <h1>Sesame Mail</h1>
       </div>
       <p class="form-error" role="alert">
@@ -2950,7 +2993,7 @@
   <main class="auth-shell">
     <div class="auth-card">
       <div class="auth-brand">
-        <SesameMailMark size={44} />
+        <SesameMailMark size={48} />
         <h1>Sesame Mail</h1>
       </div>
       {#if authBusy}
@@ -2976,7 +3019,7 @@
   <main class="auth-shell">
     <div class="auth-card">
       <div class="auth-brand">
-        <SesameMailMark size={44} />
+        <SesameMailMark size={48} />
         <h1>Open your mailbox</h1>
       </div>
       {#if claimNeedsUsername}
@@ -3049,7 +3092,6 @@
       {placement}
       {compact}
       onThemeChange={setTheme}
-      onOpenMail={() => void openMailFromMenu()}
       onOpenSettings={() => void openSettingsFromMenu()}
       onSignOut={session ? signOut : undefined}
       onLockKey={unlockedPrivateKey ? () => void lockKey() : undefined}
@@ -3086,6 +3128,11 @@
       {:else if id === 'block'}
         <circle cx="12" cy="12" r="9" />
         <path d="m5.6 5.6 12.8 12.8" />
+      {:else if id === 'attach'}
+        <path d="m21 11.5-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l8-7.9" />
+      {:else if id === 'select'}
+        <circle cx="12" cy="12" r="8.2" />
+        <path d="m8.6 12.2 2.4 2.4 4.5-5" />
       {:else if id === 'export'}
         <path d="M12 3v12" />
         <path d="m7 10 5 5 5-5" />
@@ -3172,7 +3219,7 @@
 
     <aside class="sidebar" id="mail-sidebar" bind:this={sidebarEl}>
       <div class="brand">
-        <SesameMailMark size={32} />
+        <SesameMailMark size={24} />
         <span class="brand-wordmark">Sesame Mail</span>
         <button
           type="button"
@@ -3304,7 +3351,7 @@
               <svg class="nav-chevron" class:open={aliasesOpen} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6" /></svg>
             </button>
             {#if aliasesOpen}
-              <div class="nav-sub" id="alias-views">
+              <div class="nav-sub" id="alias-views" transition:unfold>
                 {#each aliasesWithMail as alias (alias.id)}
                   <button
                     type="button"
@@ -3352,7 +3399,7 @@
       </div>
     </aside>
 
-    <main class="workspace" inert={navOpen}>
+    <main class="workspace" class:split={isMailView(activeView)} style={`--list-width: ${preferences.listWidth}px`} inert={navOpen}>
       <header class="view-header" class:narrow={activeView === 'settings'}>
         <h1 bind:this={viewHeadingEl} tabindex="-1">{searching && isMailView(activeView) ? 'Search' : viewTitle(activeView)}</h1>
         {#if isMailView(activeView)}
@@ -3366,7 +3413,7 @@
                 bind:this={searchInputEl}
                 type="search"
                 bind:value={searchQuery}
-                oninput={clearChecks}
+                oninput={uncheckAll}
                 placeholder="Search mail"
                 aria-label="Search mail"
                 aria-keyshortcuts="/"
@@ -3412,33 +3459,47 @@
           class="mail-layout"
           class:message-open={messageOpen && selectedMessage}
           class:dragging={listDragging}
-          class:selecting={checked.size > 0}
-          style={`--list-width: ${preferences.listWidth}px`}
+          class:selecting
           aria-label="Messages"
         >
           <div class="list-panel">
+            {#if viewRows.length > 0 || mailFilter !== 'all' || selecting}
+              <div class="list-tools">
+                {#if selecting}
+                  <label class="select-all">
+                    <input type="checkbox" class="row-check" checked={everyRowPicked} indeterminate={pickedRows.length > 0 && !everyRowPicked} disabled={!listRows.length} onchange={toggleAll} />
+                    Select all
+                  </label>
+                {:else}
+                  <Select label="Filter mail" kind="filter" options={filterOptions} value={mailFilter} onpick={chooseFilter} icon={actionIcon} />
+                {/if}
+                <button
+                  type="button"
+                  class="select-button"
+                  class:done={selecting}
+                  aria-label={selecting ? 'Done selecting' : 'Select messages'}
+                  title={selecting ? undefined : 'Select messages'}
+                  onclick={() => (selecting ? clearChecks() : (selectMode = true))}
+                >
+                  {#if selecting}<span>Done</span>{:else}{@render actionIcon('select')}{/if}
+                </button>
+              </div>
+            {/if}
             {#if searchNote}
               <p class="search-note" role="status">{searchNote}</p>
             {/if}
 
-            {#if checked.size > 0}
-              <SelectionBar
-                count={checked.size}
-                total={listRows.length}
-                actions={checkedActions()}
-                more={moreCheckedActions()}
-                icon={actionIcon}
-                onall={checkAll}
-                onclear={(event) => void clearSelection(event)}
-              />
+            {#if pickedRows.length > 0}
+              <SelectionBar count={pickedRows.length} actions={checkedActions()} more={moreCheckedActions()} icon={actionIcon} />
             {/if}
 
-            {#key `${activeView}:${currentFolderId}:${activeAliasId}`}
+            {#key `${activeView}:${currentFolderId}:${activeAliasId}:${mailFilter}`}
             <MessageList
               bind:this={messageList}
               items={listRows}
+              loaded={viewRows.length}
               hasMore={folderHasMore}
-              resetKey={`${activeView}:${currentFolderId}:${activeAliasId}:${searchQuery}`}
+              resetKey={`${activeView}:${currentFolderId}:${activeAliasId}:${mailFilter}:${searchQuery}`}
               onNearEnd={() => void workspace.loadMore(currentFolderId)}
               onShown={(rows) => (shownMessages = rows.map((item) => item.row.latest))}
             >
@@ -3462,6 +3523,7 @@
                     data-message-id={msg.id}
                     class:selected={current}
                     aria-current={current ? 'true' : undefined}
+                    aria-pressed={selecting ? checked.has(item.id) : undefined}
                     class:unread={item.row.unread > 0}
                     onclick={(event) => openRow(item, event)}
                   >
@@ -3492,10 +3554,9 @@
               {/snippet}
               {#snippet empty()}
                 <div class="empty-state">
-                  {#if searching}
-                    <p aria-live="polite">No messages match your search.</p>
-                  {:else}
-                    <p>{folderHasMore ? 'Loading mail.' : emptyText(activeView)}</p>
+                  <p aria-live="polite">{emptyText(activeView)}</p>
+                  {#if mailFilter !== 'all'}
+                    <button type="button" class="secondary-button" onclick={() => chooseFilter('all')}>Show all mail</button>
                   {/if}
                 </div>
               {/snippet}
@@ -4003,14 +4064,10 @@
                 </div>
                 <form class="stacked-form" onsubmit={(e) => void handleSaveIdentity(e)}>
                   {#if identities.length > 1}
-                    <label class="field">
-                      <span>Address</span>
-                      <select value={identityId} onchange={(event) => chooseIdentity(event.currentTarget.value)}>
-                        {#each identities as identity (identity.id)}
-                          <option value={identity.id}>{identity.email}</option>
-                        {/each}
-                      </select>
-                    </label>
+                    <div class="field">
+                      <span aria-hidden="true">Address</span>
+                      <Select label="Address" options={identities.map(({ id, email }) => ({ value: id, label: email }))} value={identityId} onpick={chooseIdentity} />
+                    </div>
                   {/if}
                   <label class="field">
                     <span>Name shown to people you write to</span>

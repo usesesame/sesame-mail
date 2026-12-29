@@ -1,8 +1,13 @@
-import { fireEvent, screen } from '@testing-library/svelte'
+import { fireEvent, screen, within } from '@testing-library/svelte'
 
 export async function openSettings(): Promise<void> {
   await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
   await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }))
+}
+
+export async function pick(trigger: HTMLElement, option: string): Promise<void> {
+  await fireEvent.click(trigger)
+  await fireEvent.click(within(trigger.parentElement!).getByRole('menuitemradio', { name: option }))
 }
 
 export async function pasteKey(armored: string, passphrase: string): Promise<void> {

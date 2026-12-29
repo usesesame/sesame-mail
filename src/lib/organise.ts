@@ -165,12 +165,21 @@ export function conversationRows(
   return rows.sort((a, b) => timeOf(b.latest) - timeOf(a.latest) || (a.key < b.key ? -1 : 1))
 }
 
+export type MailFilter = 'all' | 'unread' | 'starred' | 'files'
+
+export function passesFilter(row: ConversationRow, filter: MailFilter): boolean {
+  if (filter === 'unread') return row.unread > 0
+  if (filter === 'starred') return row.flagged
+  if (filter === 'files') return row.hasAttachment
+  return true
+}
+
 export function isTypingTarget(target: EventTarget | null): boolean {
   if (!target || typeof (target as Element).closest !== 'function') return false
   const element = target as HTMLElement
   if (element.isContentEditable) return true
   if (element.matches('input.row-check')) return false
-  return Boolean(element.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], dialog, [role="dialog"], [role="alertdialog"], [data-composer]'))
+  return Boolean(element.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], dialog, [role="dialog"], [role="alertdialog"], [role="menu"], [data-composer]'))
 }
 
 export type Shortcut =

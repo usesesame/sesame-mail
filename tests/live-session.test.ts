@@ -4,7 +4,7 @@ import App from '../src/App.svelte'
 import { DraftManager } from '../src/lib/drafts.svelte'
 import { NoticeCenter } from '../src/lib/notices.svelte'
 import { ACCOUNT_API, ADDRESS, FakeServer, ISSUER, JMAP, endLiveSession, json, startLiveSession } from './support/liveServer'
-import { openSettings, newPassphrase } from './support/ui'
+import { openSettings, newPassphrase, pick } from './support/ui'
 
 let server: FakeServer
 
@@ -74,7 +74,6 @@ describe('signed-in mail', () => {
     }))
     await signIn()
     await compose('lena@example.test')
-    const from = document.querySelector('[data-composer] select') as HTMLSelectElement
     expect(document.querySelector('[data-composer]')?.textContent).toContain('Personal signature')
     if (space !== undefined) {
       await fireEvent.click(screen.getByRole('button', { name: 'Plain text' }))
@@ -87,7 +86,7 @@ describe('signed-in mail', () => {
       if (mode === 'plain' || mode === 'converted') await fireEvent.click(screen.getByRole('button', { name: 'Plain text' }))
     }
     if (mode === 'converted' || space !== undefined) await fireEvent.click(screen.getByRole('button', { name: 'Rich text' }))
-    await fireEvent.change(from, { target: { value: email } })
+    await pick(screen.getByRole('button', { name: 'From' }), email)
     expect(document.querySelector('[data-composer]')?.textContent).not.toContain('Personal signature')
     if (mode === 'missing') {
       await fireEvent.click(screen.getByRole('button', { name: 'Send' }))

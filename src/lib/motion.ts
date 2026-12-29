@@ -1,7 +1,8 @@
-import { cubicOut } from 'svelte/easing'
+import { cubicOut, quintOut } from 'svelte/easing'
 import type { AnimationConfig } from 'svelte/animate'
 import type { TransitionConfig } from 'svelte/transition'
 
+const GLIDE = 'cubic-bezier(.22, 1, .36, 1)'
 const TURN_MS = 600
 const SMALLEST_FINISH = 0.25
 
@@ -15,14 +16,27 @@ export function letGoOfFocus(node: Element): void {
   if (held instanceof HTMLElement && node.contains(held)) held.blur()
 }
 
-export function appear(_node: Element, { y = -4, duration = 160 }: { y?: number; duration?: number } = {}): TransitionConfig {
+export function appear(_node: Element, { y = -6, duration = 300 }: { y?: number; duration?: number } = {}): TransitionConfig {
   if (isCalm()) return { duration: 0 }
-  return { duration, easing: cubicOut, css: (t, u) => `opacity: ${t}; transform: translateY(${u * y}px) scale(${1 - u * 0.03})` }
+  return { duration, easing: quintOut, css: (t, u) => `opacity: ${Math.min(1, t * 1.6)}; transform: translateY(${u * y}px)` }
 }
 
 export function vanish(node: Element, { y = -4, duration = 100 }: { y?: number; duration?: number } = {}): TransitionConfig {
   letGoOfFocus(node)
-  return appear(node, { y, duration })
+  if (isCalm()) return { duration: 0 }
+  return { duration, easing: cubicOut, css: (t, u) => `opacity: ${t}; transform: translateY(${u * y}px)` }
+}
+
+export function slip(node: Element, { duration = 420 }: { duration?: number } = {}): TransitionConfig {
+  letGoOfFocus(node)
+  if (isCalm()) return { duration: 0 }
+  return { duration, easing: duration > 200 ? quintOut : cubicOut, css: (_t, u) => `transform: translateY(calc(${u} * (100% + 2rem)))` }
+}
+
+export function unfold(node: HTMLElement): TransitionConfig {
+  if (isCalm()) return { duration: 0 }
+  const height = node.offsetHeight
+  return { duration: 360, easing: quintOut, css: (t) => `overflow: clip; opacity: ${t}; height: ${t * height}px` }
 }
 
 export function slideAway(node: Element, { skip = false }: { skip?: boolean } = {}): TransitionConfig {
@@ -84,9 +98,9 @@ export function settleOn(node: Element, key: string | undefined) {
       if (!next || isCalm()) return
       for (const part of node.children) {
         if (part.matches('.reading-head')) continue
-        part.animate([{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], {
-          duration: 220,
-          easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+        part.animate([{ opacity: 0.3, transform: 'translateY(1.5rem)' }, { opacity: 1, offset: 0.2 }, { opacity: 1, transform: 'none' }], {
+          duration: 540,
+          easing: GLIDE,
         })
       }
     },

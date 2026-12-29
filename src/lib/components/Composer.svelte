@@ -8,6 +8,7 @@
   import type { MailAddress } from '../types'
   import RecipientField from './RecipientField.svelte'
   import RichEditor from './RichEditor.svelte'
+  import Select from './Select.svelte'
 
   const {
     draft,
@@ -269,14 +270,10 @@
 
   <div class="composer-fields">
     {#if fromOptions.length > 1}
-      <label class="from-field">
-        <span class="recipient-label">From</span>
-        <select value={draft.from} onchange={(event) => update({ from: event.currentTarget.value })}>
-          {#each fromOptions as option (option)}
-            <option value={option}>{option}</option>
-          {/each}
-        </select>
-      </label>
+      <div class="from-field">
+        <span class="recipient-label" aria-hidden="true">From</span>
+        <Select label="From" options={fromOptions.map((option) => ({ value: option, label: option }))} value={draft.from} onpick={(from) => update({ from })} />
+      </div>
     {/if}
     <div class="to-row">
       <RecipientField label="To" values={draft.to} {contacts} autofocus={!inline && draft.to.length === 0} onChange={(to) => update({ to })} />
