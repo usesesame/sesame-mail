@@ -1045,7 +1045,7 @@ describe('a key backup in the account', () => {
     await newPassphrase(PASS, 'Create key')
     await waitFor(() => expect(server.keyBackup.fingerprint).toBe(FP_B))
     expect(JSON.stringify(uploads()[0].body)).not.toContain('PRIVATE KEY')
-    await screen.findByText('On. Your passphrase is all you need on a new device.')
+    await screen.findByText('On. Your passphrase opens your mail on a new device.')
     await newDevice()
     await screen.findByText('Locked')
     await screen.findByLabelText('Unlock passphrase')
@@ -1179,7 +1179,7 @@ describe('a key backup in the account', () => {
       startLiveSession(server)
       await signIn()
       await openEncryption()
-      await screen.findByText('On. Your passphrase is all you need on a new device.')
+      await screen.findByText('On. Your passphrase opens your mail on a new device.')
     }
 
     it('opens the new key when it has the same passphrase, and keeps it here', async () => {
@@ -1219,6 +1219,114 @@ describe('a key backup in the account', () => {
       await waitFor(() => expect(screen.getByRole('alert').textContent).toContain(REPLACED))
       await enterPassphrase('another copper lantern tide')
       await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+    })
+  })
+
+  describe('when the account holds the backup back until the person confirms', () => {
+    const held = () => json({ ...server.keyBackup, sealed: null, needsConfirmation: true })
+    const confirmed = () => json({ ...server.keyBackup, needsConfirmation: false })
+
+    it('asks to confirm on a new device, then opens with the passphrase', async () => {
+      server.keyBackup = { version: 1, fingerprint: FP_A, sealed: seal() }
+      server.route(`GET ${BACKUP}`, held)
+      await signIn()
+      await openEncryption()
+      const confirm = await screen.findByRole('button', { name: "Confirm it's you" })
+      expect(screen.queryByLabelText('Unlock passphrase')).toBeNull()
+      expect(screen.getByText('On. Your passphrase opens your mail on a new device.')).toBeTruthy()
+      await fireEvent.click(confirm)
+      await waitFor(() => expect(keys.left).toHaveLength(1))
+      expect(new URL(keys.left[0]).searchParams.get('prompt')).toBe('login')
+
+      cleanup()
+      server.route(`GET ${BACKUP}`, confirmed)
+      startLiveSession(server)
+      render(App)
+      await screen.findByLabelText('Unlock passphrase')
+      expect(screen.getByText('Open on other devices')).toBeTruthy()
+      await enterPassphrase(PASS)
+      await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+    })
+
+    it('goes back to the message and folder the person was reading', async () => {
+      server.keyBackup = { version: 1, fingerprint: FP_A, sealed: seal() }
+      server.route(`GET ${BACKUP}`, held)
+      server.mailboxes = [
+        { id: 'mb-in', name: 'Inbox', role: 'inbox' },
+        { id: 'mb-trips', name: 'Trips', role: null },
+      ]
+      server.messages = [['m-inbox', 'mb-in'], ['m-first', 'mb-trips'], ['m-second', 'mb-trips']].map(([id, folder], index) => ({
+        id, mailboxIds: { [folder]: true }, subject: `Sealed ${id}`, from: [{ name: 'Lena', email: 'lena@example.test' }], receivedAt: `2026-12-0${9 - index}T10:00:00Z`, keywords: { $seen: true },
+        textBody: [{ partId: '1' }], bodyValues: { '1': { value: '-----BEGIN PGP MESSAGE-----\n\nwcBMA0fake9902\n-----END PGP MESSAGE-----' } },
+      }))
+      const reading = () => document.querySelector('.message-row[aria-current="true"]')?.getAttribute('data-message-id')
+      await signIn()
+      await fireEvent.click(screen.getAllByRole('button', { name: /^Trips/ })[0])
+      await waitFor(() => expect(document.querySelector('[data-message-id="m-second"]')).toBeTruthy())
+      await fireEvent.click(document.querySelector('[data-message-id="m-second"]')!)
+      await fireEvent.click(await screen.findByRole('button', { name: "Confirm it's you" }))
+      await waitFor(() => expect(keys.left).toHaveLength(1))
+
+      cleanup()
+      server.route(`GET ${BACKUP}`, confirmed)
+      startLiveSession(server)
+      render(App)
+      await waitFor(() => expect(reading()).toBe('m-second'))
+      expect(document.querySelector('[data-message-id="m-inbox"]')).toBeNull()
+      expect(await screen.findByLabelText('Unlock passphrase')).toBeTruthy()
+    })
+
+    it('keeps the key file way open', async () => {
+      server.keyBackup = { version: 1, fingerprint: FP_A, sealed: seal() }
+      server.route(`GET ${BACKUP}`, held)
+      await signIn()
+      await openEncryption()
+      await fireEvent.click(await screen.findByRole('button', { name: 'Use a key file instead' }))
+      await unlockA()
+      await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+      expect(keys.left).toEqual([])
+    })
+
+    it('still saves, changes and turns off the backup', async () => {
+      server.keyBackup = { version: 4, fingerprint: FP_B, sealed: seal() }
+      server.route(`GET ${BACKUP}`, held)
+      await signIn()
+      await openEncryption()
+      await unlockA()
+      await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+      await fireEvent.click(await screen.findByRole('button', { name: 'Turn on' }))
+      await newPassphrase(PASS, 'Save')
+      await waitFor(() => expect(server.keyBackup).toMatchObject({ version: 5, fingerprint: FP_A }))
+      cleanup()
+      startLiveSession(server)
+      await signIn()
+      await openEncryption()
+      await fireEvent.click(await screen.findByRole('button', { name: 'Turn off' }))
+      await fireEvent.click(screen.getByRole('button', { name: 'Turn off' }))
+      await waitFor(() => expect(server.keyBackup).toEqual({ version: 6, fingerprint: null, sealed: null }))
+    })
+
+    it('opens with the copy in this browser without asking, and offers to confirm when that fails', async () => {
+      await signIn()
+      await openEncryption()
+      await pasteKey(ARMOR_A, PASS)
+      await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+      await settle()
+      server.keyBackup = { version: 2, fingerprint: FP_A, sealed: seal() }
+      server.route(`GET ${BACKUP}`, held)
+      cleanup()
+      startLiveSession(server)
+      await signIn()
+      await openEncryption()
+      await screen.findByText('On. Your passphrase opens your mail on a new device.')
+      await screen.findByLabelText('Unlock passphrase')
+      expect(screen.queryByRole('button', { name: "Confirm it's you" })).toBeNull()
+      await enterPassphrase('another copper lantern tide')
+      await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Wrong passphrase.'))
+      expect(screen.getByRole('button', { name: "Confirm it's you" })).toBeTruthy()
+      await enterPassphrase(PASS)
+      await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+      expect(keys.left).toEqual([])
     })
   })
 

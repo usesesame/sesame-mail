@@ -21,6 +21,7 @@
   import Toast from './lib/components/Toast.svelte'
   import { collectContacts } from './lib/contacts'
   import { COPY_LEFT_MESSAGE, DraftManager, formatSendTime, partlyCanceledMessage } from './lib/drafts.svelte'
+  import { keepForAfterConfirming, takeAfterConfirming, type AfterConfirming } from './lib/afterConfirming'
   import { AppPasswords } from './lib/appPasswords.svelte'
   import { MailAliases } from './lib/mailAliases.svelte'
   import { SenderDetails } from './lib/senderDetails.svelte'
@@ -296,6 +297,8 @@
   let changingBackup = $state(false)
   const hasLockedCopy = $derived(deviceKeyStored || keyBackup === 'saved')
   const passphraseIsEnough = $derived(hasLockedCopy && !useKeyFile)
+  const backupHeldBack = $derived(keyBackup === 'saved' && sealedBackup?.needsConfirmation === true)
+  const confirmFirst = $derived(backupHeldBack && !deviceKeyStored && !useKeyFile)
   const findingKey = $derived(reopeningKey || (keyBackup === 'loading' && !deviceKeyStored))
   let unlockedPrivateKey = $state.raw<OpenPGP.PrivateKey | null>(null)
   let e2eeContext = $state.raw<E2eeContext | null>(null)
@@ -325,7 +328,10 @@
   const notices = new NoticeCenter()
   const sender = new SenderDetails({ client: () => jmapClient, primaryAddress: () => accountAddress, notices, guard }, isDemoMode ? 'Mira Kalne' : '')
   const aliases = new MailAliases({ api: () => accountApi, notices, guard }, isDemoMode ? createDemoAliases() : [])
-  const appPasswords = new AppPasswords({ api: () => accountApi, notices, guard }, isDemoMode ? createDemoAppPasswords() : [])
+  const appPasswords = new AppPasswords(
+    { api: () => accountApi, notices, guard, confirmPerson: (label) => leaveToConfirm({ account: accountAddress, next: 'app-password', label }) },
+    isDemoMode ? createDemoAppPasswords() : [],
+  )
   const drafts: DraftManager = new DraftManager({
     client: () => jmapClient,
     mailboxIds: () => store.ids,
@@ -702,14 +708,14 @@
     closeNav()
   }
 
-  function openMailFolder(folderId: string): void {
+  async function openMailFolder(folderId: string): Promise<void> {
     showEverything()
     activeView = 'folder'
     activeFolderId = folderId
     activeAliasId = ''
     messageOpen = false
     closeNav()
-    void workspace.openFolder(folderId)
+    await workspace.openFolder(folderId)
   }
 
   function openCompose(): void {
@@ -1213,6 +1219,7 @@
     authBusy = true
     authError = ''
     forgetSignedOut()
+    takeAfterConfirming()
     try {
       const cfg = oidcConfig()
       const endpoints = await discoverOidcEndpoints(cfg.issuer)
@@ -1222,6 +1229,47 @@
       authError = err instanceof Error ? err.message : 'Unable to start sign-in.'
       authBusy = false
     }
+  }
+
+  async function leaveToConfirm(plan: AfterConfirming): Promise<void> {
+    const gen = guard.snapshot()
+    const saved = await drafts.saveAll()
+    if (!guard.isCurrent(gen)) return
+    if (!saved) {
+      notices.showError("An open draft isn't saved yet. Try again, or close it first.")
+      return
+    }
+    try {
+      const cfg = oidcConfig()
+      const endpoints = oidcEndpoints ?? (await discoverOidcEndpoints(cfg.issuer))
+      const req = await buildAuthorizationRequest(cfg, window.sessionStorage, endpoints, true)
+      if (!guard.isCurrent(gen)) return
+      keepForAfterConfirming(plan)
+      navigateTo(req.url)
+    } catch {
+      if (guard.isCurrent(gen)) notices.showError("The page to confirm it's you didn't open. Try again.")
+    }
+  }
+
+  async function continueAfterConfirming(plan: AfterConfirming): Promise<void> {
+    if (plan.next === 'mail') {
+      if (plan.account !== accountAddress) return
+      if (plan.folderId) await openMailFolder(plan.folderId)
+      const message = store.get(plan.messageId)
+      if (message) showMessage(message)
+      return
+    }
+    if (plan.account !== accountAddress) {
+      notices.showError('You signed in to another account, so nothing was changed.')
+      return
+    }
+    if (plan.next === 'app-password') {
+      openSettings('apps')
+      appPasswords.newLabel = plan.label
+      await appPasswords.create(true)
+      return
+    }
+    await openUnlock()
   }
 
   async function hydrateLiveWorkspace(tokens: LiveTokens): Promise<void> {
@@ -2278,6 +2326,7 @@
 
   const ACCOUNT_KEY_UNCHECKED_MESSAGE = "That passphrase doesn't open the key in this browser, and we couldn't check your account. Try again later."
   const KEY_REPLACED_MESSAGE = 'Your key was replaced on another device. Enter the passphrase you chose there.'
+  const NEW_KEY_HELD_BACK_MESSAGE = 'Your key was replaced on another device.'
 
   async function isPublishedKey(armored: string, passphrase: string): Promise<boolean> {
     const key = await unlockPrivateKey(armored, passphrase)
@@ -2295,6 +2344,7 @@
         if (!guard.isCurrent(gen)) return ''
         const replaced = onDevice !== null && !(await isPublishedKey(onDevice, passphrase))
         if (!guard.isCurrent(gen)) return ''
+        if (replaced && backupHeldBack) return NEW_KEY_HELD_BACK_MESSAGE
         const backup = keyBackup === 'saved' ? sealedBackup?.sealed : null
         const inAccount = backup && (onDevice === null || replaced) ? await openKeyBackup(backup, account, keyFingerprint, passphrase) : null
         if (!guard.isCurrent(gen)) return ''
@@ -2700,6 +2750,7 @@
       const gen = guard.snapshot()
       const params = new URLSearchParams(window.location.search)
       window.history.replaceState({}, '', '/')
+      const plan = takeAfterConfirming()
       const cfg = oidcConfig()
       void discoverOidcEndpoints(cfg.issuer)
         .then((endpoints) => {
@@ -2712,7 +2763,9 @@
           const tokens = new LiveTokens(activeSession, (refreshToken) => renewAccess(cfg, endpoints, refreshToken))
           liveTokens = tokens
           await hydrateLiveWorkspace(tokens)
-          if (guard.isCurrent(gen)) session = activeSession
+          if (!guard.isCurrent(gen)) return
+          session = activeSession
+          if (plan) void continueAfterConfirming(plan)
         })
         .catch((err: unknown) => {
           if (!guard.isCurrent(gen)) return
@@ -3517,6 +3570,8 @@
                       onunlock={unlockKey}
                       hasLockedCopy={hasLockedCopy}
                       onsource={(file) => void chooseKeySource(file)}
+                      onconfirm={backupHeldBack ? () => void leaveToConfirm({ account: accountAddress, next: 'mail', messageId: selectedMessage?.id ?? '', folderId: activeView === 'folder' ? activeFolderId : '' }) : undefined}
+                      {confirmFirst}
                     />
                   </section>
                 {/if}
@@ -3774,7 +3829,7 @@
                       <p class="row-note">Unlock your mail to read what's in it and send encrypted mail. Drafts you write while it's locked aren't encrypted.</p>
                     </div>
                   </div>
-                  <KeyUnlock bind:this={unlockForm} stored={passphraseIsEnough} {hasLockedCopy} onunlock={unlockKey} onsource={(file) => void chooseKeySource(file)} />
+                  <KeyUnlock bind:this={unlockForm} stored={passphraseIsEnough} {hasLockedCopy} onunlock={unlockKey} onsource={(file) => void chooseKeySource(file)} onconfirm={backupHeldBack ? () => void leaveToConfirm({ account: accountAddress, next: 'encryption' }) : undefined} {confirmFirst} />
                 {:else}
                   <div class="list-row">
                     <div>
@@ -3794,7 +3849,7 @@
                         {:else if keyBackup === 'failed'}
                           Couldn't check this right now.
                         {:else if keyBackup === 'saved'}
-                          {confirmBackupOff ? "You'll need your key file on a new device and after you sign out." : 'On. Your passphrase is all you need on a new device.'}
+                          {confirmBackupOff ? "You'll need your key file on a new device and after you sign out." : 'On. Your passphrase opens your mail on a new device.'}
                         {:else if unlockedPrivateKey}
                           Saves a locked copy of your key in your account that Sesame can't open. Without it, you need your key file after you sign out.
                         {:else}

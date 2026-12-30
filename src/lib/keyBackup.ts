@@ -35,7 +35,7 @@ export function passphraseProblem(passphrase: string, account = ''): string {
 }
 
 export function backupMatches(backup: SealedKeyBackup, fingerprint: string): boolean {
-  return Boolean(backup.sealed && backup.fingerprint && fingerprint) && normalizeFingerprint(backup.fingerprint ?? '') === normalizeFingerprint(fingerprint)
+  return Boolean((backup.sealed || backup.needsConfirmation) && backup.fingerprint && fingerprint) && normalizeFingerprint(backup.fingerprint ?? '') === normalizeFingerprint(fingerprint)
 }
 
 export async function sealKeyBackup(lockedKey: string, account: string, fingerprint: string, passphrase: string): Promise<string> {

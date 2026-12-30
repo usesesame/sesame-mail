@@ -230,6 +230,10 @@ export function isDraftEmpty(draft: ComposeDraft): boolean {
   return !draft.to.length && !draft.cc.length && !draft.bcc.length && !draft.subject.trim() && !body && !draft.attachments.length
 }
 
+function needsSaving(draft: ComposeDraft): boolean {
+  return draft.serverId ? draft.version !== draft.savedVersion : !isDraftEmpty(draft)
+}
+
 export function formatSendTime(date: Date): string {
   return date.toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit', day: 'numeric', month: 'short' })
 }
@@ -629,6 +633,11 @@ export class DraftManager {
     if (patch.state === 'minimised') void this.flush(key)
   }
 
+  async saveAll(): Promise<boolean> {
+    await Promise.all(this.visible.map((draft) => this.flush(draft.key)))
+    return this.visible.every((draft) => !needsSaving(draft))
+  }
+
   private schedule(key: string): void {
     const existing = this.timers.get(key)
     if (existing) clearTimeout(existing)
@@ -716,8 +725,7 @@ export class DraftManager {
     const draft = this.find(key)
     if (!draft || draft.closed === 'discarded') return
     const version = draft.version
-    if (version === draft.savedVersion && draft.serverId) return
-    if (!draft.serverId && isDraftEmpty(draft)) return
+    if (!needsSaving(draft)) return
     const client = this.deps.client()
     let context: E2eeContext | null = null
     if (draft.sealed || quotesEncryptedMail(draft)) {

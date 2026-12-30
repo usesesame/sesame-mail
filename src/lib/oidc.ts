@@ -188,6 +188,7 @@ export async function buildAuthorizationRequest(
   config: OidcConfig,
   storage: Storage = window.sessionStorage,
   endpoints?: OidcEndpoints,
+  confirmPerson = false,
 ): Promise<{ url: string; state: string; nonce: string; codeVerifier: string }> {
   const resolved = endpoints ?? defaultOidcEndpoints(config.issuer)
   assertSafeEndpoint(resolved.authorizationEndpoint)
@@ -211,6 +212,7 @@ export async function buildAuthorizationRequest(
   authorize.searchParams.set('nonce', nonce)
   authorize.searchParams.set('code_challenge', codeChallenge)
   authorize.searchParams.set('code_challenge_method', 'S256')
+  if (confirmPerson) authorize.searchParams.set('prompt', 'login')
 
   return { url: authorize.toString(), state, nonce, codeVerifier }
 }

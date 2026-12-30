@@ -1,4 +1,4 @@
-import type { MailAccountApi } from './accountApi'
+import { needsConfirmation, type MailAccountApi } from './accountApi'
 import type { NoticeCenter } from './notices.svelte'
 import { randomHex } from './randomHex'
 import type { SessionGuard } from './sessionGuard'
@@ -8,6 +8,7 @@ export interface AppPasswordDeps {
   api: () => MailAccountApi | null
   notices: NoticeCenter
   guard: SessionGuard
+  confirmPerson: (label: string) => Promise<void>
 }
 
 export class AppPasswords {
@@ -33,7 +34,7 @@ export class AppPasswords {
     this.hideSecret()
   }
 
-  async create(): Promise<void> {
+  async create(confirmed = false): Promise<void> {
     const { notices, guard } = this.deps
     const api = this.deps.api()
     const label = this.newLabel.trim()
@@ -46,6 +47,10 @@ export class AppPasswords {
         this.added({ id: created.id, label: created.label, createdAt: created.createdAt }, label, created.secret)
       } catch (err) {
         if (!guard.isCurrent(gen)) return
+        if (!confirmed && needsConfirmation(err)) {
+          await this.deps.confirmPerson(label)
+          return
+        }
         notices.showError(err instanceof Error ? err.message : 'Unable to create app password.')
       }
       return
