@@ -15,10 +15,16 @@
   import GeneralSettings from './lib/components/GeneralSettings.svelte'
   import ComposeSettings from './lib/components/ComposeSettings.svelte'
   import AccountSettings from './lib/components/AccountSettings.svelte'
+  import AddressSettings from './lib/components/AddressSettings.svelte'
+  import AppPasswordSettings from './lib/components/AppPasswordSettings.svelte'
   import SwitchRow from './lib/components/SwitchRow.svelte'
   import Toast from './lib/components/Toast.svelte'
   import { collectContacts } from './lib/contacts'
   import { COPY_LEFT_MESSAGE, DraftManager, formatSendTime, partlyCanceledMessage } from './lib/drafts.svelte'
+  import { AppPasswords } from './lib/appPasswords.svelte'
+  import { MailAliases } from './lib/mailAliases.svelte'
+  import { SenderDetails } from './lib/senderDetails.svelte'
+  import { focusAfterRender } from './lib/focus'
   import { NoticeCenter } from './lib/notices.svelte'
   import { slidingSelection } from './lib/slidingSelection'
   import { settleOn, turning, unfold } from './lib/motion'
@@ -37,11 +43,7 @@
   import { collectEncryptedArmor, exportMessageToEml, exportMessagesToMbox, leftOutMessage, safeExportFilename } from './lib/export'
   import {
     JmapClient,
-    cleanIdentityInput,
-    MAX_DISPLAY_NAME_LENGTH,
-    MAX_SIGNATURE_LENGTH,
     SEND_LATER_LIMIT_SECONDS,
-    type MailIdentity,
     type ScheduledSend,
   } from './lib/jmap'
   import {
@@ -112,8 +114,6 @@
   import Dialog from './lib/components/Dialog.svelte'
   import type {
     FolderRole,
-    MailAlias,
-    MailAppPassword,
     MailCustomDomain,
     MailFolder,
     MailMessage,
@@ -170,12 +170,6 @@
     }
   }
 
-  function randomHex(byteCount: number): string {
-    const bytes = new Uint8Array(byteCount)
-    crypto.getRandomValues(bytes)
-    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
-  }
-
   const runtime = readRuntimeConfig(import.meta.env)
   const hasAnyLiveEnv = Boolean(runtime.oidcIssuer || runtime.jmapUrl || runtime.accountApiUrl)
   const isLiveConfigured = Boolean(runtime.oidcIssuer && runtime.jmapUrl && runtime.accountApiUrl)
@@ -223,18 +217,8 @@
   let billingOn = $state(false)
   let quotaBytes = $state(isDemoMode ? 15_000_000_000 : 0)
   let usedBytes = $state(isDemoMode ? 2_140_000_000 : 0)
-  let identityId = $state('')
-  let identities = $state<MailIdentity[]>([])
   let alertNote = $state('')
   const notifier = new MailNotifier(browserNotifyDeps())
-  let displayName = $state(isDemoMode ? 'Mira Kalne' : '')
-  let signature = $state('')
-  let nameDraft = $state(isDemoMode ? 'Mira Kalne' : '')
-  let signatureDraft = $state('')
-  let identityBusy = $state(false)
-  let identityError = $state('')
-  let newAppPasswordSecret = $state('')
-  let newAppPasswordLabel = $state('')
   const store = new MailStore({ localCounts: isDemoMode })
   const searchIndex = new MailSearchIndex()
   let messages = $state.raw<MailMessage[]>([])
@@ -284,21 +268,15 @@
   let listedInFilter = $state.raw(new Set<string>())
   let checkAnchor = ''
   let mailDialog = $state<MailDialog | null>(null)
-  let aliases = $state<MailAlias[]>(isDemoMode ? createDemoAliases() : [])
   let domains = $state.raw<MailCustomDomain[]>([])
-  let appPasswords = $state<MailAppPassword[]>(isDemoMode ? createDemoAppPasswords() : [])
   let selectedId = $state<string>(isDemoMode ? 'msg-shipment-1' : '')
   let searchQuery = $state('')
   let showSecurityDetail = $state(false)
   let imagesShownFor = $state.raw<ReadonlySet<string>>(new Set())
-  let aliasPendingOff = $state('')
   let viewHeadingEl = $state<HTMLHeadingElement | null>(null)
   let navToggleEl = $state<HTMLButtonElement | null>(null)
   let sidebarEl = $state<HTMLElement | null>(null)
   let listDragging = $state(false)
-  let newAliasLocalPart = $state('')
-  let newAliasNote = $state('')
-  let newPasswordLabel = $state('')
   const openKeys = new OpenKeyStore()
   let openTabs: OpenTabs | null = null
   let liveTokens: LiveTokens | null = null
@@ -345,11 +323,14 @@
 
   const guard = new SessionGuard()
   const notices = new NoticeCenter()
+  const sender = new SenderDetails({ client: () => jmapClient, primaryAddress: () => accountAddress, notices, guard }, isDemoMode ? 'Mira Kalne' : '')
+  const aliases = new MailAliases({ api: () => accountApi, notices, guard }, isDemoMode ? createDemoAliases() : [])
+  const appPasswords = new AppPasswords({ api: () => accountApi, notices, guard }, isDemoMode ? createDemoAppPasswords() : [])
   const drafts: DraftManager = new DraftManager({
     client: () => jmapClient,
     mailboxIds: () => store.ids,
-    displayName: (from) => isDemoMode ? displayName : identityFor(from)?.name ?? '',
-    signature: (from) => isDemoMode ? signature : identityFor(from)?.textSignature ?? null,
+    displayName: (from) => isDemoMode ? sender.name : sender.forAddress(from)?.name ?? '',
+    signature: (from) => isDemoMode ? sender.signature : sender.forAddress(from)?.textSignature ?? null,
     defaultFrom: () => accountAddress || fromOptions[0] || '',
     undoSeconds: () => preferences.undoSendSeconds,
     canHold: () => sendCaps.futureRelease && preferences.undoSendSeconds <= sendCaps.sendLaterLimitSeconds,
@@ -561,8 +542,7 @@
 
   $effect(() => {
     if (activeView !== 'settings' || settingsSection !== 'apps' || !settingsSectionOpen) {
-      newAppPasswordSecret = ''
-      newAppPasswordLabel = ''
+      appPasswords.hideSecret()
     }
   })
 
@@ -646,11 +626,6 @@
     }
   }
 
-  async function focusAfterRender(selector: string): Promise<void> {
-    await tick()
-    document.querySelector<HTMLElement>(selector)?.focus()
-  }
-
   function hasFocus(): boolean {
     const active = document.activeElement
     return active instanceof HTMLElement && active !== document.body && active.isConnected && active.offsetParent !== null
@@ -665,16 +640,6 @@
     const target = rows.find((row) => row.getBoundingClientRect().top >= top) ?? rows[0]
     if (target) target.focus({ preventScroll: true })
     else document.querySelector<HTMLElement>('.search-box input')?.focus()
-  }
-
-  function startTurnOffAlias(aliasId: string): void {
-    aliasPendingOff = aliasId
-    void focusAfterRender(`[data-alias-confirm="${CSS.escape(aliasId)}"] .secondary-button`)
-  }
-
-  function cancelTurnOffAlias(aliasId: string): void {
-    aliasPendingOff = ''
-    void focusAfterRender(`[data-alias-turn-off="${CSS.escape(aliasId)}"]`)
   }
 
   async function openNav(): Promise<void> {
@@ -845,7 +810,7 @@
     }, {}),
   )
 
-  const aliasesWithMail = $derived(aliases.filter((alias) => (aliasCounts[alias.id] ?? 0) > 0))
+  const aliasesWithMail = $derived(aliases.list.filter((alias) => (aliasCounts[alias.id] ?? 0) > 0))
 
   const currentFolderId = $derived.by(() => {
     void storeVersion
@@ -1128,14 +1093,14 @@
 
   const selectedAlias = $derived.by(() => {
     if (!selectedMessage?.deliveredToAliasId) return null
-    return aliases.find((a) => a.id === selectedMessage.deliveredToAliasId) ?? null
+    return aliases.list.find((a) => a.id === selectedMessage.deliveredToAliasId) ?? null
   })
 
   const fromOptions = $derived(
     Array.from(
       new Set([
         ...(accountAddress ? [accountAddress] : []),
-        ...aliases.filter((a) => a.active).map((a) => a.address),
+        ...aliases.list.filter((a) => a.active).map((a) => a.address),
       ]),
     ),
   )
@@ -1182,7 +1147,7 @@
     if (view === 'newsletters') return 'Newsletters'
     if (view === 'packages') return 'Packages'
     if (view === 'receipts') return 'Receipts'
-    if (view === 'alias') return aliases.find((alias) => alias.id === activeAliasId)?.note || 'Alias'
+    if (view === 'alias') return aliases.list.find((alias) => alias.id === activeAliasId)?.note || 'Alias'
     return currentFolder ? folderLabel(currentFolder) : 'Inbox'
   }
 
@@ -1279,7 +1244,7 @@
     needsMailboxActivation = false
     accountAddress = profile.primaryAddress
     void refreshDeviceKey()
-    aliases = Array.isArray(profile.aliases)
+    aliases.list = Array.isArray(profile.aliases)
       ? profile.aliases.map((item) => ({ ...item, note: item.note ?? '' }))
       : []
     domains = Array.isArray(profile.customDomains) ? profile.customDomains : []
@@ -1306,18 +1271,10 @@
       serverPrefsVersion = null
     }
     if (pwList.status === 'fulfilled') {
-      appPasswords = Array.isArray(pwList.value.appPasswords) ? pwList.value.appPasswords : []
+      appPasswords.list = Array.isArray(pwList.value.appPasswords) ? pwList.value.appPasswords : []
     }
     if (identityResult.status === 'fulfilled') {
-      const primary = profile.primaryAddress.toLowerCase()
-      const identity =
-        identityResult.value.find((item) => item.email.toLowerCase() === primary) ?? identityResult.value[0]
-      identities = identityResult.value
-      identityId = identity?.id ?? ''
-      displayName = identity?.name ?? ''
-      signature = identity?.textSignature ?? ''
-      nameDraft = displayName
-      signatureDraft = signature
+      sender.load(identityResult.value)
     }
     if (mailResult.status === 'fulfilled') {
       sessionExpired = false
@@ -1449,9 +1406,10 @@
     session = null
     needsMailboxActivation = false
     accountAddress = ''
-    aliases = []
+    aliases.reset()
+    appPasswords.reset()
+    sender.reset()
     domains = []
-    appPasswords = []
     cacheKey = null
     wakeTimer.stop()
     notifier.stop()
@@ -1470,15 +1428,7 @@
     sendCaps = { futureRelease: false, sendLaterLimitSeconds: 0, uploads: false }
     activeAliasId = ''
     authError = ''
-    identityId = ''
-    identities = []
     alertNote = ''
-    displayName = ''
-    signature = ''
-    nameDraft = ''
-    signatureDraft = ''
-    newAppPasswordSecret = ''
-    newAppPasswordLabel = ''
     planTier = ''
     billingOn = false
     quotaBytes = 0
@@ -1488,7 +1438,6 @@
     navOpen = false
     messageOpen = false
     settingsSectionOpen = false
-    aliasPendingOff = ''
     imagesShownFor = new Set()
     return erased
   }
@@ -1880,25 +1829,6 @@
     if (ids.length) mailDialog = { kind: 'move', ids }
   }
 
-  function identityFor(from: string): MailIdentity | undefined {
-    const wanted = from.trim().toLowerCase()
-    return identities.find((item) => item.email.toLowerCase() === wanted)
-  }
-
-  function primaryIdentityId(): string {
-    const primary = accountAddress.toLowerCase()
-    return (identities.find((item) => item.email.toLowerCase() === primary) ?? identities[0])?.id ?? ''
-  }
-
-  function chooseIdentity(id: string): void {
-    const identity = identities.find((item) => item.id === id)
-    if (!identity) return
-    identityId = id
-    nameDraft = identity.name
-    signatureDraft = identity.textSignature
-    identityError = ''
-  }
-
   function ruleFolders(): Array<{ id: string; name: string }> {
     return folders.filter((folder) => folder.role !== 'drafts' && folder.role !== 'sent' && folder.role !== 'snoozed').map((folder) => ({ id: folder.id, name: folderLabel(folder) }))
   }
@@ -1918,7 +1848,7 @@
   function openBlockDialog(message: MailMessage, ids: string[]): void {
     const email = message.from.email.trim().toLowerCase()
     const at = email.lastIndexOf('@')
-    const own = new Set([accountAddress, ...identities.map((item) => item.email)].map((item) => item.slice(item.lastIndexOf('@') + 1).toLowerCase()))
+    const own = new Set([accountAddress, ...sender.identities.map((item) => item.email)].map((item) => item.slice(item.lastIndexOf('@') + 1).toLowerCase()))
     const domain = at > 0 && !own.has(email.slice(at + 1)) ? email.slice(at + 1) : ''
     const client = jmapClient
     mailDialog = { kind: 'block', email, domain, choice: 'address', ids, foreign: null, blocked: [], checked: !client, error: '', busy: false }
@@ -2118,111 +2048,9 @@
     if (shortcut === 'forward') return void forward(message)
   }
 
-  async function turnOffAlias(aliasId: string): Promise<void> {
-    const existing = aliases.find((a) => a.id === aliasId)
-    aliasPendingOff = ''
-    if (!existing) return
-    const gen = guard.snapshot()
-    if (accountApi) {
-      try {
-        await accountApi.disableAlias(aliasId)
-      } catch (err) {
-        if (!guard.isCurrent(gen)) return
-        notices.showError(err instanceof Error ? err.message : 'Unable to turn off this alias.')
-        return
-      }
-    }
-    if (!guard.isCurrent(gen)) return
-    aliases = aliases.map((item) => (item.id === aliasId ? { ...item, active: false } : item))
-    notices.show(`${existing.address} is turned off.`)
-    void focusAfterRender(`[data-alias-row="${CSS.escape(aliasId)}"]`)
-  }
-
   function askTurnOffAlias(aliasId: string): void {
     openSettings('addresses')
-    startTurnOffAlias(aliasId)
-  }
-
-  async function handleCreateAlias(event: SubmitEvent): Promise<void> {
-    event.preventDefault()
-    const clean = newAliasLocalPart.trim().toLowerCase().replace(/[^a-z0-9._-]/g, '')
-    if (!clean) return
-    if (accountApi) {
-      const gen = guard.snapshot()
-      try {
-        const created = await accountApi.createAlias(clean)
-        if (!guard.isCurrent(gen)) return
-        aliases = [created, ...aliases]
-        newAliasLocalPart = ''
-        newAliasNote = ''
-        notices.show(`Created ${created.address}.`)
-      } catch (err) {
-        if (!guard.isCurrent(gen)) return
-        notices.showError(err instanceof Error ? err.message : 'Unable to create alias.')
-      }
-      return
-    }
-    const suffix = randomHex(2)
-    const created: MailAlias = {
-      id: `alias-${randomHex(6)}`,
-      address: `${clean}-${suffix}@mail.example.test`,
-      note: newAliasNote.trim() || 'Preview alias',
-      active: true,
-      createdAt: new Date().toISOString(),
-    }
-    aliases = [created, ...aliases]
-    newAliasLocalPart = ''
-    newAliasNote = ''
-    notices.show(`Created preview alias ${created.address}.`)
-  }
-
-  async function handleCreateAppPassword(event: SubmitEvent): Promise<void> {
-    event.preventDefault()
-    const label = newPasswordLabel.trim()
-    if (!label) return
-    if (accountApi) {
-      const gen = guard.snapshot()
-      try {
-        const created = await accountApi.createAppPassword(label)
-        if (!guard.isCurrent(gen)) return
-        appPasswords = [
-          { id: created.id, label: created.label, createdAt: created.createdAt },
-          ...appPasswords,
-        ]
-        newPasswordLabel = ''
-        newAppPasswordSecret = created.secret
-        newAppPasswordLabel = label
-      } catch (err) {
-        if (!guard.isCurrent(gen)) return
-        notices.showError(err instanceof Error ? err.message : 'Unable to create app password.')
-      }
-      return
-    }
-    const created: MailAppPassword = {
-      id: `pw-${randomHex(6)}`,
-      label,
-      createdAt: new Date().toISOString(),
-    }
-    appPasswords = [created, ...appPasswords]
-    newPasswordLabel = ''
-    newAppPasswordSecret = `preview-${randomHex(8)}`
-    newAppPasswordLabel = label
-  }
-
-  async function revokeAppPassword(id: string): Promise<void> {
-    const gen = guard.snapshot()
-    if (accountApi) {
-      try {
-        await accountApi.revokeAppPassword(id)
-      } catch (err) {
-        if (!guard.isCurrent(gen)) return
-        notices.showError(err instanceof Error ? err.message : 'Unable to revoke app password.')
-        return
-      }
-    }
-    if (!guard.isCurrent(gen)) return
-    appPasswords = appPasswords.filter((p) => p.id !== id)
-    notices.show('App password revoked.')
+    aliases.startTurnOff(aliasId)
   }
 
   function downloadFile(content: string, filename: string, mimeType: string): void {
@@ -2646,54 +2474,6 @@
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
-  async function handleSaveIdentity(event: SubmitEvent): Promise<void> {
-    event.preventDefault()
-    identityError = ''
-    let clean: { name: string; textSignature: string }
-    try {
-      clean = cleanIdentityInput({ name: nameDraft, textSignature: signatureDraft })
-    } catch (err) {
-      identityError = err instanceof Error ? err.message : 'Unable to save.'
-      return
-    }
-    if (jmapClient) {
-      if (!identityId) {
-        identityError = 'No sending identity is available for this mailbox yet.'
-        return
-      }
-      const gen = guard.snapshot()
-      identityBusy = true
-      try {
-        await jmapClient.updateIdentity(identityId, clean)
-      } catch (err) {
-        if (guard.isCurrent(gen)) identityError = err instanceof Error ? err.message : 'Unable to save.'
-        return
-      } finally {
-        identityBusy = false
-      }
-      if (!guard.isCurrent(gen)) return
-    }
-    identities = identities.map((item) => (item.id === identityId ? { ...item, name: clean.name, textSignature: clean.textSignature } : item))
-    if (!jmapClient || identityId === primaryIdentityId()) {
-      displayName = clean.name
-      signature = clean.textSignature
-    }
-    nameDraft = clean.name
-    signatureDraft = clean.textSignature
-    notices.show('Name and signature saved.')
-  }
-
-  async function copyAppPassword(): Promise<void> {
-    if (!newAppPasswordSecret) return
-    const gen = guard.snapshot()
-    try {
-      await navigator.clipboard.writeText(newAppPasswordSecret)
-      if (guard.isCurrent(gen)) notices.show('App password copied.')
-    } catch {
-      if (guard.isCurrent(gen)) notices.showError('Copy failed. Select the password and copy it by hand.')
-    }
-  }
-
   function encryptedArmor(list: MailMessage[]): ReturnType<typeof collectEncryptedArmor> {
     const client = jmapClient
     return collectEncryptedArmor(list, (blobId) => (client ? client.downloadEncrypted(blobId) : Promise.resolve(null)))
@@ -2836,7 +2616,7 @@
 
   function replyFrom(message: MailMessage): string {
     const aliasFrom = message.deliveredToAliasId
-      ? aliases.find((alias) => alias.id === message.deliveredToAliasId && alias.active)?.address
+      ? aliases.list.find((alias) => alias.id === message.deliveredToAliasId && alias.active)?.address
       : undefined
     return aliasFrom && fromOptions.includes(aliasFrom) ? aliasFrom : accountAddress || fromOptions[0] || ''
   }
@@ -3076,7 +2856,7 @@
 
   {#snippet accountMenu(compact: boolean, placement: 'up' | 'down')}
     <AccountMenu
-      name={displayName}
+      name={sender.name}
       address={accountAddress}
       storage={storageText}
       links={accountLinks}
@@ -3912,7 +3692,7 @@
             {:else if settingsSection === 'compose'}
               <ComposeSettings
                 {preferences}
-                hasSignature={signature !== ''}
+                hasSignature={sender.signature !== ''}
                 onchange={updatePreferences}
                 onEditSignature={() => chooseSettingsSection('addresses')}
               />
@@ -3936,104 +3716,7 @@
                 }}
               />
             {:else if settingsSection === 'addresses'}
-              <h2 class="settings-title">Addresses</h2>
-              <div class="surface-list">
-                <div class="list-row">
-                  <div>
-                    <div class="row-title">Your address</div>
-                    <p class="row-code">{accountAddress}</p>
-                  </div>
-                </div>
-                <form class="stacked-form" onsubmit={(e) => void handleSaveIdentity(e)}>
-                  {#if identities.length > 1}
-                    <div class="field">
-                      <span aria-hidden="true">Address</span>
-                      <Select label="Address" options={identities.map(({ id, email }) => ({ value: id, label: email }))} value={identityId} onpick={chooseIdentity} />
-                    </div>
-                  {/if}
-                  <label class="field">
-                    <span>Name shown to people you write to</span>
-                    <input type="text" bind:value={nameDraft} maxlength={MAX_DISPLAY_NAME_LENGTH} autocomplete="name" />
-                  </label>
-                  <label class="field">
-                    <span>Signature</span>
-                    <textarea rows={3} bind:value={signatureDraft} maxlength={MAX_SIGNATURE_LENGTH}></textarea>
-                  </label>
-                  {#if identityError}
-                    <p class="form-error" role="alert">{identityError}</p>
-                  {/if}
-                  <div class="form-actions">
-                    <button type="submit" class="primary-button" disabled={identityBusy}>
-                      {identityBusy ? 'Saving...' : 'Save'}
-                    </button>
-                  </div>
-                </form>
-              </div>
-
-              <h3 class="section-label">Aliases</h3>
-              <div class="surface-list">
-                {#each aliases as alias (alias.id)}
-                  <div class="list-row" data-alias-row={alias.id} tabindex="-1">
-                    <div>
-                      <div class="row-code">{alias.address}</div>
-                      {#if alias.note}<p class="row-note">{alias.note}</p>{/if}
-                    </div>
-                    {#if !alias.active}
-                      <span class="row-value">Off</span>
-                    {:else if aliasPendingOff !== alias.id}
-                      <button
-                        type="button"
-                        class="secondary-button"
-                        aria-label={`Turn off ${alias.address}`}
-                        data-alias-turn-off={alias.id}
-                        onclick={() => startTurnOffAlias(alias.id)}
-                      >
-                        Turn off
-                      </button>
-                    {/if}
-                  </div>
-                  {#if alias.active && aliasPendingOff === alias.id}
-                    <div
-                      class="list-row"
-                      role="group"
-                      aria-label={`Turn off ${alias.address}`}
-                      aria-describedby={`alias-warning-${alias.id}`}
-                      data-alias-confirm={alias.id}
-                    >
-                      <p class="row-note" id={`alias-warning-${alias.id}`}>Mail sent to this alias will stop arriving. You cannot turn it back on.</p>
-                      <div class="row-actions">
-                        <button type="button" class="secondary-button" onclick={() => cancelTurnOffAlias(alias.id)}>Cancel</button>
-                        <button type="button" class="danger-button" onclick={() => void turnOffAlias(alias.id)}>
-                          Turn off
-                        </button>
-                      </div>
-                    </div>
-                  {/if}
-                {:else}
-                  <p class="list-empty">No aliases yet.</p>
-                {/each}
-                <form class="inline-form" onsubmit={(e) => void handleCreateAlias(e)}>
-                  <input type="text" bind:value={newAliasLocalPart} placeholder="Alias prefix" aria-label="Alias prefix" required />
-                  <input type="text" bind:value={newAliasNote} placeholder="Site or note" aria-label="Site or note" />
-                  <button type="submit" class="secondary-button">New alias</button>
-                </form>
-              </div>
-
-              {#if domains.length > 0}
-                <h3 class="section-label">Custom domains</h3>
-                <div class="surface-list">
-                  {#each domains as domain (domain.id)}
-                    <div class="list-row">
-                      <div>
-                        <div class="row-code row-wrap">{domain.domain}</div>
-                        <p class="row-note">
-                          {domain.status === 'verified' ? 'Ownership verified' : domain.status === 'suspended' ? 'Suspended' : 'Ownership unverified'}
-                        </p>
-                      </div>
-                    </div>
-                  {/each}
-                </div>
-              {/if}
+              <AddressSettings address={accountAddress} {sender} {aliases} {domains} />
             {:else if settingsSection === 'encryption'}
               <h2 class="settings-title">Encryption</h2>
               <p class="settings-intro">
@@ -4172,40 +3855,7 @@
                 </div>
               {/if}
             {:else if settingsSection === 'apps'}
-              <h2 class="settings-title">Mail apps</h2>
-              <p class="settings-intro">Use an app password to read and send mail from another app over IMAP and SMTP.</p>
-              <div class="surface-list">
-                {#if newAppPasswordSecret}
-                  <div class="list-row new-secret">
-                    <div>
-                      <div class="row-title">Password for {newAppPasswordLabel}</div>
-                      <p class="row-code row-wrap">{newAppPasswordSecret}</p>
-                      <p class="row-note">Copy it now. It is not shown again.</p>
-                    </div>
-                    <div class="row-actions">
-                      <button type="button" class="secondary-button" onclick={() => void copyAppPassword()}>Copy</button>
-                      <button type="button" class="secondary-button" onclick={() => { newAppPasswordSecret = ''; newAppPasswordLabel = '' }}>Done</button>
-                    </div>
-                  </div>
-                {/if}
-                {#each appPasswords as pw (pw.id)}
-                  <div class="list-row">
-                    <div>
-                      <div class="row-title">{pw.label}</div>
-                      <p class="row-note">Created {pw.createdAt.slice(0, 10)}</p>
-                    </div>
-                    <button type="button" class="secondary-button" onclick={() => void revokeAppPassword(pw.id)}>
-                      Revoke
-                    </button>
-                  </div>
-                {:else}
-                  <p class="list-empty">No app passwords.</p>
-                {/each}
-                <form class="inline-form" onsubmit={(e) => void handleCreateAppPassword(e)}>
-                  <input type="text" bind:value={newPasswordLabel} placeholder="App or device name" aria-label="App password label" required />
-                  <button type="submit" class="primary-button">Create password</button>
-                </form>
-              </div>
+              <AppPasswordSettings passwords={appPasswords} />
             {:else if settingsSection === 'export'}
               <h2 class="settings-title">Export</h2>
               <div class="surface-list">
