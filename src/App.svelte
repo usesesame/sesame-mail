@@ -2075,8 +2075,7 @@
     void focusSelectedRow()
   }
 
-  function runShortcut(shortcut: Shortcut): void {
-    const message = selectedMessage
+  function runShortcut(shortcut: Shortcut, origin: Element | null): void {
     const listed = isMailView(activeView)
     if (shortcut === 'compose') return openCompose()
     if (shortcut === 'search') return void searchInputEl?.focus()
@@ -2085,6 +2084,9 @@
       return
     }
     if (!listed) return
+    const focused = origin?.closest('.message-item')?.querySelector<HTMLElement>('.message-row:not([aria-current])')
+    if (focused?.dataset.messageId) selectedId = focused.dataset.messageId
+    const message = selectedMessage
     if (shortcut === 'next') return stepRow(1)
     if (shortcut === 'previous') return stepRow(-1)
     const current = listRows[rowIndex()]
@@ -2872,7 +2874,7 @@
       )
       if (!shortcut) return
       event.preventDefault()
-      runShortcut(shortcut)
+      runShortcut(shortcut, target)
     }
     window.addEventListener('keydown', onKeyDown)
     openTabs = new OpenTabs(heardFromAnotherTab)

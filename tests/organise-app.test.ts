@@ -822,6 +822,23 @@ describe('keyboard shortcuts', () => {
     }
   })
 
+  it.each(['newer', 'letter'])('acts on the row with keyboard focus when that is %s, whichever row is highlighted', async (id) => {
+    server.messages = [mail('i1', 'mb-in', 1), mail('newer', 'mb-trash', 4), mail('letter', 'mb-trash', 2)]
+    await signIn('i1')
+    await fireEvent.click(within(nav()).getByRole('button', { name: /^Trash/ }))
+    await waitFor(() => expect(row('letter')).toBeTruthy())
+    const other = id === 'newer' ? 'letter' : 'newer'
+    await fireEvent.click(row(other)!)
+    row(id)!.focus()
+    await fireEvent.keyDown(row(id)!, { key: 's' })
+    await waitFor(() => expect(keywordsOf(id)).toContain('$flagged'))
+    expect(keywordsOf(other)).not.toContain('$flagged')
+    await fireEvent.click(row(other)!)
+    await fireEvent.keyDown(check(id), { key: 'Delete' })
+    await fireEvent.click(within(await screen.findByRole('dialog', { name: 'Delete forever' })).getByRole('button', { name: 'Delete forever' }))
+    await waitFor(() => expect(server.messages.map((item) => item.id)).toEqual(['i1', other]))
+  })
+
   it('moves, archives and opens help, and does nothing while typing or in a dialog', async () => {
     server.mailboxes!.push({ id: 'mb-arch', name: 'Archive', role: 'archive' })
     server.messages = [mail('k1', 'mb-in', 3), mail('k2', 'mb-in', 2), mail('k3', 'mb-in', 1)]
