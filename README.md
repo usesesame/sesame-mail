@@ -33,7 +33,8 @@ Then open `http://127.0.0.1:4177`.
 - Groups mail into conversations, with folders, stars, snooze, undo send and
   send later.
 - Searches the whole mailbox on your device, with terms such as `from:`,
-  `in:` and `has:attachment`.
+  `in:` and `has:attachment`. The text of an encrypted message can be found once
+  you have opened it.
 - Finds sign-in codes, newsletters, packages and receipts on your device and
   gives each its own view.
 - Gives you aliases, filters, an automatic reply and passwords for other mail
@@ -72,7 +73,6 @@ Tell the build where they are. It stops if a required setting is missing.
 | `VITE_SESAME_MAIL_DOMAIN` | Domain of the mail addresses |
 | `VITE_SESAME_MAIL_HOSTNAME` | Host name the mail engine uses for itself |
 | `VITE_SESAME_OIDC_CLIENT_ID` | Optional, `sesame-mail` when empty |
-| `VITE_SESAME_IMAGE_PROXY_ORIGIN` | Optional address of an image proxy |
 
 These values end up in the public JavaScript, so never put a secret in them.
 Pass each one to Docker with `--build-arg`:
