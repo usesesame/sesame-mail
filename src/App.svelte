@@ -11,6 +11,10 @@
   import SesameMailMark from './lib/components/SesameMailMark.svelte'
   import StorageView from './lib/components/StorageView.svelte'
   import RulesSettings from './lib/components/RulesSettings.svelte'
+  import GeneralSettings from './lib/components/GeneralSettings.svelte'
+  import ComposeSettings from './lib/components/ComposeSettings.svelte'
+  import AccountSettings from './lib/components/AccountSettings.svelte'
+  import SwitchRow from './lib/components/SwitchRow.svelte'
   import Toast from './lib/components/Toast.svelte'
   import { collectContacts } from './lib/contacts'
   import { COPY_LEFT_MESSAGE, DraftManager, formatSendTime, partlyCanceledMessage } from './lib/drafts.svelte'
@@ -65,8 +69,6 @@
     savePreferences,
     LIST_WIDTH_MAX,
     LIST_WIDTH_MIN,
-    UNDO_SEND_CHOICES,
-    type ComposeMode,
     type MailPreferences,
     type ThemePreference,
   } from './lib/preferences'
@@ -801,12 +803,6 @@
     settingsSection = section
     settingsSectionOpen = true
     void focusAfterRender('.settings-content .back-button')
-  }
-
-  function planLabel(tier: string): string {
-    const clean = tier.trim()
-    if (!clean) return ''
-    return clean.charAt(0).toUpperCase() + clean.slice(1).replace(/[_-]+/g, ' ')
   }
 
   const messageKinds = $derived(
@@ -3849,130 +3845,20 @@
             </button>
 
             {#if settingsSection === 'general'}
-              <h2 class="settings-title">General</h2>
-              <div class="surface-list">
-                <div class="list-row">
-                  <div>
-                    <div class="row-title" id="pref-theme">Theme</div>
-                    <p class="row-note">System follows your device.</p>
-                  </div>
-                  <div class="segmented" use:slidingSelection={'.selected'} role="radiogroup" aria-labelledby="pref-theme">
-                    {#each [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']] as [id, label] (id)}
-                      <label class:selected={preferences.theme === id}>
-                        <input
-                          type="radio"
-                          name="pref-theme"
-                          value={id}
-                          checked={preferences.theme === id}
-                          onchange={() => setTheme(id as ThemePreference)}
-                        />
-                        <span>{label}</span>
-                      </label>
-                    {/each}
-                  </div>
-                </div>
-                <div class="list-row">
-                  <div>
-                    <div class="row-title" id="pref-images">Remote images</div>
-                    <p class="row-note">Loading them tells the sender your IP address.</p>
-                  </div>
-                  <div class="segmented" use:slidingSelection={'.selected'} role="radiogroup" aria-labelledby="pref-images">
-                    {#each [['ask', 'Ask'], ['never', 'Never load']] as [id, label] (id)}
-                      <label class:selected={preferences.remoteImages === id}>
-                        <input
-                          type="radio"
-                          name="pref-images"
-                          value={id}
-                          checked={preferences.remoteImages === id}
-                          onchange={() => updatePreferences({ remoteImages: id as 'ask' | 'never' })}
-                        />
-                        <span>{label}</span>
-                      </label>
-                    {/each}
-                  </div>
-                </div>
-                <div class="list-row">
-                  <div>
-                    <div class="row-title" id="pref-cards">Summary cards</div>
-                    <p class="row-note">Tracking codes, totals and dates appear above the message.</p>
-                  </div>
-                  <button
-                    type="button"
-                    class="switch"
-                    class:on={preferences.smartCards}
-                    role="switch"
-                    aria-checked={preferences.smartCards}
-                    aria-labelledby="pref-cards"
-                    onclick={() => updatePreferences({ smartCards: !preferences.smartCards })}
-                  ></button>
-                </div>
-                <div class="list-row">
-                  <div>
-                    <div class="row-title" id="pref-alerts">New mail alerts</div>
-                    <p class="row-note">{alertNote || 'Shows the sender and subject while Mail is open in a tab.'}</p>
-                  </div>
-                  <button
-                    type="button"
-                    class="switch"
-                    class:on={preferences.notifications && notifier.permission === 'granted'}
-                    role="switch"
-                    aria-checked={preferences.notifications && notifier.permission === 'granted'}
-                    aria-labelledby="pref-alerts"
-                    onclick={() => void toggleAlerts()}
-                  ></button>
-                </div>
-              </div>
+              <GeneralSettings
+                {preferences}
+                alertsOn={preferences.notifications && notifier.permission === 'granted'}
+                {alertNote}
+                onchange={updatePreferences}
+                onToggleAlerts={() => void toggleAlerts()}
+              />
             {:else if settingsSection === 'compose'}
-              <h2 class="settings-title">Compose</h2>
-              <div class="surface-list">
-                <div class="list-row">
-                  <div>
-                    <div class="row-title" id="pref-compose">New messages open</div>
-                    <p class="row-note">Replies always open under the message.</p>
-                  </div>
-                  <div class="segmented" use:slidingSelection={'.selected'} role="radiogroup" aria-labelledby="pref-compose">
-                    {#each [['docked', 'Docked'], ['expanded', 'Full size']] as [id, label] (id)}
-                      <label class:selected={preferences.composeMode === id}>
-                        <input
-                          type="radio"
-                          name="pref-compose"
-                          value={id}
-                          checked={preferences.composeMode === id}
-                          onchange={() => updatePreferences({ composeMode: id as ComposeMode })}
-                        />
-                        <span>{label}</span>
-                      </label>
-                    {/each}
-                  </div>
-                </div>
-                <div class="list-row">
-                  <div>
-                    <div class="row-title" id="pref-undo">Undo send</div>
-                    <p class="row-note">How long you can take a message back.</p>
-                  </div>
-                  <div class="segmented" use:slidingSelection={'.selected'} role="radiogroup" aria-labelledby="pref-undo">
-                    {#each UNDO_SEND_CHOICES as seconds (seconds)}
-                      <label class:selected={preferences.undoSendSeconds === seconds}>
-                        <input
-                          type="radio"
-                          name="pref-undo"
-                          value={seconds}
-                          checked={preferences.undoSendSeconds === seconds}
-                          onchange={() => updatePreferences({ undoSendSeconds: seconds })}
-                        />
-                        <span>{seconds === 0 ? 'Off' : `${seconds}s`}</span>
-                      </label>
-                    {/each}
-                  </div>
-                </div>
-                <div class="list-row">
-                  <div>
-                    <div class="row-title">Name and signature</div>
-                    <p class="row-note">{signature ? 'Added to new messages.' : 'No signature yet.'}</p>
-                  </div>
-                  <button type="button" class="secondary-button" onclick={() => chooseSettingsSection('addresses')}>Edit</button>
-                </div>
-              </div>
+              <ComposeSettings
+                {preferences}
+                hasSignature={signature !== ''}
+                onchange={updatePreferences}
+                onEditSignature={() => chooseSettingsSection('addresses')}
+              />
             {:else if settingsSection === 'rules'}
               <h2 class="settings-title">Rules</h2>
               <RulesSettings client={jmapClient} folders={ruleFolders()} {notices} {guard} />
@@ -4197,21 +4083,13 @@
                     <NewKeyForm label="Save" busyLabel="Saving..." account={keyAccount()} oncreate={turnBackupOn} />
                   {/if}
                 {/if}
-                <div class="list-row">
-                  <div>
-                    <div class="row-title" id="pref-lock">Lock when I close Mail</div>
-                    <p class="row-note">Mail locks within 2 minutes of closing. Good for a shared computer.</p>
-                  </div>
-                  <button
-                    type="button"
-                    class="switch"
-                    class:on={preferences.lockOnClose}
-                    role="switch"
-                    aria-checked={preferences.lockOnClose}
-                    aria-labelledby="pref-lock"
-                    onclick={() => setLockOnClose(!preferences.lockOnClose)}
-                  ></button>
-                </div>
+                <SwitchRow
+                  id="pref-lock"
+                  title="Lock when I close Mail"
+                  note="Mail locks within 2 minutes of closing. Good for a shared computer."
+                  on={preferences.lockOnClose}
+                  ontoggle={() => setLockOnClose(!preferences.lockOnClose)}
+                />
               </div>
 
               {#if keyFingerprint}
@@ -4287,29 +4165,7 @@
                 </div>
               </div>
             {:else}
-              <h2 class="settings-title">Account</h2>
-              {#if planTier}
-                <div class="surface-list">
-                  <div class="list-row">
-                    <div class="row-title">Plan</div>
-                    <span class="row-value">{planLabel(planTier)}</span>
-                  </div>
-                </div>
-              {/if}
-              {#if accountLinks}
-                <h3 class="section-label">On your Sesame account</h3>
-                <div class="surface-list link-list">
-                  {#each [[accountLinks.security, 'Password and passkeys'], [accountLinks.sessions, 'Signed-in devices'], ...(billingOn ? [[accountLinks.plan, 'Plan and billing']] : []), [accountLinks.notifications, 'Email notifications']] as [href, label] (label)}
-                    <a class="list-row" {href} target="_blank" rel="noopener noreferrer">
-                      <span class="row-title">{label}</span>
-                      <svg class="external-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <path d="M7 17 17 7" />
-                        <path d="M8 7h9v9" />
-                      </svg>
-                    </a>
-                  {/each}
-                </div>
-              {/if}
+              <AccountSettings {planTier} links={accountLinks} {billingOn} />
             {/if}
             </div>
             {/key}
