@@ -1146,7 +1146,7 @@
   )
 
   $effect(() => {
-    const current = selectedId
+    const current = readingId
     untrack(() => {
       for (const draft of drafts.visible) {
         if (draft.host === 'inline' && draft.replyToId !== current) drafts.setLayout(draft.key, { host: 'dock', state: 'minimised' })
@@ -1606,8 +1606,7 @@
     if (!selectedMessage) return []
     if (scope === 'all') return [selectedMessage.id]
     const conversation = threadMessages.length > 1 ? threadMessages.map((message) => message.id) : [selectedMessage.id]
-    const inFolder = inCurrentFolder(conversation)
-    return inFolder.length ? inFolder : [selectedMessage.id]
+    return inCurrentFolder(conversation)
   }
 
   function uncheckAll(): void {

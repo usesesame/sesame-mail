@@ -519,6 +519,19 @@ describe('mail filter', () => {
     expect(boxesOf('one')).toEqual(['mb-in'])
   })
 
+  it('docks a reply being written when a search takes its message out of the results', async () => {
+    const same = { threadId: 'plan' }
+    server.messages = [mail('one', 'mb-in', 3, same), mail('two', 'mb-in', 2, same)]
+    await signIn('one')
+    await fireEvent.click(row('one')!)
+    await fireEvent.click(within(pane()).getByRole('button', { name: 'Reply' }))
+    await waitFor(() => expect(document.querySelector('.inline-reply .editor')).toBeTruthy())
+    await fireEvent.input(screen.getByRole('searchbox', { name: 'Search mail' }), { target: { value: 'subject:two' } })
+    await waitFor(() => expect(listed()).toEqual(['two']))
+    expect(document.querySelector('.inline-reply')).toBeNull()
+    await waitFor(() => expect(document.querySelector('.dock-bar')?.textContent).toContain('Re: Subject one'))
+  })
+
   it('shows all mail again after a change of folder', async () => {
     await signIn('read')
     await filterBy(/Starred/)
@@ -597,6 +610,47 @@ describe('message actions', () => {
     await fireEvent.click(within(await screen.findByRole('dialog', { name: 'Delete forever' })).getByRole('button', { name: 'Delete forever' }))
     await waitFor(() => expect(server.messages.some((item) => item.id === 'tr1')).toBe(false))
     expect(jmapCalls('Email/set').filter((args) => args.destroy)).toEqual([expect.objectContaining({ destroy: ['tr1'] })])
+  })
+
+  it.each([
+    ['a Junk reply', 'mb-junk', /^Junk/],
+    ['a draft', 'mb-drafts', /^Drafts/],
+  ])('deletes the message in Trash, never %s of the same conversation', async (_, box, folder) => {
+    const same = { threadId: 'plan' }
+    server.messages = [mail('i1', 'mb-in', 1), mail('letter', 'mb-trash', 2, same), mail('reply', box, 3, same)]
+    await signIn('i1')
+    const open = async (name: RegExp, id: string) => {
+      await fireEvent.click(within(nav()).getByRole('button', { name }))
+      await waitFor(() => expect(row(id)).toBeTruthy())
+    }
+    await open(folder, 'reply')
+    if (box === 'mb-junk') await fireEvent.click(row('reply')!)
+    await open(/^Trash/, 'letter')
+    const search = screen.getByRole('searchbox', { name: 'Search mail' })
+    await fireEvent.input(search, { target: { value: box === 'mb-junk' ? 'in:junk' : 'in:drafts' } })
+    await waitFor(() => expect(row('reply')).toBeTruthy())
+    await fireEvent.click(screen.getByRole('button', { name: 'Filter mail' }))
+    await fireEvent.click(screen.getByRole('menuitemradio', { name: /All mail/ }))
+    await fireEvent.input(search, { target: { value: '' } })
+    await waitFor(() => expect(row('letter')).toBeTruthy())
+    expect(pane().querySelector('h2')?.textContent).toBe('Subject letter')
+    await fireEvent.keyDown(document.body, { key: 'Delete' })
+    await fireEvent.click(within(await screen.findByRole('dialog', { name: 'Delete forever' })).getByRole('button', { name: 'Delete forever' }))
+    await waitFor(() => expect(server.messages.map((item) => item.id)).toEqual(['i1', 'reply']))
+  })
+
+  it('leaves mail in other folders alone when only a draft of its conversation is in this one', async () => {
+    const same = { threadId: 'plan' }
+    server.mailboxes!.push({ id: 'mb-arch', name: 'Archive', role: 'archive' })
+    server.messages = [mail('kept', 'mb-in', 2, same), mail('odd', 'mb-arch', 3, { ...same, mailboxIds: { 'mb-arch': true, 'mb-drafts': true } })]
+    await signIn('kept')
+    await fireEvent.click(row('kept')!)
+    await fireEvent.click(within(nav()).getByRole('button', { name: /^Archive/ }))
+    await waitFor(() => expect(row('odd')).toBeTruthy())
+    await fireEvent.keyDown(document.body, { key: 'Delete' })
+    await new Promise((done) => setTimeout(done, 50))
+    expect(boxesOf('kept')).toEqual(['mb-in'])
+    expect(boxesOf('odd')).toEqual(['mb-arch', 'mb-drafts'])
   })
 
   it('returns to the list after deleting selected mail that is not open', async () => {
