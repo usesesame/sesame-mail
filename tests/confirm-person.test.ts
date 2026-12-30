@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/sv
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
 import { keepForAfterConfirming, takeAfterConfirming } from '../src/lib/afterConfirming'
-import { ACCOUNT_API, ADDRESS, FakeServer, ISSUER, endLiveSession, json, startLiveSession } from './support/liveServer'
+import { ACCOUNT_API, ADDRESS, FakeServer, ISSUER, JMAP, endLiveSession, json, startLiveSession } from './support/liveServer'
 import { openSettings } from './support/ui'
 
 const left = vi.hoisted(() => [] as string[])
@@ -102,6 +102,49 @@ describe('confirming before an app password', () => {
     expect(asked()).toBe(0)
   })
 
+  it('makes nothing at the next sign-in when the person signed out instead of confirming', async () => {
+    server.route(APP_PASSWORDS, refused)
+    await signedIn()
+    await createPassword('Phone')
+    await waitFor(() => expect(left).toHaveLength(1))
+    await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Sign out' }))
+    await fireEvent.click((await screen.findAllByRole('button', { name: /Sign in/ }))[0])
+    await waitFor(() => expect(left.at(-1)).toContain('/oauth/authorize'))
+    server.route(APP_PASSWORDS, made)
+    returnFromAccount()
+    await signedIn()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(asked()).toBe(1)
+  })
+
+  it('stays in Mail while an open draft cannot be saved, and leaves once it is', async () => {
+    server.route(APP_PASSWORDS, refused)
+    await signedIn()
+    await createPassword('Phone')
+    await waitFor(() => expect(left).toHaveLength(1))
+    left.length = 0
+    const saves: unknown[] = []
+    let failing = true
+    server.route(`POST ${JMAP}/jmap/api`, (_url, _init, body) => {
+      const isSave = (body as { methodCalls: [string, { create?: unknown }][] }).methodCalls.some(([name, args]) => name === 'Email/set' && args.create)
+      if (isSave && failing) return json({}, 503)
+      if (isSave) saves.push(body)
+      return server.handleJmap(body)
+    })
+    await fireEvent.click(screen.getAllByRole('button', { name: 'Compose' })[0])
+    await fireEvent.input(screen.getByLabelText('Subject'), { target: { value: 'Dinner on Friday' } })
+    await fireEvent.click(screen.getByRole('button', { name: 'Create password' }))
+    await waitFor(() => expect(screen.getAllByRole('alert').some((alert) => alert.textContent?.includes("draft isn't saved"))).toBe(true))
+    expect(left).toEqual([])
+    expect((screen.getByLabelText('Subject') as HTMLInputElement).value).toBe('Dinner on Friday')
+
+    failing = false
+    await fireEvent.click(screen.getByRole('button', { name: 'Create password' }))
+    await waitFor(() => expect(left).toHaveLength(1))
+    expect(JSON.stringify(saves)).toContain('Dinner on Friday')
+  })
+
   it('makes one straight away on a server that does not ask', async () => {
     server.route(APP_PASSWORDS, made)
     await signedIn()
@@ -123,7 +166,8 @@ describe('confirming before an app password', () => {
 
 describe('what Mail keeps while the person confirms', () => {
   it.each([
-    '{"account":"","next":"mail"}',
+    '{"account":"","next":"encryption"}',
+    '{"account":"mira@mail.example.test","next":"mail"}',
     '{"account":"mira@mail.example.test","next":"delete"}',
     '{"account":"mira@mail.example.test","next":"app-password"}',
     '{"account":"mira@mail.example.test","next":"app-password","label":""}',

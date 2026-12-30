@@ -708,14 +708,14 @@
     closeNav()
   }
 
-  function openMailFolder(folderId: string): void {
+  async function openMailFolder(folderId: string): Promise<void> {
     showEverything()
     activeView = 'folder'
     activeFolderId = folderId
     activeAliasId = ''
     messageOpen = false
     closeNav()
-    void workspace.openFolder(folderId)
+    await workspace.openFolder(folderId)
   }
 
   function openCompose(): void {
@@ -1219,6 +1219,7 @@
     authBusy = true
     authError = ''
     forgetSignedOut()
+    takeAfterConfirming()
     try {
       const cfg = oidcConfig()
       const endpoints = await discoverOidcEndpoints(cfg.issuer)
@@ -1232,6 +1233,12 @@
 
   async function leaveToConfirm(plan: AfterConfirming): Promise<void> {
     const gen = guard.snapshot()
+    const saved = await drafts.saveAll()
+    if (!guard.isCurrent(gen)) return
+    if (!saved) {
+      notices.showError("An open draft isn't saved yet. Try again, or close it first.")
+      return
+    }
     try {
       const cfg = oidcConfig()
       const endpoints = oidcEndpoints ?? (await discoverOidcEndpoints(cfg.issuer))
@@ -1245,7 +1252,13 @@
   }
 
   async function continueAfterConfirming(plan: AfterConfirming): Promise<void> {
-    if (plan.next === 'mail') return
+    if (plan.next === 'mail') {
+      if (plan.account !== accountAddress) return
+      if (plan.folderId) await openMailFolder(plan.folderId)
+      const message = store.get(plan.messageId)
+      if (message) showMessage(message)
+      return
+    }
     if (plan.account !== accountAddress) {
       notices.showError('You signed in to another account, so nothing was changed.')
       return
@@ -2768,7 +2781,6 @@
           authBusy = false
         })
     } else if (isLiveConfigured) {
-      takeAfterConfirming()
       if (wasSignedOut()) signedOut = true
       else void startLiveSignIn(replaceWith)
     }
@@ -3558,7 +3570,7 @@
                       onunlock={unlockKey}
                       hasLockedCopy={hasLockedCopy}
                       onsource={(file) => void chooseKeySource(file)}
-                      onconfirm={backupHeldBack ? () => void leaveToConfirm({ account: accountAddress, next: 'mail' }) : undefined}
+                      onconfirm={backupHeldBack ? () => void leaveToConfirm({ account: accountAddress, next: 'mail', messageId: selectedMessage?.id ?? '', folderId: activeView === 'folder' ? activeFolderId : '' }) : undefined}
                       {confirmFirst}
                     />
                   </section>

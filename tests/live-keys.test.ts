@@ -1248,6 +1248,34 @@ describe('a key backup in the account', () => {
       await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
     })
 
+    it('goes back to the message and folder the person was reading', async () => {
+      server.keyBackup = { version: 1, fingerprint: FP_A, sealed: seal() }
+      server.route(`GET ${BACKUP}`, held)
+      server.mailboxes = [
+        { id: 'mb-in', name: 'Inbox', role: 'inbox' },
+        { id: 'mb-trips', name: 'Trips', role: null },
+      ]
+      server.messages = [['m-inbox', 'mb-in'], ['m-first', 'mb-trips'], ['m-second', 'mb-trips']].map(([id, folder], index) => ({
+        id, mailboxIds: { [folder]: true }, subject: `Sealed ${id}`, from: [{ name: 'Lena', email: 'lena@example.test' }], receivedAt: `2026-12-0${9 - index}T10:00:00Z`, keywords: { $seen: true },
+        textBody: [{ partId: '1' }], bodyValues: { '1': { value: '-----BEGIN PGP MESSAGE-----\n\nwcBMA0fake9902\n-----END PGP MESSAGE-----' } },
+      }))
+      const reading = () => document.querySelector('.message-row[aria-current="true"]')?.getAttribute('data-message-id')
+      await signIn()
+      await fireEvent.click(screen.getAllByRole('button', { name: /^Trips/ })[0])
+      await waitFor(() => expect(document.querySelector('[data-message-id="m-second"]')).toBeTruthy())
+      await fireEvent.click(document.querySelector('[data-message-id="m-second"]')!)
+      await fireEvent.click(await screen.findByRole('button', { name: "Confirm it's you" }))
+      await waitFor(() => expect(keys.left).toHaveLength(1))
+
+      cleanup()
+      server.route(`GET ${BACKUP}`, confirmed)
+      startLiveSession(server)
+      render(App)
+      await waitFor(() => expect(reading()).toBe('m-second'))
+      expect(document.querySelector('[data-message-id="m-inbox"]')).toBeNull()
+      expect(await screen.findByLabelText('Unlock passphrase')).toBeTruthy()
+    })
+
     it('keeps the key file way open', async () => {
       server.keyBackup = { version: 1, fingerprint: FP_A, sealed: seal() }
       server.route(`GET ${BACKUP}`, held)
