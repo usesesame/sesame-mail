@@ -23,6 +23,11 @@ export interface SealedKeyBackup {
   version: number
   fingerprint: string | null
   sealed: string | null
+  needsConfirmation: boolean
+}
+
+export function needsConfirmation(err: unknown): boolean {
+  return err instanceof AccountApiError && err.code === 'confirmation_required'
 }
 
 export function parseSealedKeyBackup(raw: unknown): SealedKeyBackup {
@@ -31,7 +36,7 @@ export function parseSealedKeyBackup(raw: unknown): SealedKeyBackup {
   if (!value || typeof value !== 'object' || !Number.isSafeInteger(value.version) || (value.version as number) < 0 || !text(value.fingerprint) || !text(value.sealed)) {
     throw new Error('The key backup reply is malformed.')
   }
-  return { version: value.version as number, fingerprint: value.fingerprint, sealed: value.sealed }
+  return { version: value.version as number, fingerprint: value.fingerprint, sealed: value.sealed, needsConfirmation: value.needsConfirmation === true }
 }
 
 export class KeyPinConflictError extends Error {
