@@ -1117,7 +1117,7 @@
   )
 
   $effect(() => {
-    const current = selectedId
+    const current = readingId
     untrack(() => {
       for (const draft of drafts.visible) {
         if (draft.host === 'inline' && draft.replyToId !== current) drafts.setLayout(draft.key, { host: 'dock', state: 'minimised' })
@@ -1603,8 +1603,7 @@
     if (!selectedMessage) return []
     if (scope === 'all') return [selectedMessage.id]
     const conversation = threadMessages.length > 1 ? threadMessages.map((message) => message.id) : [selectedMessage.id]
-    const inFolder = inCurrentFolder(conversation)
-    return inFolder.length ? inFolder : [selectedMessage.id]
+    return inCurrentFolder(conversation)
   }
 
   function uncheckAll(): void {
@@ -2054,8 +2053,7 @@
     void focusSelectedRow()
   }
 
-  function runShortcut(shortcut: Shortcut): void {
-    const message = selectedMessage
+  function runShortcut(shortcut: Shortcut, origin: Element | null): void {
     const listed = isMailView(activeView)
     if (shortcut === 'compose') return openCompose()
     if (shortcut === 'search') return void searchInputEl?.focus()
@@ -2064,6 +2062,9 @@
       return
     }
     if (!listed) return
+    const focused = origin?.closest('.message-item')?.querySelector<HTMLElement>('.message-row:not([aria-current])')
+    if (focused?.dataset.messageId) selectedId = focused.dataset.messageId
+    const message = selectedMessage
     if (shortcut === 'next') return stepRow(1)
     if (shortcut === 'previous') return stepRow(-1)
     const current = listRows[rowIndex()]
@@ -2703,7 +2704,7 @@
       )
       if (!shortcut) return
       event.preventDefault()
-      runShortcut(shortcut)
+      runShortcut(shortcut, target)
     }
     window.addEventListener('keydown', onKeyDown)
     openTabs = new OpenTabs(heardFromAnotherTab)
