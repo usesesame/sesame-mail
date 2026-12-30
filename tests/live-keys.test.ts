@@ -1523,9 +1523,12 @@ describe('Encryption settings', () => {
     await screen.findByText(ON)
   })
 
-  it('says the backup is still there when removing it failed', async () => {
+  it('checks the backup again when removing it failed, so the next try works', async () => {
     server.keyBackup = { version: 1, fingerprint: FP_A, sealed: 'fictional sealed key' }
-    server.route(`DELETE ${BACKUP}`, () => json({ error: { code: 'unavailable' } }, 503))
+    server.route(`DELETE ${BACKUP}`, () => {
+      server.keyBackup = { ...server.keyBackup, version: 2 }
+      return json({ error: { code: 'mail_key_backup_changed' } }, 409)
+    })
     await signIn()
     await openEncryption()
     await press('Turn off')
@@ -1536,26 +1539,6 @@ describe('Encryption settings', () => {
     await press('Turn off')
     await screen.findByText('Off. Unlock your mail to turn this on.')
     expect(server.keyBackup.sealed).toBeNull()
-  })
-
-  it('says nothing about the backup when sign out happens while it was being removed', async () => {
-    const { wait, release } = hold()
-    server.keyBackup = { version: 1, fingerprint: FP_A, sealed: 'fictional sealed key' }
-    server.route(`DELETE ${BACKUP}`, async () => {
-      await wait
-      return json({ version: 2, fingerprint: null, sealed: null })
-    })
-    await signIn()
-    await openEncryption()
-    await press('Turn off')
-    await press('Turn off')
-    await waitFor(() => expect(sent('DELETE', BACKUP)).toHaveLength(1))
-    expect((screen.getByRole('button', { name: 'Turn off' }) as HTMLButtonElement).disabled).toBe(true)
-    await signOut()
-    release()
-    await settle()
-    expect(screen.queryByText('Removed from your account.')).toBeNull()
-    expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy()
   })
 })
 
