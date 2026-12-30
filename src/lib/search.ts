@@ -1,4 +1,5 @@
 import type { StoreChange } from './mailStore'
+import { hasFiles } from './organise'
 import type { MailMessage } from './types'
 
 export const MAX_QUERY_CHARS = 500
@@ -319,7 +320,7 @@ export function folderMatcher(query: ParsedQuery, folders: readonly SearchFolder
 }
 
 export function messageMatches(query: ParsedQuery, message: MailMessage): boolean {
-  if (query.hasAttachment !== null && Boolean(message.hasAttachment) !== query.hasAttachment) return false
+  if (query.hasAttachment !== null && hasFiles(message) !== query.hasAttachment) return false
   const time = Date.parse(message.receivedAt)
   if (query.before !== null && !(time < query.before)) return false
   if (query.after !== null && !(time >= query.after)) return false

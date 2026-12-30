@@ -56,6 +56,8 @@ export function createDemoMessages(): MailMessage[] {
       receivedAt: '2026-12-06T11:08:00Z',
       subject: 'Revised floor plan for Thursday',
       preview: 'Updated the studio layout with the quieter hallway entry.',
+      hasAttachment: true,
+      attachments: [{ name: 'Floor plan.pdf', size: 420_000 }],
       textBody: [
         'Hi Mira,',
         '',
@@ -80,6 +82,7 @@ export function createDemoMessages(): MailMessage[] {
       receivedAt: '2026-12-05T18:45:00Z',
       subject: 'Receipt for your December order',
       preview: 'Total €38.40 paid with card ending 4012.',
+      keywords: ['$seen', '$flagged'],
       textBody: [
         'Order confirmation for order #BB-20419.',
         'Total paid: €38.40.',

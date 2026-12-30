@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import Dialog from './Dialog.svelte'
+  import Select from './Select.svelte'
   import type { JmapClient } from '../jmap'
   import type { NoticeCenter } from '../notices.svelte'
   import type { SessionGuard } from '../sessionGuard'
@@ -50,9 +51,24 @@
   let ruleField = $state<RuleField>('from')
   let ruleMatch = $state<RuleMatch>('contains')
   let ruleValue = $state('')
-  let ruleAction = $state<'move' | 'read' | 'star'>('move')
+  let ruleAction = $state<RuleAction['kind']>('move')
   let ruleFolder = $state('')
   let blockEntry = $state('')
+
+  const FIELD_OPTIONS: Array<{ value: RuleField; label: string }> = [
+    { value: 'from', label: 'From' },
+    { value: 'to', label: 'To' },
+    { value: 'subject', label: 'Subject' },
+  ]
+  const MATCH_OPTIONS: Array<{ value: RuleMatch; label: string }> = [
+    { value: 'contains', label: 'contains' },
+    { value: 'is', label: 'is' },
+  ]
+  const ACTION_OPTIONS: Array<{ value: RuleAction['kind']; label: string }> = [
+    { value: 'move', label: 'Move to' },
+    { value: 'read', label: 'Mark as read' },
+    { value: 'star', label: 'Star' },
+  ]
 
   const folderName = (id: string): string => folders.find((folder) => folder.id === id)?.name ?? 'a deleted folder'
 
@@ -235,10 +251,7 @@
   <div class="surface-list">
     <form class="stacked-form" aria-label="Auto reply" onsubmit={saveVacation}>
       <div class="rules-switch-row">
-        <div>
-          <div class="row-title" id="vacation-on">Auto reply</div>
-          <p class="row-note">Sent to people who write to you.</p>
-        </div>
+        <div class="row-title" id="vacation-on">Answer people who write to you</div>
         <button
           type="button"
           class="switch"
@@ -303,28 +316,12 @@
       <div class="list-row"><p class="row-note">No filters yet.</p></div>
     {/each}
     <form class="inline-form rules-form" aria-label="New filter" onsubmit={addRule}>
-      <select aria-label="Match on" bind:value={ruleField}>
-        <option value="from">From</option>
-        <option value="to">To</option>
-        <option value="subject">Subject</option>
-      </select>
-      <select aria-label="How to match" bind:value={ruleMatch}>
-        <option value="contains">contains</option>
-        <option value="is">is</option>
-      </select>
+      <Select label="Match on" options={FIELD_OPTIONS} value={ruleField} onpick={(field) => (ruleField = field)} />
+      <Select label="How to match" options={MATCH_OPTIONS} value={ruleMatch} onpick={(match) => (ruleMatch = match)} />
       <input type="text" aria-label="Text to match" bind:value={ruleValue} maxlength={MAX_RULE_VALUE} />
-      <select aria-label="Then" bind:value={ruleAction}>
-        <option value="move">Move to</option>
-        <option value="read">Mark as read</option>
-        <option value="star">Star</option>
-      </select>
+      <Select label="Then" options={ACTION_OPTIONS} value={ruleAction} onpick={(action) => (ruleAction = action)} />
       {#if ruleAction === 'move'}
-        <select aria-label="Folder" bind:value={ruleFolder}>
-          <option value="">Choose folder</option>
-          {#each folders as folder (folder.id)}
-            <option value={folder.id}>{folder.name}</option>
-          {/each}
-        </select>
+        <Select label="Folder" options={[{ value: '', label: 'Choose folder' }, ...folders.map(({ id, name }) => ({ value: id, label: name }))]} value={ruleFolder} onpick={(folder) => (ruleFolder = folder)} />
       {/if}
       <button type="submit" class="secondary-button" disabled={busy}>Add filter</button>
       {#if ruleError}

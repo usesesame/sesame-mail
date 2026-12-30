@@ -698,7 +698,7 @@ describe('mail screens', () => {
     await fireEvent.click(screen.getByText('North Atelier', { selector: '.message-sender' }))
     await fireEvent.click(screen.getAllByRole('button', { name: 'Reply' })[0])
     const reply = document.querySelector('.inline-reply') as HTMLElement
-    const alias = (within(reply).getByRole('combobox', { name: 'From' }) as HTMLSelectElement).value
+    const alias = (within(reply).getByRole('button', { name: 'From' }) as HTMLButtonElement).value
     expect(alias).toMatch(/^shop-.+@mail\.example\.test$/)
     await fireEvent.click(within(reply).getByRole('button', { name: 'Discard draft' }))
     await waitFor(() => expect(document.querySelector('.inline-reply')).toBeNull())
@@ -712,7 +712,7 @@ describe('mail screens', () => {
     await fireEvent.click(screen.getByText('North Atelier', { selector: '.message-sender' }))
     await fireEvent.click(screen.getAllByRole('button', { name: 'Reply' })[0])
     const second = document.querySelector('.inline-reply') as HTMLElement
-    expect((within(second).getByRole('combobox', { name: 'From' }) as HTMLSelectElement).value).toBe('mira@mail.example.test')
+    expect((within(second).getByRole('button', { name: 'From' }) as HTMLButtonElement).value).toBe('mira@mail.example.test')
   })
 
   it('moves back only the message whose move was undone', async () => {

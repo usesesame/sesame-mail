@@ -4,7 +4,7 @@ import App from '../src/App.svelte'
 import { DraftManager } from '../src/lib/drafts.svelte'
 import { NoticeCenter } from '../src/lib/notices.svelte'
 import { ACCOUNT_API, ADDRESS, FakeServer, ISSUER, JMAP, endLiveSession, json, startLiveSession } from './support/liveServer'
-import { openSettings, newPassphrase } from './support/ui'
+import { openSettings, newPassphrase, pick } from './support/ui'
 
 let server: FakeServer
 
@@ -74,7 +74,6 @@ describe('signed-in mail', () => {
     }))
     await signIn()
     await compose('lena@example.test')
-    const from = document.querySelector('[data-composer] select') as HTMLSelectElement
     expect(document.querySelector('[data-composer]')?.textContent).toContain('Personal signature')
     if (space !== undefined) {
       await fireEvent.click(screen.getByRole('button', { name: 'Plain text' }))
@@ -87,7 +86,7 @@ describe('signed-in mail', () => {
       if (mode === 'plain' || mode === 'converted') await fireEvent.click(screen.getByRole('button', { name: 'Plain text' }))
     }
     if (mode === 'converted' || space !== undefined) await fireEvent.click(screen.getByRole('button', { name: 'Rich text' }))
-    await fireEvent.change(from, { target: { value: email } })
+    await pick(screen.getByRole('button', { name: 'From' }), email)
     expect(document.querySelector('[data-composer]')?.textContent).not.toContain('Personal signature')
     if (mode === 'missing') {
       await fireEvent.click(screen.getByRole('button', { name: 'Send' }))
@@ -209,6 +208,40 @@ describe('signed-in mail', () => {
       await clickRow()
       await settle()
       expect(document.querySelector('[data-composer]')).toBeNull()
+      await signOut()
+    })
+
+    it('loads the text of the message a filter brings up, without marking it as read', async () => {
+      server.messages = [{ ...stored('mb-in'), id: 'm-2', blobId: 'b-2', subject: 'Other', receivedAt: '2026-12-21T10:00:00Z' }, { ...stored('mb-in'), keywords: {} }]
+      await signIn()
+      await waitFor(() => expect(document.querySelector('[data-message-id="m-1"]')).toBeTruthy())
+      await fireEvent.click(screen.getByRole('button', { name: 'Filter mail' }))
+      await fireEvent.click(screen.getByRole('menuitemradio', { name: /Unread/ }))
+      await waitFor(() => expect(document.querySelector('.reading-body')?.textContent).toContain('Second line'))
+      expect(emailSetCalls()).toBe(0)
+      await signOut()
+    })
+
+    it('exports the whole message when a filter shows one that was never opened', async () => {
+      const files: Blob[] = []
+      const made = vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => { files.push(blob as Blob); return 'blob:fictional' })
+      server.messages = [{ ...stored('mb-in'), id: 'm-2', blobId: 'b-2', subject: 'Other', receivedAt: '2026-12-21T10:00:00Z' }, { ...stored('mb-in'), keywords: { $seen: true, $flagged: true } }]
+      let release = (): void => undefined
+      const held = new Promise<void>((resolve) => { release = resolve })
+      onBody(async (reply) => { await held; return reply() })
+      await signIn()
+      await waitFor(() => expect(document.querySelector('[data-message-id="m-1"]')).toBeTruthy())
+      await fireEvent.click(screen.getByRole('button', { name: 'Filter mail' }))
+      await fireEvent.click(screen.getByRole('menuitemradio', { name: /Starred/ }))
+      await fireEvent.click(screen.getByRole('button', { name: 'More actions' }))
+      await fireEvent.click(screen.getByRole('menuitem', { name: 'Export EML' }))
+      await settle()
+      expect(files).toHaveLength(0)
+      release()
+      await waitFor(() => expect(files).toHaveLength(1))
+      expect(await files[0].text()).toContain('Second line')
+      await waitFor(() => expect(document.querySelector('.reading-body')?.textContent).toContain('Second line'))
+      made.mockRestore()
       await signOut()
     })
 

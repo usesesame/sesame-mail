@@ -5,6 +5,7 @@ import {
   conversationRows,
   dueToWake,
   folderNameProblem,
+  hasFiles,
   junkChange,
   rangeIds,
   replyAllRecipients,
@@ -33,6 +34,18 @@ function message(id: string, overrides: Partial<MailMessage> = {}): MailMessage 
 }
 
 const hidden = { trash: 'tr', junk: 'ju' }
+
+describe('mail with files', () => {
+  it('counts a saved draft with a file and leaves out pictures inside the text', () => {
+    const file = { name: 'notes.txt', size: 12 }
+    expect(hasFiles(message('m1', { mailbox: 'drafts', attachments: [file] }))).toBe(true)
+    expect(hasFiles(message('m2', { hasAttachment: true }))).toBe(true)
+    expect(hasFiles(message('m3', { attachments: [{ name: 'logo.png', size: 12, contentId: 'logo' }] }))).toBe(false)
+    expect(hasFiles(message('m4'))).toBe(false)
+    expect(hasFiles(message('m6', { decryptedAttachments: [{ id: 'm6:0', name: 'lease.pdf', type: 'application/pdf', size: 12, contentId: 'lease' }] }))).toBe(true)
+    expect(conversationRows([message('m5', { attachments: [file] })], 'in', { trash: '', junk: '' })[0].hasAttachment).toBe(true)
+  })
+})
 
 describe('conversations', () => {
   it('shows one row per conversation and leaves Trash and Junk copies out unless that folder is open', () => {

@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
 import { ACCOUNT_API, ADDRESS, FakeServer, JMAP, endLiveSession, json, startLiveSession } from './support/liveServer'
+import { pick } from './support/ui'
 
 vi.mock('../src/lib/navigate', () => ({ navigateTo: () => undefined }))
 
@@ -108,9 +109,9 @@ describe('rules the server acts on', () => {
     await signIn('m1')
     await openRules()
     const filter = screen.getByRole('form', { name: 'New filter' })
-    await fireEvent.change(within(filter).getByLabelText('Match on'), { target: { value: 'subject' } })
+    await pick(within(filter).getByRole('button', { name: 'Match on' }), 'Subject')
     await fireEvent.input(within(filter).getByLabelText('Text to match'), { target: { value: 'invoice' } })
-    await fireEvent.change(within(filter).getByLabelText('Folder'), { target: { value: 'mb-proj' } })
+    await pick(within(filter).getByRole('button', { name: 'Folder' }), 'Projects')
     await fireEvent.click(within(filter).getByRole('button', { name: 'Add filter' }))
     await waitFor(() => expect(server.rules).toHaveLength(1))
     expect((server.rules[0].actions as Record<string, unknown>).moveTo).toEqual({ 'mb-proj': true })
@@ -125,6 +126,27 @@ describe('rules the server acts on', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Delete filter Subject contains invoice' })).toBeTruthy())
     await fireEvent.click(screen.getByRole('button', { name: 'Delete filter Subject contains invoice' }))
     await waitFor(() => expect(server.rules).toHaveLength(0))
+  })
+
+  it('saves the comparison and the action that are shown', async () => {
+    server.messages = [mail('m1', 'mb-in', 1)]
+    server.scripts = [{ id: 'sc-managed', name: 'managed', isActive: true }]
+    await signIn('m1')
+    await openRules()
+    for (const [match, action, saved] of [['is', 'Star', { $flagged: true }], ['contains', 'Mark as read', { $seen: true }]] as const) {
+      const filter = screen.getByRole('form', { name: 'New filter' })
+      await pick(within(filter).getByRole('button', { name: 'How to match' }), match)
+      await pick(within(filter).getByRole('button', { name: 'Then' }), action)
+      await fireEvent.input(within(filter).getByLabelText('Text to match'), { target: { value: `kai-${match}@example.test` } })
+      const before = server.rules.length
+      await fireEvent.click(within(filter).getByRole('button', { name: 'Add filter' }))
+      await waitFor(() => expect(server.rules).toHaveLength(before + 1))
+      const rule = server.rules.at(-1) as { actions: Record<string, unknown> }
+      expect(rule.actions.addKeywords).toEqual(saved)
+      expect(JSON.stringify(rule)).toContain(`"operator":"${match}"`)
+      expect(rule.actions.moveTo).toBeUndefined()
+      await screen.findByText(`From ${match} kai-${match}@example.test`)
+    }
   })
 
   it('asks before replacing filters another app made active', async () => {
@@ -206,7 +228,7 @@ describe('rules the server acts on', () => {
     await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
     await fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' }))
     await fireEvent.click(within(screen.getByRole('navigation', { name: 'Settings sections' })).getByRole('button', { name: /Addresses/ }))
-    await fireEvent.change(await screen.findByLabelText('Address'), { target: { value: 'id-2' } })
+    await pick(await screen.findByRole('button', { name: 'Address' }), 'work@mail.example.test')
     await fireEvent.input(screen.getByLabelText('Signature'), { target: { value: 'Team lead' } })
     await fireEvent.click(screen.getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(server.identities[1].textSignature).toBe('Team lead'))
@@ -216,8 +238,7 @@ describe('rules the server acts on', () => {
     await waitFor(() => expect(document.querySelector('[data-composer]')?.textContent).toContain('Mira'))
     expect(document.querySelector('[data-composer]')?.textContent).not.toContain('Team lead')
     const composer = document.querySelector('[data-composer]') as HTMLElement
-    const fromSelect = within(composer).getAllByRole('combobox').find((element) => element.tagName === 'SELECT') as HTMLSelectElement
-    await fireEvent.change(fromSelect, { target: { value: 'work@mail.example.test' } })
+    await pick(within(composer).getByRole('button', { name: 'From' }), 'work@mail.example.test')
     await waitFor(() => expect(composer.textContent).toContain('Team lead'))
   })
 

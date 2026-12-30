@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte'
 import { createRawSnippet } from 'svelte'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -25,6 +26,23 @@ function message(i: number): MailMessage {
 }
 
 describe('message list window', () => {
+  it('uses the same gap between rows as the styles', () => {
+    const gap = (text: string, pattern: RegExp) => Number(pattern.exec(text)?.[1])
+    const styles = gap(readFileSync('src/app.css', 'utf8'), /\n\.message-window \{[^}]*gap: (\d+)px/)
+    expect(gap(readFileSync('src/lib/components/MessageList.svelte', 'utf8'), /const GAP = (\d+)/)).toBe(styles)
+  })
+
+  it('asks for older mail again when a page arrives with nothing the filter shows', async () => {
+    const onNearEnd = vi.fn()
+    const row = createRawSnippet((item: () => { id: string }) => ({ render: () => `<button>${item().id}</button>` }))
+    const { rerender } = render(MessageList, { props: { items: [], loaded: 100, hasMore: true, onNearEnd, row } })
+    expect(onNearEnd).toHaveBeenCalledTimes(1)
+    await rerender({ loaded: 200 })
+    expect(onNearEnd).toHaveBeenCalledTimes(2)
+    await rerender({ loaded: 200, hasMore: false })
+    expect(onNearEnd).toHaveBeenCalledTimes(2)
+  })
+
   it('keeps a bounded window around the scroll position', () => {
     expect(visibleRange({ scrollTop: 0, viewport: 0, pitch: 0, count: 50_000 })).toEqual({ start: 0, end: INITIAL_ROWS, before: 0, after: 0 })
     const middle = visibleRange({ scrollTop: 60 * 25_000, viewport: 600, pitch: 60, count: 50_000 })

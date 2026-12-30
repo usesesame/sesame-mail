@@ -22,8 +22,8 @@
     a { color: var(--accent-link); text-underline-offset: 2px; }
     p { margin: 0 0 1em; }
     p:last-child { margin-bottom: 0; }
-    blockquote { margin: 1em 0; padding-left: 1em; border-left: 2px solid var(--mail-line); }
-    a:focus-visible { outline: var(--focus-outline); outline-offset: var(--focus-offset); }
+    blockquote { margin: 1em 0; padding-left: 1em; border-left: 2px solid var(--border-soft); }
+    a:focus-visible { outline: var(--mail-ring); outline-offset: .125rem; }
   `
   const DESIGNED = `
     html { font-family: sans-serif; font-size: 16px; line-height: normal; }
@@ -32,7 +32,7 @@
   `
   const PAPER = `
     html { background: #ffffff; color: #1f2320; color-scheme: light; }
-    body { padding: 16px; }
+    body { box-sizing: border-box; width: fit-content; min-width: 100%; padding: 16px; }
     a { color: #1a5fb4; }
   `
 

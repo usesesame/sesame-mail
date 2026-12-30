@@ -129,6 +129,11 @@ function timeOf(message: MailMessage): number {
   return Number.isFinite(value) ? value : 0
 }
 
+export function hasFiles(message: MailMessage): boolean {
+  const files = [...(message.attachments ?? []), ...(message.decryptedAttachments ?? [])]
+  return Boolean(message.hasAttachment) || files.some((file) => !file.contentId || (file.type && !file.type.startsWith('image/')))
+}
+
 export function conversationRows(
   messages: readonly MailMessage[],
   folderId: string,
@@ -159,10 +164,19 @@ export function conversationRows(
       count: list.length,
       unread: list.filter((message) => message.unread).length,
       flagged: list.some((message) => message.keywords?.includes('$flagged')),
-      hasAttachment: list.some((message) => message.hasAttachment),
+      hasAttachment: list.some(hasFiles),
     })
   }
   return rows.sort((a, b) => timeOf(b.latest) - timeOf(a.latest) || (a.key < b.key ? -1 : 1))
+}
+
+export type MailFilter = 'all' | 'unread' | 'starred' | 'files'
+
+export function passesFilter(row: ConversationRow, filter: MailFilter): boolean {
+  if (filter === 'unread') return row.unread > 0
+  if (filter === 'starred') return row.flagged
+  if (filter === 'files') return row.hasAttachment
+  return true
 }
 
 export function isTypingTarget(target: EventTarget | null): boolean {
@@ -170,7 +184,7 @@ export function isTypingTarget(target: EventTarget | null): boolean {
   const element = target as HTMLElement
   if (element.isContentEditable) return true
   if (element.matches('input.row-check')) return false
-  return Boolean(element.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], dialog, [role="dialog"], [role="alertdialog"], [data-composer]'))
+  return Boolean(element.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"], dialog, [role="dialog"], [role="alertdialog"], [role="menu"], [data-composer]'))
 }
 
 export type Shortcut =

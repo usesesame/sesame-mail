@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { appear, vanish } from '../motion'
+  import { slip } from '../motion'
   import type { NoticeCenter } from '../notices.svelte'
 
   const { center }: { center: NoticeCenter } = $props()
@@ -37,11 +37,10 @@
     {#key center.notice.id}
       <div
         class="toast"
-        class:has-action={Boolean(center.notice.action)}
         class:fixed-time={center.notice.expiresAt !== undefined}
         data-toast
-        in:appear={{ y: 12, duration: 220 }}
-        out:vanish={{ y: 8, duration: center.notice ? 0 : 140 }}
+        in:slip|global
+        out:slip|global={{ duration: center.notice ? 0 : 180 }}
         style={`--toast-ms: ${center.notice.durationMs}ms`}
         role="group"
         aria-label={center.notice.title}
@@ -66,12 +65,12 @@
         <button type="button" class="toast-close" aria-label="Dismiss notification" onclick={dismiss}>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
         </button>
-        <span class="toast-timer" aria-hidden="true"></span>
+        {#if center.notice.action}<span class="toast-timer" aria-hidden="true"></span>{/if}
       </div>
     {/key}
   {/if}
   {#if center.error}
-    <div class="toast toast-error" role="alert" in:appear={{ y: 12, duration: 220 }} out:vanish={{ y: 8, duration: 140 }}>
+    <div class="toast toast-error" role="alert" in:slip out:slip={{ duration: 180 }}>
       <span class="toast-icon" aria-hidden="true">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="M12 8v5M12 16.5v.01" /></svg>
       </span>

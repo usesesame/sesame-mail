@@ -119,7 +119,7 @@ describe('search', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Delete selected forever' }))
     const forever = await screen.findByRole('dialog', { name: 'Delete forever' })
     await fireEvent.click(within(forever).getByRole('button', { name: 'Cancel' }))
-    await fireEvent.click(screen.getByRole('button', { name: 'Clear selection' }))
+    await fireEvent.click(screen.getByRole('button', { name: 'Done selecting' }))
     await fireEvent.click(row('t1')!)
     const pane = document.querySelector('.reading-pane') as HTMLElement
     await waitFor(() => expect(within(pane).getByRole('button', { name: 'Delete forever' })).toBeTruthy())
@@ -129,7 +129,7 @@ describe('search', () => {
     const bar = screen.getByRole('toolbar', { name: 'Selected conversations' })
     await fireEvent.click(within(bar).getByRole('button', { name: 'More for selected' }))
     expect(within(bar).getByRole('menuitem', { name: 'Not spam' })).toBeTruthy()
-    await fireEvent.click(screen.getByRole('button', { name: 'Clear selection' }))
+    await fireEvent.click(screen.getByRole('button', { name: 'Done selecting' }))
     await fireEvent.click(row('j1')!)
     await fireEvent.click(within(pane).getByRole('button', { name: 'More actions' }))
     expect(within(pane).getByRole('menuitem', { name: 'Not spam' })).toBeTruthy()
