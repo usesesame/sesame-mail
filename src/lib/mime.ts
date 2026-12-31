@@ -16,6 +16,7 @@ export interface MimeBody {
 }
 
 export const HIDDEN_SUBJECT = '[...]'
+const REPEATED_HEADERS_HTML = /<div\s[^>]*class=["']?header-protection-legacy-display\b[^>]*>[\s\S]*?<\/div>/i
 
 export interface OuterHeaders {
   from: { name: string; email: string }
@@ -447,10 +448,24 @@ function splitMultipart(body: string, boundary: string): string[] | null {
   return parts.length ? parts : null
 }
 
+export function shownSubject(subject: string): string {
+  return subject === HIDDEN_SUBJECT ? 'Encrypted message' : subject || 'No subject'
+}
+
+function withoutRepeatedHeaders(text: string): string {
+  const end = /^(?:[A-Za-z-]+:.*\n(?:[ \t].*\n)*)+\n/.exec(text)
+  return end ? text.slice(end[0].length) : text
+}
+
+function withoutRepeatedHeadersHtml(html: string): string {
+  return html.replace(REPEATED_HEADERS_HTML, '')
+}
+
 export function parseMime(bytes: Uint8Array): MimeBody {
   const result: MimeBody = { text: '', html: '', attachments: [] }
   let parts = 0
   let parsedAny = false
+  let headersInside = false
 
   const walk = (raw: string, depth: number): void => {
     if (depth > MAX_MIME_DEPTH || parts >= MAX_MIME_PARTS) return
@@ -459,6 +474,7 @@ export function parseMime(bytes: Uint8Array): MimeBody {
     const headers = parseHeaderBlock(head)
     if (depth === 0 && !headers.hasType) return
     if (depth === 0 && (headers.params.hp === 'cipher' || headers.params.hp === 'clear')) {
+      headersInside = headers.params.hp === 'cipher'
       const subject = headerFields(head).get('subject')
       if (subject !== undefined) result.protectedSubject = decodeEncodedWords(subject.replace(/\?=\s+=\?/g, '?==?'))
     }
@@ -475,12 +491,15 @@ export function parseMime(bytes: Uint8Array): MimeBody {
     const filename = headers.dispositionParams.filename ?? headers.params.name
     const isAttachment = headers.disposition === 'attachment' || (!headers.type.startsWith('text/') && headers.type !== 'application/pgp-signature')
     if (headers.type === 'application/pgp-signature' || headers.type === 'application/pgp-keys') return
+    const repeatsHeaders = headersInside && headers.params['hp-legacy-display'] === '1'
     if (!isAttachment && headers.type === 'text/plain' && !result.text) {
-      result.text = decodeText(data, headers.params.charset ?? 'utf-8').replace(/\r\n?/g, '\n')
+      const text = decodeText(data, headers.params.charset ?? 'utf-8').replace(/\r\n?/g, '\n')
+      result.text = repeatsHeaders ? withoutRepeatedHeaders(text) : text
       return
     }
     if (!isAttachment && headers.type === 'text/html' && !result.html) {
-      result.html = decodeText(data, headers.params.charset ?? 'utf-8')
+      const html = decodeText(data, headers.params.charset ?? 'utf-8')
+      result.html = repeatsHeaders ? withoutRepeatedHeadersHtml(html) : html
       return
     }
     if (result.attachments.length >= MAX_MIME_PARTS) return

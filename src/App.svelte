@@ -79,18 +79,19 @@
   } from './lib/preferences'
   import {
     decryptBytes,
+    decryptStart,
     formatFingerprint,
   } from './lib/pgp'
   import { lockMessages, openSealedDraftMessage, revealSubject, sameEncryptedSource, sealStoredMessage, readEncryptedMessage, type E2eeContext, type OpenedMessage } from './lib/e2ee'
   import { formatPinMark, parsePinMark, type PinMarks } from './lib/keyPins'
   import { KeySession, type PinCarryStore } from './lib/keySession'
-  import { parseMime, type MimeBody } from './lib/mime'
+  import { HIDDEN_SUBJECT, parseMime, shownSubject, type MimeBody } from './lib/mime'
   import { FileVault } from './lib/fileVault'
   import { LiveTokens } from './lib/liveTokens'
   import { TAB_RETURN_MS, TAB_SEEN_EVERY_MS, type KeepKey } from './lib/openKey'
   import { OpenTabs, type TabNews } from './lib/openTabs'
   import { SvelteMap } from 'svelte/reactivity'
-  import { PREVIEW_MAX_BYTES, PreviewReader, previewSource, previewText, type OpenedPreview } from './lib/previews'
+  import { PREVIEW_START_BYTES, PREVIEW_WHOLE_BYTES, SEARCH_AHEAD, PreviewReader, previewSource, previewText, type OpenedPreview } from './lib/previews'
   import KeyUnlock from './lib/components/KeyUnlock.svelte'
   import NewKeyForm from './lib/components/NewKeyForm.svelte'
   import { lookupWkdKey } from './lib/wkd'
@@ -99,7 +100,7 @@
   import { MAX_INLINE_IMAGE_BYTES, buildMessage } from './lib/messageDocument'
   import { SessionGuard } from './lib/sessionGuard'
   import { navigateTo, replaceWith } from './lib/navigate'
-  import { MailSearchIndex, folderMatcher, messageMatches, parseQuery } from './lib/search'
+  import { MailSearchIndex, folderMatcher, hasTextTerms, messageMatches, parseQuery } from './lib/search'
   import { MailStore } from './lib/mailStore'
   import { MailWorkspace } from './lib/workspace'
   import { MailActions, WakeTimer, type MoveResult } from './lib/actions'
@@ -221,7 +222,7 @@
   let storeVersion = $state(0)
   let sessionExpired = $state(false)
   store.subscribe((change) => {
-    searchIndex.apply(change, (id) => store.get(id))
+    searchIndex.apply(change, withOpenedSubject)
     if (change.upserted.length) {
       const changed = change.upserted.map((id) => store.get(id)).filter((message): message is MailMessage => Boolean(message))
       notifier.consider(changed, store.ids.inbox, preferences.notifications)
@@ -406,7 +407,9 @@
   function clearDecrypted(): void {
     decryptedFiles.clear()
     previewReader.clear()
+    const opened = [...openedPreviews.keys()]
     openedPreviews.clear()
+    searchIndex.apply({ upserted: opened, removed: [], folders: false }, withOpenedSubject)
     store.patchAll((message) => lockMessages([message])[0])
     workspace.closeCache()
   }
@@ -790,6 +793,7 @@
     const notes: string[] = []
     if (!workspace.everyFolderLoaded()) notes.push('Older mail is still loading.')
     if (searchOutcome?.unreadableBodies) notes.push(mailKey.unlocked ? 'Encrypted mail is searched inside after you open it.' : 'Unlock your mail to search inside encrypted mail.')
+    if (mailKey.unlocked && hasTextTerms(parsedSearch) && messages.some(hidesSubject)) notes.push("Some encrypted subjects aren't searched yet.")
     return notes.join(' ')
   })
 
@@ -2046,31 +2050,54 @@
   }
 
   const openedPreviews = new SvelteMap<string, OpenedPreview>()
-  const previewReader = new PreviewReader<MailMessage>(readPreview, (id, preview) => openedPreviews.set(id, preview))
+  const previewReader = new PreviewReader<MailMessage>(readPreview, (id, preview) => {
+    openedPreviews.set(id, preview)
+    searchIndex.apply({ upserted: [id], removed: [], folders: false }, withOpenedSubject)
+    if (searching) storeVersion += 1
+  })
   let shownMessages = $state.raw<MailMessage[]>([])
 
   async function readPreview(message: MailMessage): Promise<{ text: string; subject?: string } | null> {
     const key = e2eeContext?.ownKey
     if (!key) return null
-    const armored = message.pgpArmor ?? (message.pgpBlobId && jmapClient ? await jmapClient.downloadPreview(message.pgpBlobId, PREVIEW_MAX_BYTES) : null)
+    const whole = Boolean(message.pgpArmor) || (message.sizeBytes ?? 0) <= PREVIEW_WHOLE_BYTES
+    const armored = message.pgpArmor ?? (message.pgpBlobId && jmapClient
+      ? await (whole ? jmapClient.downloadPreview(message.pgpBlobId, PREVIEW_WHOLE_BYTES) : jmapClient.downloadStart(message.pgpBlobId, PREVIEW_START_BYTES))
+      : null)
     if (!armored || e2eeContext?.ownKey !== key) return null
     try {
-      const body = parseMime((await decryptBytes(armored, key)).data)
+      const body = parseMime(whole ? (await decryptBytes(armored, key)).data : await decryptStart(armored, key))
       return { text: previewText(body), subject: revealSubject({ subject: message.subject }, body.protectedSubject).subject }
     } catch {
       return null
     }
   }
 
-  function previewOf(message: MailMessage): { subject: string; preview: string } {
+  function openedPreviewOf(message: MailMessage): OpenedPreview | undefined {
     const opened = message.security.decrypted ? undefined : openedPreviews.get(message.id)
-    if (!opened || opened.source !== previewSource(message)) return message
+    return opened?.source === previewSource(message) ? opened : undefined
+  }
+
+  function withOpenedSubject(id: string): MailMessage | undefined {
+    const message = store.get(id)
+    const subject = message && openedPreviewOf(message)?.subject
+    return subject ? { ...message, subject } : message
+  }
+
+  function hidesSubject(message: MailMessage): boolean {
+    return message.subject === HIDDEN_SUBJECT && !openedPreviewOf(message)?.subject
+  }
+
+  function previewOf(message: MailMessage): { subject: string; preview: string } {
+    const opened = openedPreviewOf(message)
+    if (!opened) return message
     return { subject: opened.subject ?? message.subject, preview: opened.text || message.preview }
   }
 
   $effect(() => {
-    const messages = shownMessages.filter((message) => message.id !== selectedMessage?.id)
-    if (e2eeContext && mailKey.pinState !== 'loading') untrack(() => previewReader.want(messages))
+    const shown = shownMessages.filter((message) => message.id !== selectedMessage?.id)
+    const ahead = searching && hasTextTerms(parsedSearch) ? messages.slice(0, SEARCH_AHEAD) : []
+    if (e2eeContext && mailKey.pinState !== 'loading') untrack(() => previewReader.want([...shown, ...ahead.filter(hidesSubject)]))
   })
 
   function openingProblem(err: unknown): string {
@@ -2989,7 +3016,7 @@
                     <input
                       type="checkbox"
                       class="row-check"
-                      aria-label={`Select ${line.subject || 'No subject'}`}
+                      aria-label={`Select ${shownSubject(line.subject)}`}
                       checked={checked.has(item.id)}
                       onclick={(event) => toggleCheck(item, event)}
                     />
@@ -3024,7 +3051,7 @@
                       {/if}
                       <time class="message-time" datetime={msg.receivedAt} title={formatTime(msg.receivedAt, true)}>{formatTime(msg.receivedAt)}</time>
                     </div>
-                    <div class="message-subject">{line.subject || 'No subject'}</div>
+                    <div class="message-subject">{shownSubject(line.subject)}</div>
                     <div class="message-preview">{line.preview}</div>
                   </button>
                 </div>
@@ -3104,7 +3131,7 @@
                 </div>
               </div>
 
-              <h2 class="reading-subject">{selectedMessage.subject || 'No subject'}</h2>
+              <h2 class="reading-subject">{shownSubject(selectedMessage.subject)}</h2>
               {#if threadMessages.length > 1}
                 <ol class="thread-list" aria-label="Conversation">
                   {#each threadMessages as item (item.id)}

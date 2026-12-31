@@ -1374,6 +1374,13 @@ describe('Drafts and sends with a locked or unusable key', () => {
     expect(uploads.join('') + JSON.stringify(calls)).not.toContain('5582')
   })
 
+  it('leaves the subject empty when the message it answers is still locked', () => {
+    const { manager } = managerWith(fakeEngine().client, () => null)
+    const locked = { ...decrypted('enc-8', ''), subject: '[...]', security: { encrypted: true, decrypted: false, signed: false, verified: false } }
+    expect(manager.openReply(locked, OWN).subject).toBe('')
+    expect(manager.openForward(locked, OWN).subject).toBe('')
+  })
+
   it('keeps the protected subject of a reply or forward out of every saved draft, quote or not', async () => {
     const ctx = await context()
     const { client, calls, uploads } = fakeEngine()
