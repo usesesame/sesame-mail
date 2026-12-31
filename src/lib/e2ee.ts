@@ -264,8 +264,9 @@ function sentHeaders(headers: Omit<OuterHeaders, 'messageId' | 'date'>, quotesEn
   return { from: headers.from.email, to, cc, bcc, subject, inReplyTo, references, quotesEncrypted, sent: true }
 }
 
-async function sealSent(key: SealKey, headers: OuterHeaders, inner: Uint8Array): Promise<string> {
-  return buildEncryptedMessage(headers, await encryptBytes(inner, [key.publicKey], key.signingKey), { includeBcc: true })
+async function sealSent(key: SealKey, headers: OuterHeaders, inner: Uint8Array): Promise<{ raw: string; armored: string }> {
+  const armored = await encryptBytes(inner, [key.publicKey], key.signingKey)
+  return { raw: buildEncryptedMessage(headers, armored, { includeBcc: true }), armored }
 }
 
 export async function buildSentCopy(
@@ -278,11 +279,16 @@ export async function buildSentCopy(
   const messageId = newMessageId(headers.from.email)
   const date = new Date(Math.floor(now.getTime() / 1000) * 1000)
   const inner = buildSealedDraftMime(sentHeaders(headers, options.quotesEncrypted), body)
-  return { raw: await sealSent(key, { ...headers, messageId, date }, inner), messageId, date, fingerprint: key.publicKey.getFingerprint() }
+  return { raw: (await sealSent(key, { ...headers, messageId, date }, inner)).raw, messageId, date, fingerprint: key.publicKey.getFingerprint() }
 }
 
-export function sealStoredMessage(key: SealKey, message: StoredMessage): Promise<string> {
-  return sealSent(key, message.headers, wrapStoredMessage(sentHeaders(message.headers, false), message.raw))
+export async function buildLockedDraft(key: SealKey, headers: Omit<OuterHeaders, 'messageId' | 'date'>, body: MimeBody, options: { quotesEncrypted: boolean }, now = new Date()): Promise<{ raw: string; armored: string }> {
+  const inner = buildSealedDraftMime(sentHeaders(headers, options.quotesEncrypted), body)
+  return sealSent(key, { ...headers, subject: HIDDEN_SUBJECT, messageId: newMessageId(headers.from.email), date: now }, inner)
+}
+
+export async function sealStoredMessage(key: SealKey, message: StoredMessage): Promise<string> {
+  return (await sealSent(key, message.headers, wrapStoredMessage(sentHeaders(message.headers, false), message.raw))).raw
 }
 
 export interface OpenedMessage {

@@ -178,6 +178,7 @@ describe('live mailbox', () => {
   })
 
   it('keeps the Drafts count steady while a new draft saves again and again', async () => {
+    server.route(`GET ${ACCOUNT_API}/v1/mail/mailbox`, () => json({ primaryAddress: ADDRESS, aliases: [], customDomains: [], planTier: 'free', quotaBytes: 15e9, usedBytes: 1e9 }))
     await signIn()
     expect(within(nav()).getByLabelText('2 drafts').textContent).toBe('2')
     const draftCreates = () =>

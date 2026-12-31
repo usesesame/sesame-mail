@@ -7,6 +7,7 @@ import {
   COPY_FAILED_MESSAGE,
   COPY_LEFT_MESSAGE,
   COPY_UNFINISHED_MESSAGE,
+  DRAFT_KEY_UNCHECKED_MESSAGE,
   DraftManager,
   READABLE_COPY_WARNING,
   STILL_IN_SENT_MESSAGE,
@@ -17,6 +18,7 @@ import {
   RecipientKeyring,
   buildEncryptedSend,
   evaluateSecurity,
+  openEncryptedMessage,
   openSealedDraftMessage,
   readEncryptedMessage,
   sealStoredMessage,
@@ -803,5 +805,86 @@ describe('What stays as it was', () => {
     const parts = await buildEncryptedSend(plan, { from: { name: '', email: OWN }, to: [ANA], cc: [], bcc: [], subject: 'Hi' }, { text: TEXT, html: '', attachments: [] })
     const read = await readEncryptedMessage(context, parts.main.armored, OWN, new Set([OWN]), () => true)
     expect(read?.sentCopy).toBe(false)
+  })
+})
+
+describe('Drafts written while mail is locked', () => {
+  async function openStored(state: State, message: StoredEmail): Promise<ComposeDraft> {
+    const opened = await openSealedDraftMessage(await openContext(), armorOf(model.raw(message)), () => true, new Set([OWN]))
+    if (opened?.kind !== 'draft') throw new Error('not a draft')
+    return managerWith(state).manager.openSealed(asMessage(message), opened.draft)
+  }
+
+  it('are stored encrypted and open again after unlocking', async () => {
+    const { manager } = managerWith(locked())
+    const key = await write(manager)
+    await manager.flush(key)
+    expect(manager.find(key)?.saveState).toBe('saved')
+    const [saved, ...rest] = model.stored('dr')
+    expect(rest).toEqual([])
+    expect(saved.subject).toBe('[...]')
+    expect(saved.keywords.$draft).toBe(true)
+    for (const text of [TEXT, 'Harbour', FILE, Buffer.from(FILE).toString('base64')]) expect(model.raw(saved)).not.toContain(text)
+    const draft = await openStored(await unlocked(), saved)
+    expect(draft).toMatchObject({ from: OWN, to: [ANA], cc: [BEN], bcc: [HIDDEN], subject: 'Harbour' })
+    expect(draft.html).toContain(TEXT)
+    expect(draft.attachments).toMatchObject([{ name: 'map.txt', status: 'ready' }])
+  })
+
+  it('leave one encrypted draft after another change', async () => {
+    const { manager } = managerWith(locked())
+    const key = await write(manager)
+    await manager.flush(key)
+    manager.update(key, { subject: 'Harbour at noon' })
+    await manager.flush(key)
+    expect(model.stored('dr')).toHaveLength(1)
+    expect((await openStored(await unlocked(), model.stored('dr')[0])).subject).toBe('Harbour at noon')
+  })
+
+  it('are not stored readable when the key cannot be checked, and save on the next change', async () => {
+    const state: State = { context: null, seal: async () => ({ state: 'unavailable' }) }
+    const { manager } = managerWith(state)
+    const key = await write(manager)
+    await manager.flush(key)
+    expect(model.stored('dr')).toEqual([])
+    expect(manager.find(key)).toMatchObject({ saveState: 'error', error: DRAFT_KEY_UNCHECKED_MESSAGE })
+    state.seal = locked().seal
+    manager.update(key, { subject: 'Harbour again' })
+    await manager.flush(key)
+    expect(manager.find(key)).toMatchObject({ saveState: 'saved', error: '' })
+    expect(model.stored('dr').map((email) => email.subject)).toEqual(['[...]'])
+  })
+
+  it('are saved as before for a person without a key', async () => {
+    const { manager } = managerWith({ context: null, seal: async () => ({ state: 'none' }) })
+    await manager.flush(await write(manager))
+    expect(model.stored('dr').map((email) => email.subject)).toEqual(['Harbour'])
+  })
+
+  it('keep saving after mail locks while a draft is open', async () => {
+    const state = await unlocked()
+    const { manager } = managerWith(state)
+    const key = await write(manager)
+    await manager.flush(key)
+    Object.assign(state, locked())
+    manager.update(key, { subject: 'Harbour after locking' })
+    await manager.flush(key)
+    expect(manager.find(key)?.saveState).toBe('saved')
+    expect(model.stored('dr').map((email) => email.subject)).toEqual(['[...]'])
+    expect((await openStored(await unlocked(), model.stored('dr')[0])).subject).toBe('Harbour after locking')
+  })
+
+  it('are saved again with a signature after unlocking', async () => {
+    const state = locked()
+    const { manager } = managerWith(state)
+    const key = await write(manager)
+    await manager.flush(key)
+    Object.assign(state, await unlocked())
+    manager.afterUnlock()
+    await manager.flush(key)
+    const [saved, ...rest] = model.stored('dr')
+    expect(rest).toEqual([])
+    const opened = await openEncryptedMessage(await openContext(), armorOf(model.raw(saved)), OWN, new Set([OWN]))
+    expect(opened).toMatchObject({ signed: true, verified: true })
   })
 })

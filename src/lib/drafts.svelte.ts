@@ -26,6 +26,7 @@ import {
 } from './jmap'
 import {
   buildEncryptedSend,
+  buildLockedDraft,
   buildSealedDraft,
   buildSentCopy,
   evaluateSecurity,
@@ -164,6 +165,7 @@ export function draftBody(draft: Pick<ComposeDraft, 'plain' | 'plainText' | 'htm
 
 export const QUOTE_WARNING = 'This reply quotes an encrypted message.'
 export const FILES_WARNING = 'This message carries files from an encrypted message.'
+export const DRAFT_KEY_UNCHECKED_MESSAGE = "This draft isn't saved, because it couldn't be encrypted. Try again."
 export const SEALED_WARNING = 'This draft was saved encrypted.'
 export const READABLE_COPY_WARNING = "Your key can't be used right now, so Sesame will be able to read your copy in Sent."
 export const BIG_COPY_WARNING = 'This message is too big to store encrypted, so Sesame will be able to read your copy in Sent.'
@@ -733,7 +735,10 @@ export class DraftManager {
     if (!needsSaving(draft)) return
     const client = this.deps.client()
     let context: E2eeContext | null = null
-    if (draft.sealed || quotesEncryptedMail(draft)) {
+    const gen = this.deps.guard.snapshot()
+    const lockedKey = client && !this.deps.e2ee?.context() ? await this.sealKey() : null
+    if (!this.deps.guard.isCurrent(gen)) return
+    if (lockedKey?.state !== 'ready' && (draft.sealed || quotesEncryptedMail(draft))) {
       context = this.deps.e2ee?.context() ?? null
       if (!context || !context.ownUsable) {
         draft.saveBlocked = true
@@ -758,7 +763,6 @@ export class DraftManager {
       draft.saveState = savedState(draft)
       return
     }
-    const gen = this.deps.guard.snapshot()
     draft.saveState = 'saving'
     try {
       let armored = ''
@@ -767,6 +771,12 @@ export class DraftManager {
         const saved = await this.saveSealed(client, draft, context)
         id = saved.id
         armored = saved.armored
+      } else if (lockedKey?.state === 'ready') {
+        const saved = await buildLockedDraft(lockedKey.key, this.sealedHeaders(draft), await this.mimeBody(draft, client), { quotesEncrypted: quotesEncryptedMail(draft) })
+        id = await client.saveSealedDraft(saved.raw, this.deps.mailboxIds().drafts, draft.serverId ?? undefined)
+        armored = saved.armored
+      } else if (lockedKey?.state === 'unavailable') {
+        throw new Error(DRAFT_KEY_UNCHECKED_MESSAGE)
       } else {
         id = await client.saveDraft(this.outgoing(draft), this.deps.mailboxIds().drafts, draft.serverId ?? undefined)
       }
@@ -780,7 +790,7 @@ export class DraftManager {
       current.serverId = id
       if (current.closed !== 'discarded') {
         if (previous && previous !== id) this.deps.local.remove(previous)
-        this.deps.local.upsertDraft(context ? this.sealedLocalMessage(current, id, armored) : this.localMessage(current, id, 'drafts'))
+        this.deps.local.upsertDraft(armored ? this.sealedLocalMessage(current, id, armored) : this.localMessage(current, id, 'drafts'))
       }
       current.savedVersion = version
       current.saveState = savedState(current)
