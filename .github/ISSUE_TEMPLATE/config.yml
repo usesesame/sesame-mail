@@ -1,0 +1,7 @@
+contact_links:
+  - name: Security problem
+    url: https://github.com/usesesame/sesame-mail/security/advisories/new
+    about: Report it privately. Do not open a public issue.
+  - name: Account or Mail help
+    url: https://usesesame.app/support
+    about: Never send real mail, a key, a passphrase or a password.
