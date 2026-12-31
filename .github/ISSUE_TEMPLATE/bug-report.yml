@@ -1,0 +1,47 @@
+name: Bug report
+description: Report a problem without sharing mail or keys.
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use made-up data. Never attach real mail, an address, a private key, a passphrase, an app password or a screenshot that shows one. Report security problems through the Security tab instead.
+  - type: textarea
+    id: behaviour
+    attributes:
+      label: What happened?
+      description: Say what you saw and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: If you can, use the sample mail from `npm run dev -- --mode demo`.
+      placeholder: |
+        1. Open the inbox
+        2. Choose...
+        3. Press...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit, or the date you used Mail
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and system
+      placeholder: Firefox 150 on Windows 11
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Secret check
+      options:
+        - label: This report holds no real mail, address, key, passphrase, password, token or personal data.
+          required: true
