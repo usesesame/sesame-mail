@@ -2,6 +2,7 @@ import { contentId } from './contentId'
 import { MAILBOX_PROPERTIES, assignMailboxRoles, baseRole, cleanMailboxRecords, placeOf, type JmapMailboxRecord } from './mailboxes'
 import { MAX_BLOCKED_SENDERS, MAX_RULES, cleanBlockEntry, foreignActiveScript, ruleFromServer, type MailRuleJson, type ServerRule, type VacationPatch, type VacationState } from './serverSettings'
 import type { SentCopy, StoredMessage } from './e2ee'
+import { OlderMail, type OlderMailResult, type OlderMailRun } from './olderMail'
 import { COPY_PENDING_KEYWORD, SENT_COPY_KEYWORD, SentCopies, type CopyRecord, type FinishRequest, type Reclaimed } from './sentCopies'
 import { fixedToken, type Credentials } from './liveTokens'
 import { assertSafeEndpoint } from './oidc'
@@ -757,6 +758,16 @@ export class JmapClient {
     isSafeId: isSafePathToken,
     read: (item) => this.readStored(item),
     upload: async (raw) => this.uploadRaw(new Blob([raw], { type: 'message/rfc822' }), await this.encryptedMessageLimit()),
+  })
+  private readonly older = new OlderMail({
+    accountId: async () => (await this.discover()).accountId,
+    call: (methodCalls) => this.callUnchecked(methodCalls),
+    isSafeId: isSafePathToken,
+    read: async (blobId) => this.downloadBlob(blobId, await this.encryptedMessageLimit(), 'message.eml', 'message/rfc822'),
+    readArmor: async (item) => {
+      const blobId = findPgpMimeBlobId(item.bodyStructure)
+      return blobId ? this.downloadEncrypted(blobId) : null
+    },
   })
 
   constructor(baseUrl: string, credentials: string | Credentials, fetchImpl?: typeof fetch) {
@@ -1673,6 +1684,10 @@ export class JmapClient {
 
   finishSentCopies(input: FinishRequest): Promise<number> {
     return this.copies.finish(input)
+  }
+
+  encryptOlderMail(run: OlderMailRun): Promise<OlderMailResult> {
+    return this.older.encrypt(run)
   }
 
   private async readStored(item: CopyRecord): Promise<StoredMessage | null> {

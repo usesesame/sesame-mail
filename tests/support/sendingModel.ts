@@ -63,6 +63,7 @@ export class SendingModel {
   futureRelease = true
   fault: ((name: string, args: Args) => Fault | undefined) | null = null
   gate: ((actor: string, step: Step) => Promise<void>) | null = null
+  encryptImport: ((raw: string) => Promise<string>) | null = null
   splitWrites = false
   splitCancels = false
   between: ((name: string) => Promise<void>) | null = null
@@ -90,6 +91,10 @@ export class SendingModel {
     this.version += 1
     this.fewest = Math.min(this.fewest, this.emails.size)
     return true
+  }
+
+  place(id: string, mailbox: string, keywords: Record<string, boolean>): void {
+    this.patch(id, { mailboxIds: { [mailbox]: true }, keywords })
   }
 
   stored(mailbox: string): StoredEmail[] {
@@ -236,11 +241,29 @@ export class SendingModel {
       }
       if (args.ifInState && this.splitWrites) await this.gate?.(actor, 'commit')
       const closed = name === 'EmailSubmission/set' && this.splitCancels ? await this.leaveQueue(args, actor) : false
-      results.push([name, this.run(name, this.resolve(args, results), created), tag])
+      results.push([name, this.run(name, name === 'Email/import' ? await this.encrypted(args) : this.resolve(args, results), created), tag])
       if (fault === 'lose-answer' || closed) lost = true
     }
     if (lost) throw new TypeError('Network down')
     return Response.json({ methodResponses: results })
+  }
+
+  private async encrypted(args: Args): Promise<Args> {
+    if (!this.encryptImport) return args
+    const emails: Args = {}
+    for (const [key, value] of Object.entries(args.emails as Record<string, { blobId: string; keywords: Record<string, boolean> }>)) {
+      const raw = await this.encryptImport(new TextDecoder().decode(this.blobs.get(value.blobId)))
+      emails[key] = { ...value, blobId: this.addBlob(new TextEncoder().encode(raw)), keywords: { ...value.keywords, $hasattachment: true } }
+    }
+    return { ...args, emails }
+  }
+
+  private structureOf(email: StoredEmail): Args {
+    const raw = this.raw(email)
+    const type = field(raw, 'Content-Type').split(';')[0] || 'text/plain'
+    const armored = raw.match(/-----BEGIN PGP MESSAGE-----[\s\S]*-----END PGP MESSAGE-----/)?.[0]
+    if (type !== 'multipart/encrypted' || !armored) return { type }
+    return { type, subParts: [{ type: 'application/pgp-encrypted' }, { type: 'application/octet-stream', blobId: this.addBlob(new TextEncoder().encode(armored)) }] }
   }
 
   private async leaveQueue(args: Args, actor: string): Promise<boolean> {
@@ -299,11 +322,20 @@ export class SendingModel {
   private run(name: string, args: Args, created: Map<string, string>): Args {
     const wanted = ((args.ids as string[] | undefined) ?? []).map((id) => (id.startsWith('#') ? created.get(id.slice(1)) ?? id : id))
     if (name === 'Identity/get') return { list: [{ id: 'id1', email: 'mira@mail.example.test' }] }
-    if (name === 'Email/get') return { state: this.state, list: wanted.flatMap((id) => (this.emails.has(id) ? [structuredClone(this.emails.get(id))] : [])) }
+    if (name === 'Email/get') return { state: this.state, list: wanted.flatMap((id) => {
+      const email = this.emails.get(id)
+      if (!email) return []
+      const structure = (args.properties as string[] | undefined)?.includes('bodyStructure') ? { bodyStructure: this.structureOf(email), preview: this.raw(email).split('\r\n\r\n')[1]?.slice(0, 80) } : {}
+      return [{ ...structuredClone(email), ...structure }]
+    }) }
     if (name === 'Thread/get') {
       return { list: wanted.map((id) => ({ id, emailIds: [...this.emails.values()].filter((email) => email.threadId === id).map((email) => email.id) })) }
     }
-    if (name === 'Email/query') return { ids: [...this.emails.values()].filter((email) => this.matches(email, args.filter as Args)).map((email) => email.id) }
+    if (name === 'Email/query') {
+      const found = [...this.emails.values()].filter((email) => this.matches(email, args.filter as Args)).map((email) => email.id)
+      const start = (args.position as number | undefined) ?? 0
+      return { ids: found.slice(start, start + ((args.limit as number | undefined) ?? found.length)) }
+    }
     if (name === 'Email/import') {
       const made: Args = {}
       for (const [key, value] of Object.entries(args.emails as Record<string, { blobId: string; mailboxIds: Record<string, boolean>; keywords: Record<string, boolean>; receivedAt?: string }>)) {
