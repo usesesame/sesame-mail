@@ -358,11 +358,45 @@ describe('keys in a signed-in mailbox', () => {
     await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
     await fireEvent.click(screen.getAllByRole('button', { name: /^Inbox/ })[0])
     await waitFor(() => expect(document.querySelector('[data-message-id="m-hidden"]')).toBeTruthy())
-    expect(document.querySelector('[data-message-id="m-hidden"]')?.textContent).toContain('[...]')
+    expect(document.querySelector('[data-message-id="m-hidden"]')?.textContent).not.toContain('[...]')
     await fireEvent.click(document.querySelector('[data-message-id="m-hidden"]') as HTMLElement)
     await waitFor(() => expect(document.body.textContent).toContain('secret body 9903'))
     expect(document.querySelector('[data-message-id="m-hidden"]')?.textContent).toContain('Quarterly plan')
     expect(document.querySelector('[data-message-id="m-hidden"]')?.textContent).not.toContain('[...]')
+  })
+
+  it('finds mail by its hidden subject only while mail is unlocked', async () => {
+    published = FP_A
+    keys.plaintext = 'Subject: Quarterly plan\r\nHP-Outer: Subject: [...]\r\nContent-Type: text/plain; charset=utf-8; hp="cipher"\r\n\r\nsecret body 9903'
+    server.mailboxes = [{ id: 'mb-in', name: 'Inbox', role: 'inbox' }, { id: 'mb-sent', name: 'Sent', role: 'sent' }]
+    server.messages = [{
+      id: 'm-hidden', mailboxIds: { 'mb-in': true }, subject: '[...]', from: [{ name: 'Lena', email: 'lena@example.test' }],
+      receivedAt: '2026-12-07T10:00:00Z', keywords: { $seen: true },
+      bodyStructure: { type: 'multipart/encrypted', subParts: [{ type: 'application/pgp-encrypted', blobId: 'blob-version' }, { type: 'application/octet-stream', blobId: 'blob-hidden', size: 80 }] },
+    }]
+    const download = vi.spyOn(JmapClient.prototype, 'downloadPreview').mockResolvedValue('-----BEGIN PGP MESSAGE-----\n\nwcBMA0fake9903\n-----END PGP MESSAGE-----')
+    const found = () => document.querySelector('[data-message-id="m-hidden"]')
+    const search = async (value: string) => fireEvent.input(screen.getByRole('searchbox', { name: 'Search mail' }), { target: { value } })
+    await signIn()
+    await waitFor(() => expect(found()?.textContent ?? '').toContain('Encrypted message'))
+    await search('quarterly')
+    await waitFor(() => expect(found()).toBeNull())
+    await search('')
+    await fireEvent.click(screen.getAllByRole('button', { name: /^Sent/ })[0])
+    await openEncryption()
+    await unlockA()
+    await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+    await waitFor(() => expect(Object.keys(window.localStorage).some((name) => name.startsWith('sesame-mail:device-key:'))).toBe(true))
+    await fireEvent.click(screen.getAllByRole('button', { name: /^Sent/ })[0])
+    expect(keys.decrypts).toBe(0)
+    await search('quarterly')
+    await waitFor(() => expect(found()?.textContent ?? '').toContain('Quarterly plan'))
+    await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Lock mail' }))
+    await waitFor(() => expect(found()).toBeNull())
+    await search('lena')
+    await waitFor(() => expect(found()?.textContent ?? '').toContain('Encrypted message'))
+    download.mockRestore()
   })
 
   it('exports every other message, and says how many were left out, when encrypted mail cannot be downloaded', async () => {

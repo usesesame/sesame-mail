@@ -142,6 +142,11 @@ interface PlanEntry {
   promise: Promise<SecurityPlan>
 }
 
+function prefixedSubject(prefix: string, present: RegExp, subject: string): string {
+  if (subject === HIDDEN_SUBJECT) return ''
+  return present.test(subject) ? subject : `${prefix}${subject}`
+}
+
 function randomKey(): string {
   const bytes = new Uint8Array(6)
   crypto.getRandomValues(bytes)
@@ -362,7 +367,7 @@ export class DraftManager {
       }
       return existing
     }
-    const subject = /^re:/i.test(message.subject) ? message.subject : `Re: ${message.subject}`
+    const subject = prefixedSubject('Re: ', /^re:/i, message.subject)
     const references = [...(message.references ?? []), ...(message.messageId ?? [])]
     const encrypted = Boolean(message.pgpArmor || message.pgpBlobId || message.security.encrypted)
     const readable = !encrypted || message.security.decrypted
@@ -386,7 +391,7 @@ export class DraftManager {
   }
 
   openForward(message: MailMessage, from: string, files: ForwardFile[] = []): ComposeDraft {
-    const subject = /^fwd?:/i.test(message.subject) ? message.subject : `Fwd: ${message.subject}`
+    const subject = prefixedSubject('Fwd: ', /^fwd?:/i, message.subject)
     const encrypted = Boolean(message.pgpArmor || message.pgpBlobId || message.security.encrypted)
     const readable = !encrypted || message.security.decrypted
     const attachments: DraftAttachment[] = []

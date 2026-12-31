@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { PREVIEWS_AT_ONCE, PREVIEW_MAX_BYTES, PreviewReader, previewText, type OpenedPreview } from '../src/lib/previews'
+import { PREVIEWS_AT_ONCE, PreviewReader, previewText, type OpenedPreview } from '../src/lib/previews'
 
 const LOCKED = { encrypted: false, decrypted: false, signed: false, verified: false }
 
@@ -45,12 +45,11 @@ describe('previews of locked mail', () => {
     expect(asked).toEqual(['a', 'b', 'c', 'x'])
   })
 
-  it('leaves plain, opened and very large messages alone', () => {
+  it('leaves plain and opened messages alone', () => {
     const { previews, asked } = reader()
     previews.want([
       message('plain', { pgpBlobId: undefined, security: { ...LOCKED, decrypted: true } }),
       message('opened', { security: { ...LOCKED, decrypted: true } }),
-      message('large', { sizeBytes: PREVIEW_MAX_BYTES + 1 }),
     ])
     expect(asked).toEqual([])
   })

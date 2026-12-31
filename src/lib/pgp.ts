@@ -304,6 +304,38 @@ export async function decryptBytes(
   }
 }
 
+export async function decryptStart(armoredStart: string, decryptionKey: OpenPGP.PrivateKey): Promise<Uint8Array> {
+  const openpgp = await loadOpenPgp()
+  const body = armoredStart.slice(armoredStart.search(/\r?\n\r?\n/)).replace(/\s+/g, '')
+  const bytes = Uint8Array.from(atob(body.slice(0, body.length - (body.length % 4))), (char) => char.charCodeAt(0))
+  const binaryMessage = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    start(controller) {
+      controller.enqueue(bytes)
+      controller.close()
+    },
+  })
+  const message = await openpgp.readMessage({ binaryMessage })
+  const { data } = await openpgp.decrypt({ message, decryptionKeys: decryptionKey, format: 'binary', config: { allowUnauthenticatedStream: true } })
+  const reader = (data as unknown as ReadableStream<Uint8Array>).getReader()
+  const chunks: Uint8Array[] = []
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      chunks.push(value)
+    }
+  } catch (err) {
+    if (!chunks.length) throw err
+  }
+  const start = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.byteLength, 0))
+  let offset = 0
+  for (const chunk of chunks) {
+    start.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return start
+}
+
 export async function publicKeyOf(key: OpenPGP.PrivateKey): Promise<OpenPGP.PublicKey> {
   return key.toPublic()
 }

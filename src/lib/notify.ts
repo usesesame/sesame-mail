@@ -1,3 +1,4 @@
+import { HIDDEN_SUBJECT, shownSubject } from './mime'
 import type { MailMessage } from './types'
 
 export type NotifyPermission = 'granted' | 'denied' | 'default' | 'unsupported'
@@ -75,7 +76,7 @@ export class MailNotifier {
     const shown = wanted.slice(0, MAX_NOTICES_PER_BATCH)
     for (const message of shown) {
       const sender = clean(message.from.name || message.from.email, 80) || 'New message'
-      this.deps.show(sender, { body: clean(message.subject, 160) || '(No subject)', tag: `sesame-mail-${message.id}` })
+      this.deps.show(sender, { body: message.subject === HIDDEN_SUBJECT ? shownSubject(message.subject) : clean(message.subject, 160) || '(No subject)', tag: `sesame-mail-${message.id}` })
     }
     const rest = wanted.length - shown.length
     if (rest > 0) this.deps.show('Sesame Mail', { body: `${rest} more new ${rest === 1 ? 'message' : 'messages'}`, tag: 'sesame-mail-more' })

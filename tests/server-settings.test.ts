@@ -193,6 +193,14 @@ describe('new mail alerts', () => {
     expect(notifier.consider([newMail('n1')], 'mb-in', true)).toBe(0)
   })
 
+  it('says that a message is encrypted when its subject is hidden', () => {
+    const { deps, shown } = notifyDeps({ permission: 'granted' })
+    const notifier = new MailNotifier(deps)
+    notifier.start('mira@mail.example.test', [])
+    notifier.consider([newMail('n1', { subject: '[...]' })], 'mb-in', true)
+    expect(shown).toEqual([{ title: 'Lena Fictional', body: 'Encrypted message', tag: 'sesame-mail-n1' }])
+  })
+
   it('stays quiet when turned off, not granted, or before it starts', () => {
     const granted = notifyDeps({ permission: 'granted' })
     const off = new MailNotifier(granted.deps)

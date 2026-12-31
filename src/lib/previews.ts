@@ -1,6 +1,8 @@
 import type { MailMessage } from './types'
 
-export const PREVIEW_MAX_BYTES = 256 * 1024
+export const PREVIEW_WHOLE_BYTES = 256 * 1024
+export const PREVIEW_START_BYTES = 32 * 1024
+export const SEARCH_AHEAD = 500
 export const PREVIEWS_AT_ONCE = 3
 export const PREVIEW_LENGTH = 120
 
@@ -66,7 +68,6 @@ export class PreviewReader<T extends Previewed> {
   private wanted(message: T): boolean {
     return previewSource(message) !== ''
       && !message.security.decrypted
-      && (message.sizeBytes ?? 0) <= PREVIEW_MAX_BYTES
       && !this.tried.has(this.key(message))
   }
 

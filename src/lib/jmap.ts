@@ -316,6 +316,21 @@ function isSafePathToken(value: string): boolean {
   return SAFE_BLOB_ID_PATTERN.test(value) && value !== '.' && value !== '..' && !value.includes('..')
 }
 
+async function readFirstBytes(response: Response, bytes: number): Promise<Uint8Array> {
+  const reader = response.body?.getReader()
+  if (!reader) return new Uint8Array(await response.arrayBuffer()).subarray(0, bytes)
+  const first = new Uint8Array(bytes)
+  let filled = 0
+  while (filled < bytes) {
+    const { done, value } = await reader.read()
+    if (done) break
+    first.set(value.subarray(0, bytes - filled), filled)
+    filled += Math.min(value.byteLength, bytes - filled)
+  }
+  await reader.cancel().catch(() => {})
+  return first.subarray(0, filled)
+}
+
 async function readBoundedBytes(response: Response, maxBytes: number): Promise<Uint8Array | null> {
   if (!response.body) {
     const bytes = new Uint8Array(await response.arrayBuffer())
@@ -910,11 +925,22 @@ export class JmapClient {
   }
 
   async downloadPreview(blobId: string, limit: number): Promise<string | null> {
+    return this.encryptedText(await this.requestPreview(blobId), limit)
+  }
+
+  async downloadStart(blobId: string, bytes: number): Promise<string | null> {
+    const res = await this.requestPreview(blobId)
+    if (!res?.ok) return null
+    const text = new TextDecoder().decode(await readFirstBytes(res, bytes)).trimStart()
+    return text.startsWith('-----BEGIN PGP MESSAGE-----') ? text : null
+  }
+
+  private async requestPreview(blobId: string): Promise<Response | null> {
     const res = await this.requestBlob(blobId, 'encrypted.asc', 'application/octet-stream')
     if (res && ([401, 408, 429].includes(res.status) || res.status >= 500)) {
       throw new JmapHttpError(`Download failed with status ${res.status}.`, res.status)
     }
-    return this.encryptedText(res, limit)
+    return res
   }
 
   private async encryptedText(res: Response | null, limit: number): Promise<string | null> {
