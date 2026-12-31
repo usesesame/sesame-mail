@@ -64,6 +64,7 @@ vi.mock('../src/lib/pgp', async (importOriginal) => {
       if (record.passphrase !== passphrase) throw new Error('Incorrect key passphrase')
       return record.text
     },
+    encryptBytes: async () => 'fictional sealed bytes',
     exportOpenKey: (key: OpenPGP.PrivateKey) => `open:${key.getFingerprint()}`,
     importOpenKey: async (text: string) => fake(text.slice(5).toUpperCase()),
     decryptBytes: async (armored: string) => {
@@ -1411,6 +1412,167 @@ describe('a key backup in the account', () => {
     await settle()
     expect(screen.getByRole('button', { name: 'Sign in' })).toBeTruthy()
     expect(screen.queryByLabelText('Unlock passphrase')).toBeNull()
+  })
+})
+
+describe('Encryption settings', () => {
+  const PASS = 'fictional lantern copper tide'
+  const BACKUP = `${ACCOUNT_API}/v1/mail/key-backup`
+  const PINS = `${ACCOUNT_API}/v1/mail/key-pins`
+  const PUBLISH = `PUT ${ACCOUNT_API}/v1/mail/pgp-key`
+  const MARK = `sesame-mail:pin-seq:${ADDRESS}`
+  const ON = 'On. Your passphrase opens your mail on a new device.'
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 30))
+  const sent = (method: string, url: string) => server.calls.filter((call) => call.method === method && call.url === url)
+  const deviceKeys = () => Object.keys(window.localStorage).filter((name) => name.startsWith('sesame-mail:device-key:'))
+  const press = async (name: string) => fireEvent.click(await screen.findByRole('button', { name }))
+
+  function hold(): { wait: Promise<void>; release: () => void } {
+    let release!: () => void
+    const wait = new Promise<void>((resolve) => { release = resolve })
+    return { wait, release }
+  }
+
+  async function signOut(): Promise<void> {
+    await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Sign out' }))
+  }
+
+  async function openUnlocked(): Promise<void> {
+    await signIn()
+    await openEncryption()
+    await unlockA()
+    await screen.findByText('Unlocked')
+  }
+
+  beforeEach(() => {
+    published = FP_A
+  })
+
+  it('asks before it goes back to the server copy of saved keys', async () => {
+    window.localStorage.setItem(MARK, '5')
+    await openUnlocked()
+    await screen.findByText(/older than the last copy this browser saw/)
+    await press('Use the server copy')
+    expect(screen.getByText(/Keys saved after the server copy will be lost/)).toBeTruthy()
+    await press('Cancel')
+    expect(screen.getByText(/older than the last copy this browser saw/)).toBeTruthy()
+    expect(window.localStorage.getItem(MARK)).toBe('5')
+    await press('Use the server copy')
+    await press('Use it')
+    await waitFor(() => expect(screen.queryByText('Saved keys')).toBeNull())
+    expect(window.localStorage.getItem(MARK)).toBe('0')
+  })
+
+  it('asks before it starts a new list of saved keys', async () => {
+    server.route(`GET ${PINS}`, () => json({ version: 3, sealed: 'fictional unreadable list' }))
+    server.route(`PUT ${PINS}`, () => json({ version: 4, sealed: 'fictional new list' }))
+    await openUnlocked()
+    await screen.findByText(/Saved keys can't be read with this key/)
+    await press('Start a new list')
+    expect(screen.getByText(/Your saved keys will be lost/)).toBeTruthy()
+    await press('Cancel')
+    expect(screen.getByText(/Saved keys can't be read with this key/)).toBeTruthy()
+    await settle()
+    expect(sent('PUT', PINS)).toHaveLength(0)
+    await press('Start a new list')
+    await press('Start over')
+    await waitFor(() => expect(sent('PUT', PINS)).toHaveLength(1))
+    await waitFor(() => expect(screen.queryByText('Saved keys')).toBeNull())
+  })
+
+  it('loads the saved keys again after they failed to load', async () => {
+    server.route(`GET ${PINS}`, () => json({ error: { code: 'unavailable' } }, 503))
+    await openUnlocked()
+    await screen.findByText(/Saved keys could not be loaded/)
+    await press('Try again')
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain("still couldn't be loaded"))
+    server.route(`GET ${PINS}`, () => json({ version: 0, sealed: null }))
+    await press('Try again')
+    await waitFor(() => expect(screen.queryByText('Saved keys')).toBeNull())
+  })
+
+  it('refuses a key file for another key and keeps no copy of it', async () => {
+    const other = keyPair(FP_B).privateKeyArmored
+    keys.byArmor.set(other, FP_B)
+    await signIn()
+    await openEncryption()
+    await pasteKey(other, PASS)
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain("isn't the one published for your address"))
+    expect(screen.queryByText('Unlocked')).toBeNull()
+    expect(deviceKeys()).toEqual([])
+  })
+
+  it('downloads a new key before it is published', async () => {
+    const order: string[] = []
+    const saved = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { order.push(this.download) })
+    try {
+      published = null
+      keys.generated.push(keyPair(FP_B))
+      server.route(PUBLISH, () => {
+        order.push('published')
+        published = FP_B
+        return json(profile())
+      })
+      await signIn()
+      await openEncryption()
+      await createKey()
+      await screen.findByText('Unlocked')
+      expect(order).toEqual(['sesame-mail-private-key.asc', 'published'])
+    } finally {
+      saved.mockRestore()
+    }
+  })
+
+  it('keeps nothing of a new key when sign out happens while it was being published', async () => {
+    const { wait, release } = hold()
+    published = null
+    keys.generated.push(keyPair(FP_B))
+    server.route(PUBLISH, async () => {
+      await wait
+      return json(profile())
+    })
+    await signIn()
+    await openEncryption()
+    await createKey()
+    await waitFor(() => expect(sent('PUT', `${ACCOUNT_API}/v1/mail/pgp-key`)).toHaveLength(1))
+    await signOut()
+    release()
+    await settle()
+    expect(deviceKeys()).toEqual([])
+    expect(sent('PUT', BACKUP)).toHaveLength(0)
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('does not say a backup is on when saving it failed', async () => {
+    server.route(`PUT ${BACKUP}`, () => json({ error: { code: 'unavailable' } }, 503))
+    await openUnlocked()
+    await press('Turn on')
+    await newPassphrase(PASS, 'Save')
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain("That didn't save. Try again."))
+    expect(screen.queryByText(ON)).toBeNull()
+    expect(screen.getByLabelText('New key passphrase')).toBeTruthy()
+    server.overrides.delete(`PUT ${BACKUP}`)
+    await press('Save')
+    await screen.findByText(ON)
+  })
+
+  it('checks the backup again when removing it failed, so the next try works', async () => {
+    server.keyBackup = { version: 1, fingerprint: FP_A, sealed: 'fictional sealed key' }
+    server.route(`DELETE ${BACKUP}`, () => {
+      server.keyBackup = { ...server.keyBackup, version: 2 }
+      return json({ error: { code: 'mail_key_backup_changed' } }, 409)
+    })
+    await signIn()
+    await openEncryption()
+    await press('Turn off')
+    await press('Turn off')
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain("That didn't work. Try again."))
+    server.overrides.delete(`DELETE ${BACKUP}`)
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Turn off' }) as HTMLButtonElement).disabled).toBe(false))
+    await press('Turn off')
+    await screen.findByText('Off. Unlock your mail to turn this on.')
+    expect(server.keyBackup.sealed).toBeNull()
   })
 })
 
