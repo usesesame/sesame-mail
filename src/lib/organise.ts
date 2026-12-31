@@ -139,9 +139,12 @@ export function conversationRows(
   folderId: string,
   hidden: { trash: string; junk: string },
 ): ConversationRow[] {
-  const open = folderId === hidden.trash || folderId === hidden.junk
-  const visible = (message: MailMessage): boolean =>
-    open || !message.mailboxIds?.some((box) => (box === hidden.trash || box === hidden.junk) && box !== folderId)
+  const setsAside = (box: string): boolean => box === hidden.trash || box === hidden.junk
+  const visible = (message: MailMessage): boolean => {
+    const here = message.mailboxIds?.includes(folderId) ?? false
+    if (here && setsAside(folderId)) return true
+    return (here || message.mailbox !== 'drafts') && !message.mailboxIds?.some(setsAside)
+  }
   const groups = new Map<string, MailMessage[]>()
   const inFolder = new Set<string>()
   for (const message of messages) {

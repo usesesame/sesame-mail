@@ -68,6 +68,13 @@ describe('conversations', () => {
     expect(trash[0].ids).toEqual(['m3', 'm2', 'm1'])
     expect(trash[0].latest.id).toBe('m3')
     expect(conversationRows(messages, 'ju', hidden).map((row) => row.key)).toEqual(['t:t3'])
+    const junkReply = message('m7', { threadId: 't1', mailboxIds: ['ju'] })
+    const draft = message('m8', { threadId: 't1', mailboxIds: ['dr'], mailbox: 'drafts' })
+    expect(conversationRows([...messages, junkReply, draft], 'tr', hidden)[0].ids).toEqual(['m3', 'm2', 'm1'])
+    expect(conversationRows([message('m3', { mailboxIds: ['tr'], threadId: 't1' }), junkReply, draft], 'ju', hidden)[0].ids).toEqual(['m7'])
+    expect(conversationRows([message('m9', { mailboxIds: ['dr', 'in'], mailbox: 'drafts' })], 'in', hidden)[0].ids).toEqual(['m9'])
+    const both = message('m10', { mailboxIds: ['tr', 'ju'] })
+    expect(['tr', 'ju', 'in'].map((folder) => conversationRows([both], folder, hidden).length)).toEqual([1, 1, 0])
   })
 })
 
