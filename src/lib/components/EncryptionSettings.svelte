@@ -91,7 +91,7 @@
     <div class="list-row">
       <div>
         <div class="row-title">Locked</div>
-        <p class="row-note">Unlock your mail to read what's in it and send encrypted mail. Drafts you write while it's locked aren't encrypted.</p>
+        <p class="row-note">Unlock your mail to read what's in it and send encrypted mail.</p>
       </div>
     </div>
     <KeyUnlock bind:this={unlockForm} stored={mailKey.passphraseIsEnough} hasLockedCopy={mailKey.hasLockedCopy} onunlock={(armored, passphrase) => mailKey.unlock(armored, passphrase)} {onsource} onconfirm={mailKey.backupHeldBack ? onconfirm : undefined} confirmFirst={mailKey.confirmFirst} />
