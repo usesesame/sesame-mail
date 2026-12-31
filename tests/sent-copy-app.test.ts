@@ -144,7 +144,7 @@ describe('Encrypted copies in the app', () => {
     await signIn()
     await openSettings()
     await fireEvent.click(screen.getByRole('button', { name: /Encryption/ }))
-    expect(await screen.findByText(/The text of mail you receive and send here is stored encrypted\. Subjects, addresses and older sent mail aren't\./)).toBeTruthy()
+    expect(await screen.findByText(/The text of mail you receive and send here is stored encrypted\. Addresses, dates and some subjects aren't\./)).toBeTruthy()
     expect(await screen.findByText(/Drafts you write while it's locked aren't encrypted\./)).toBeTruthy()
   })
 

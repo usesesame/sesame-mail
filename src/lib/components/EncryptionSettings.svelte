@@ -1,11 +1,13 @@
 <script lang="ts">
   import type { MailKey } from '../mailKey.svelte'
+  import type { OlderMailRunner } from '../olderMailRun.svelte'
   import KeyUnlock from './KeyUnlock.svelte'
   import NewKeyForm from './NewKeyForm.svelte'
   import SwitchRow from './SwitchRow.svelte'
 
   interface Props {
     mailKey: MailKey
+    olderMail: OlderMailRunner
     lockOnClose: boolean
     preview: boolean
     onlock: () => void
@@ -14,7 +16,7 @@
     ontogglelock: () => void
   }
 
-  const { mailKey, lockOnClose, preview, onlock, onsource, onconfirm, ontogglelock }: Props = $props()
+  const { mailKey, olderMail, lockOnClose, preview, onlock, onsource, onconfirm, ontogglelock }: Props = $props()
 
   let unlockForm = $state<{ focus: () => void } | null>(null)
 
@@ -40,7 +42,7 @@
 <h2 class="settings-title">Encryption</h2>
 <p class="settings-intro">
   {#if mailKey.unlocked || mailKey.finding || mailKey.fingerprint}
-    The text of mail you receive and send here is stored encrypted. Subjects, addresses and older sent mail aren't. Your passphrase opens it, and Sesame can't reset it.
+    The text of mail you receive and send here is stored encrypted. Addresses, dates and some subjects aren't. Your passphrase opens it, and Sesame can't reset it.
   {:else}
     Mail you send isn't stored encrypted until you create a key.
   {/if}
@@ -136,6 +138,32 @@
     {#if mailKey.addingBackup && mailKey.backup === 'missing' && mailKey.unlocked}
       <NewKeyForm label="Save" busyLabel="Saving..." account={mailKey.account} oncreate={(passphrase) => mailKey.turnBackupOn(passphrase)} />
     {/if}
+  {/if}
+  {#if mailKey.unlocked}
+    <div class="list-row">
+      <div>
+        <div class="row-title">Older mail</div>
+        <p class="row-note" role="status">
+          {#if olderMail.running}
+            {olderMail.progress ? `Encrypting ${(olderMail.progress.done + 1).toLocaleString('en')} of ${olderMail.progress.total.toLocaleString('en')}. Keep Mail open.` : 'Looking for older mail...'}
+          {:else if olderMail.confirming}
+            Only your key will open this mail from then on, also in other mail apps. This can't be undone.
+          {:else}
+            {olderMail.outcome || 'Our server can still read mail from before you had a key.'}
+          {/if}
+        </p>
+      </div>
+      <div class="row-actions">
+        {#if olderMail.running}
+          <button type="button" class="secondary-button" onclick={() => olderMail.stop()}>Stop</button>
+        {:else if olderMail.confirming}
+          <button type="button" class="secondary-button" onclick={() => (olderMail.confirming = false)}>Cancel</button>
+          <button type="button" class="primary-button" onclick={() => void olderMail.start()}>Encrypt</button>
+        {:else}
+          <button type="button" class="secondary-button" onclick={() => (olderMail.confirming = true)}>Encrypt</button>
+        {/if}
+      </div>
+    </div>
   {/if}
   <SwitchRow
     id="pref-lock"

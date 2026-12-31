@@ -1,3 +1,4 @@
+import type { JmapClient } from './jmap'
 import type * as OpenPGP from 'openpgp'
 import { KeyPinConflictError } from './accountApi'
 import type { ScheduledSend } from './jmap'
@@ -192,6 +193,20 @@ export function createDemoAliases(): MailAlias[] {
       createdAt: '2026-10-03T08:12:00Z',
     },
   ]
+}
+
+export function createDemoOlderMail(): Pick<JmapClient, 'encryptOlderMail'> {
+  return {
+    encryptOlderMail: async ({ key, onprogress }) => {
+      const total = 24
+      for (let done = 0; done < total; done += 1) {
+        if (!key()) return { encrypted: done, left: 0, stopped: true }
+        onprogress({ done, total })
+        await new Promise((resolve) => setTimeout(resolve, 150))
+      }
+      return { encrypted: total, left: 0, stopped: false }
+    },
+  }
 }
 
 export function createDemoAppPasswords(): MailAppPassword[] {

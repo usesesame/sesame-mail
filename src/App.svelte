@@ -23,6 +23,7 @@
   import { COPY_LEFT_MESSAGE, DraftManager, formatSendTime, partlyCanceledMessage } from './lib/drafts.svelte'
   import { keepForAfterConfirming, takeAfterConfirming, type AfterConfirming } from './lib/afterConfirming'
   import { AppPasswords } from './lib/appPasswords.svelte'
+  import { OlderMailRunner } from './lib/olderMailRun.svelte'
   import { MailAliases } from './lib/mailAliases.svelte'
   import { BACKUP_NOT_SAVED_MESSAGE, MailKey } from './lib/mailKey.svelte'
   import { SenderDetails } from './lib/senderDetails.svelte'
@@ -39,6 +40,7 @@
     createDemoAliases,
     createDemoAppPasswords,
     createDemoMessages,
+    createDemoOlderMail,
     createDemoScheduled,
     createDemoStorage,
   } from './lib/demoData'
@@ -299,6 +301,12 @@
   const notices = new NoticeCenter()
   const sender = new SenderDetails({ client: () => jmapClient, primaryAddress: () => accountAddress, notices, guard }, isDemoMode ? 'Mira Kalne' : '')
   const aliases = new MailAliases({ api: () => accountApi, notices, guard }, isDemoMode ? createDemoAliases() : [])
+  const olderMail = new OlderMailRunner({
+    client: () => (isDemoMode ? createDemoOlderMail() : jmapClient),
+    key: () => mailKey.unlocked,
+    guard,
+    refresh: () => refreshLiveMessages(true),
+  })
   const appPasswords = new AppPasswords(
     { api: () => accountApi, notices, guard, confirmPerson: (label) => leaveToConfirm({ account: accountAddress, next: 'app-password', label }) },
     isDemoMode ? createDemoAppPasswords() : [],
@@ -1360,6 +1368,7 @@
     showEverything()
     keySession.close()
     mailKey.reset()
+    olderMail.reset()
     notices.reset()
     drafts.reset()
     sendCaps = { futureRelease: false, sendLaterLimitSeconds: 0, uploads: false }
@@ -3455,6 +3464,7 @@
               <EncryptionSettings
                 bind:this={unlockForm}
                 {mailKey}
+                {olderMail}
                 lockOnClose={preferences.lockOnClose}
                 preview={isDemoMode}
                 onlock={() => void lockKey()}
