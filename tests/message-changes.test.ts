@@ -164,6 +164,30 @@ describe('changing messages', () => {
     expect(search.boxes('m-4')).toEqual(['ar'])
   })
 
+  it('takes a message out of the folder it was moved from when another folder opens before the new one is ready', async () => {
+    const { changes, state, store, boxes } = setUp()
+    store.upsert([{ ...mail('m-1'), mailboxIds: ['in', 'tr'] }])
+    let ready!: (id: string) => void
+    const moving = changes.move(['m-1'], () => new Promise<string>((resolve) => { ready = resolve }))
+    state.folder = 'tr'
+    ready('ar')
+    await moving
+    expect(boxes('m-1')?.sort()).toEqual(['ar', 'tr'])
+  })
+
+  it.each(['ar', 'gone'])('moves nothing and says nothing after sign out while the folder %s is being made', async (made) => {
+    const { changes, client, guard, show, showError, boxes } = setUp()
+    let ready!: (id: string) => void
+    const moving = changes.move(['m-1'], () => new Promise<string>((resolve) => { ready = resolve }))
+    guard.invalidate()
+    ready(made)
+    await moving
+    expect(client.patchEmails).not.toHaveBeenCalled()
+    expect(boxes('m-1')).toEqual(['in'])
+    expect(show).not.toHaveBeenCalled()
+    expect(showError).not.toHaveBeenCalled()
+  })
+
   it('leaves the reader when the open message is marked as unread', () => {
     const { changes, after } = setUp()
     changes.markUnread(['m-2'])
