@@ -268,6 +268,19 @@ describe('bulk actions', () => {
     expect(boxesOf('s1')).toEqual(['mb-sent'])
   })
 
+  it('forgets what was chosen in one folder when another folder opens', async () => {
+    server.messages.push(mail('s1', 'mb-sent', 8, { threadId: 't-m1' }), mail('s2', 'mb-sent', 7))
+    await signIn('m1')
+    await fireEvent.click(check('m1'))
+    await fireEvent.click(within(nav()).getByRole('button', { name: /^Sent/ }))
+    await waitFor(() => expect(row('s1')).toBeTruthy())
+    await fireEvent.click(check('s2'))
+    await fireEvent.click(screen.getByRole('button', { name: 'Move selected to trash' }))
+    await waitFor(() => expect(boxesOf('s2')).toEqual(['mb-trash']))
+    expect(boxesOf('s1')).toEqual(['mb-sent'])
+    expect(boxesOf('m1')).toEqual(['mb-in'])
+  })
+
   it('brings chosen mail back from Junk, from the menu and from the keyboard', async () => {
     server.messages.push(mail('j1', 'mb-junk', 6), mail('j2', 'mb-junk', 5))
     await signIn('m1')
@@ -705,6 +718,22 @@ describe('message actions', () => {
     await fireEvent.click(within(await screen.findByRole('dialog', { name: 'Delete forever' })).getByRole('button', { name: 'Delete forever' }))
     await waitFor(() => expect(server.messages.some((item) => item.id === 'tr1')).toBe(false))
     expect(jmapCalls('Email/set').filter((args) => args.destroy)).toEqual([expect.objectContaining({ destroy: ['tr1'] })])
+  })
+
+  it('deletes only the message in Trash when a sent reply of the same conversation is open', async () => {
+    const same = { threadId: 'plan' }
+    server.messages = [mail('i1', 'mb-in', 1), mail('letter', 'mb-trash', 2, same), mail('reply', 'mb-sent', 3, same)]
+    await signIn('i1')
+    await fireEvent.click(within(nav()).getByTitle('Trash'))
+    await waitFor(() => expect(row('letter')).toBeTruthy())
+    await fireEvent.click(row('letter')!)
+    await fireEvent.click(await within(pane()).findByText('Preview reply'))
+    await waitFor(() => expect(pane().querySelector('h2')?.textContent).toBe('Subject reply'))
+    await fireEvent.click(within(pane()).getByRole('button', { name: 'Delete forever' }))
+    await fireEvent.click(within(await screen.findByRole('dialog', { name: 'Delete forever' })).getByRole('button', { name: 'Delete forever' }))
+    await waitFor(() => expect(server.messages.some((item) => item.id === 'letter')).toBe(false))
+    expect(jmapCalls('Email/set').filter((args) => args.destroy)).toEqual([expect.objectContaining({ destroy: ['letter'] })])
+    expect(boxesOf('reply')).toEqual(['mb-sent'])
   })
 
   it.each([
