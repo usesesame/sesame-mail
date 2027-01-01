@@ -8,6 +8,7 @@
   import MailIcon, { type ActionIcon } from './lib/components/MailIcon.svelte'
   import MailSidebar from './lib/components/MailSidebar.svelte'
   import MessageList from './lib/components/MessageList.svelte'
+  import MessageRow from './lib/components/MessageRow.svelte'
   import Composer from './lib/components/Composer.svelte'
   import MessageContent from './lib/components/MessageContent.svelte'
   import MessageDetails from './lib/components/MessageDetails.svelte'
@@ -81,20 +82,19 @@
     type MailPreferences,
     type ThemePreference,
   } from './lib/preferences'
-  import { decryptBytes, decryptStart } from './lib/pgp'
-  import { lockMessages, openSealedDraftMessage, revealSubject, sealStoredMessage, type E2eeContext } from './lib/e2ee'
+  import { lockMessages, openSealedDraftMessage, sealStoredMessage, type E2eeContext } from './lib/e2ee'
   import { formatPinMark, parsePinMark, type PinMarks } from './lib/keyPins'
   import { KeySession, type PinCarryStore } from './lib/keySession'
-  import { HIDDEN_SUBJECT, parseMime, shownSubject } from './lib/mime'
+  import { shownSubject } from './lib/mime'
   import { MailDialogs } from './lib/mailDialogs.svelte'
   import { MessageOpener } from './lib/openMessage.svelte'
+  import { OpenedPreviews } from './lib/openedPreviews.svelte'
   import { saveFile } from './lib/saveFile'
-  import { errorText, plural } from './lib/wording'
+  import { errorText, fullTime, listTime, plural } from './lib/wording'
   import { LiveTokens } from './lib/liveTokens'
   import { TAB_RETURN_MS, TAB_SEEN_EVERY_MS, type KeepKey } from './lib/openKey'
   import { OpenTabs, type TabNews } from './lib/openTabs'
-  import { SvelteMap } from 'svelte/reactivity'
-  import { PREVIEW_START_BYTES, PREVIEW_WHOLE_BYTES, SEARCH_AHEAD, PreviewReader, previewSource, previewText, type OpenedPreview } from './lib/previews'
+  import { SEARCH_AHEAD } from './lib/previews'
   import KeyUnlock from './lib/components/KeyUnlock.svelte'
   import NewKeyForm from './lib/components/NewKeyForm.svelte'
   import { lookupWkdKey } from './lib/wkd'
@@ -193,6 +193,14 @@
   const notifier = new MailNotifier(browserNotifyDeps())
   const store = new MailStore({ localCounts: isDemoMode })
   const searchIndex = new MailSearchIndex()
+  const previews = new OpenedPreviews({
+    client: () => jmapClient,
+    context: () => e2eeContext,
+    opened: (id) => {
+      searchIndex.apply({ upserted: [id], removed: [], folders: false }, withOpenedSubject)
+      if (searching) storeVersion += 1
+    },
+  })
   let messages = $state.raw<MailMessage[]>([])
   let folders = $state.raw<MailFolder[]>([])
   let storeVersion = $state(0)
@@ -420,12 +428,14 @@
     drafts.refreshAll()
   }
 
+  function withOpenedSubject(id: string): MailMessage | undefined {
+    const message = store.get(id)
+    return message && previews.withSubject(message)
+  }
+
   function clearDecrypted(): void {
     opener.files.clear()
-    previewReader.clear()
-    const opened = [...openedPreviews.keys()]
-    openedPreviews.clear()
-    searchIndex.apply({ upserted: opened, removed: [], folders: false }, withOpenedSubject)
+    searchIndex.apply({ upserted: previews.clear(), removed: [], folders: false }, withOpenedSubject)
     store.patchAll((message) => lockMessages([message])[0])
     workspace.closeCache()
   }
@@ -809,7 +819,7 @@
     const notes: string[] = []
     if (!workspace.everyFolderLoaded()) notes.push('Older mail is still loading.')
     if (searchOutcome?.unreadableBodies) notes.push(mailKey.unlocked ? 'Encrypted mail is searched inside after you open it.' : 'Unlock your mail to search inside encrypted mail.')
-    if (mailKey.unlocked && hasTextTerms(parsedSearch) && messages.some(hidesSubject)) notes.push("Some encrypted subjects aren't searched yet.")
+    if (mailKey.unlocked && hasTextTerms(parsedSearch) && messages.some((message) => previews.hidesSubject(message))) notes.push("Some encrypted subjects aren't searched yet.")
     return notes.join(' ')
   })
 
@@ -965,18 +975,6 @@
     const timer = window.setTimeout(() => { today = new Date() }, midnight.getTime() - Date.now())
     return () => window.clearTimeout(timer)
   })
-
-  function formatTime(iso: string, full = false): string {
-    const parsed = new Date(iso)
-    if (Number.isNaN(parsed.getTime())) return iso
-    if (full) return parsed.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
-    if (parsed.toDateString() === today.toDateString()) {
-      return parsed.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
-    }
-    return parsed.toLocaleDateString(undefined, {
-      month: 'short', day: 'numeric', year: parsed.getFullYear() === today.getFullYear() ? undefined : 'numeric',
-    })
-  }
 
   function oidcConfig(): OidcConfig {
     return {
@@ -1719,55 +1717,12 @@
     return new Set([accountAddress, ...fromOptions].filter(Boolean).map((item) => item.toLowerCase()))
   }
 
-  const openedPreviews = new SvelteMap<string, OpenedPreview>()
-  const previewReader = new PreviewReader<MailMessage>(readPreview, (id, preview) => {
-    openedPreviews.set(id, preview)
-    searchIndex.apply({ upserted: [id], removed: [], folders: false }, withOpenedSubject)
-    if (searching) storeVersion += 1
-  })
   let shownMessages = $state.raw<MailMessage[]>([])
-
-  async function readPreview(message: MailMessage): Promise<{ text: string; subject?: string } | null> {
-    const key = e2eeContext?.ownKey
-    if (!key) return null
-    const whole = Boolean(message.pgpArmor) || (message.sizeBytes ?? 0) <= PREVIEW_WHOLE_BYTES
-    const armored = message.pgpArmor ?? (message.pgpBlobId && jmapClient
-      ? await (whole ? jmapClient.downloadPreview(message.pgpBlobId, PREVIEW_WHOLE_BYTES) : jmapClient.downloadStart(message.pgpBlobId, PREVIEW_START_BYTES))
-      : null)
-    if (!armored || e2eeContext?.ownKey !== key) return null
-    try {
-      const body = parseMime(whole ? (await decryptBytes(armored, key)).data : await decryptStart(armored, key))
-      return { text: previewText(body), subject: revealSubject({ subject: message.subject }, body.protectedSubject).subject }
-    } catch {
-      return null
-    }
-  }
-
-  function openedPreviewOf(message: MailMessage): OpenedPreview | undefined {
-    const opened = message.security.decrypted ? undefined : openedPreviews.get(message.id)
-    return opened?.source === previewSource(message) ? opened : undefined
-  }
-
-  function withOpenedSubject(id: string): MailMessage | undefined {
-    const message = store.get(id)
-    const subject = message && openedPreviewOf(message)?.subject
-    return subject ? { ...message, subject } : message
-  }
-
-  function hidesSubject(message: MailMessage): boolean {
-    return message.subject === HIDDEN_SUBJECT && !openedPreviewOf(message)?.subject
-  }
-
-  function previewOf(message: MailMessage): { subject: string; preview: string } {
-    const opened = openedPreviewOf(message)
-    if (!opened) return message
-    return { subject: opened.subject ?? message.subject, preview: opened.text || message.preview }
-  }
 
   $effect(() => {
     const shown = shownMessages.filter((message) => message.id !== selectedMessage?.id)
     const ahead = searching && hasTextTerms(parsedSearch) ? messages.slice(0, SEARCH_AHEAD) : []
-    if (e2eeContext && mailKey.pinState !== 'loading') untrack(() => previewReader.want([...shown, ...ahead.filter(hidesSubject)]))
+    if (e2eeContext && mailKey.pinState !== 'loading') untrack(() => previews.want([...shown, ...ahead.filter((message) => previews.hidesSubject(message))]))
   })
 
   const messageLocked = $derived(Boolean(selectedMessage && (selectedMessage.pgpArmor || selectedMessage.pgpBlobId) && !selectedMessage.security.decrypted))
@@ -2340,53 +2295,16 @@
               onShown={(rows) => (shownMessages = rows.map((item) => item.row.latest))}
             >
               {#snippet row(item: ListRow)}
-                {@const msg = item.row.latest}
-                {@const line = previewOf(msg)}
-                {@const current = selectedMessage && item.row.ids.includes(selectedMessage.id)}
-                <div class="message-item" class:checked={checked.has(item.id)}>
-                  <label class="row-selector">
-                    <input
-                      type="checkbox"
-                      class="row-check"
-                      aria-label={`Select ${shownSubject(line.subject)}`}
-                      checked={checked.has(item.id)}
-                      onclick={(event) => toggleCheck(item, event)}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    class="message-row"
-                    data-message-id={msg.id}
-                    class:selected={current}
-                    aria-current={current ? 'true' : undefined}
-                    aria-pressed={selecting ? checked.has(item.id) : undefined}
-                    class:unread={item.row.unread > 0}
-                    onclick={(event) => openRow(item, event)}
-                  >
-                    <div class="message-row-top">
-                      <span class="message-sender">
-                        {#if msg.mailbox === 'drafts'}
-                          <span class="draft-mark">Draft</span>
-                          {msg.to.map((r) => r.email).join(', ') || 'No recipients'}
-                        {:else}
-                          {msg.from.name || msg.from.email}
-                        {/if}
-                      </span>
-                      {#if item.row.count > 1}
-                        <span class="thread-count" aria-label={`${item.row.count} messages`}>{item.row.count}</span>
-                      {/if}
-                      {#if item.row.flagged}
-                        <span class="row-star" aria-label="Starred"><MailIcon id="starred" /></span>
-                      {/if}
-                      {#if item.row.unread > 0}
-                        <span class="unread-dot" role="img" aria-label="Unread"></span>
-                      {/if}
-                      <time class="message-time" datetime={msg.receivedAt} title={formatTime(msg.receivedAt, true)}>{formatTime(msg.receivedAt)}</time>
-                    </div>
-                    <div class="message-subject">{shownSubject(line.subject)}</div>
-                    <div class="message-preview">{line.preview}</div>
-                  </button>
-                </div>
+                <MessageRow
+                  row={item.row}
+                  line={previews.lineOf(item.row.latest)}
+                  {today}
+                  current={Boolean(selectedMessage && item.row.ids.includes(selectedMessage.id))}
+                  checked={checked.has(item.id)}
+                  {selecting}
+                  oncheck={(event) => toggleCheck(item, event)}
+                  onopen={(event) => openRow(item, event)}
+                />
               {/snippet}
               {#snippet empty()}
                 <div class="empty-state">
@@ -2445,7 +2363,7 @@
                       >
                         <span class="thread-from">{item.from.name || item.from.email}</span>
                         <span class="thread-preview">{item.preview}</span>
-                        <time class="thread-time" datetime={item.receivedAt} title={formatTime(item.receivedAt, true)}>{formatTime(item.receivedAt)}</time>
+                        <time class="thread-time" datetime={item.receivedAt} title={fullTime(item.receivedAt)}>{listTime(item.receivedAt, today)}</time>
                       </button>
                     </li>
                   {/each}
@@ -2454,7 +2372,7 @@
 
               <MessageDetails
                 message={selectedMessage}
-                sentAt={formatTime(selectedMessage.receivedAt, true)}
+                sentAt={fullTime(selectedMessage.receivedAt)}
                 alias={selectedAlias}
                 securityShown={showSecurityDetail}
                 ontogglesecurity={() => (showSecurityDetail = !showSecurityDetail)}
