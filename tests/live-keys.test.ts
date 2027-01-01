@@ -4,6 +4,7 @@ import type * as OpenPGP from 'openpgp'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
 import { DraftManager } from '../src/lib/drafts.svelte'
+import { FileVault } from '../src/lib/fileVault'
 import { TAB_RETURN_MS, TAB_SEEN_EVERY_MS } from '../src/lib/openKey'
 import { JmapClient } from '../src/lib/jmap'
 import { KeySession } from '../src/lib/keySession'
@@ -335,6 +336,16 @@ describe('keys in a signed-in mailbox', () => {
       await fireEvent.click(row('m-next'))
       await waitFor(() => expect(group()).not.toBe(opened))
       expect(group().open).toBe(false)
+    })
+
+    it('leave nothing in memory once mail is locked', async () => {
+      const kept = vi.spyOn(FileVault.prototype, 'set')
+      await openSealed(sealed('<img src="cid:pass@example.test" alt="Pass">', picture('pass', 'pass.png')))
+      const files = kept.mock.contexts[0] as FileVault
+      expect(files.size).toBe(1)
+      await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
+      await fireEvent.click(screen.getByRole('menuitem', { name: 'Lock mail' }))
+      await waitFor(() => expect(files.size).toBe(0))
     })
   })
 
