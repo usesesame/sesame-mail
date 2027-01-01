@@ -98,4 +98,14 @@ describe('the small windows in Mail', () => {
     await dialogs.block()
     expect(server.blockSender).toHaveBeenCalledWith('news@pine-cinema.test')
   })
+
+  it('keeps the message and lets you try again when it could not be deleted', async () => {
+    const { dialogs, actions, after, show } = setUp()
+    actions.destroyForever.mockRejectedValueOnce(new Error('Mail is offline.'))
+    dialogs.askDeleteForever(['m-1'])
+    await dialogs.deleteForever()
+    expect(dialogs.shown).toMatchObject({ kind: 'forever', ids: ['m-1'], busy: false })
+    expect(after.deleted).not.toHaveBeenCalled()
+    expect(show).not.toHaveBeenCalledWith('Deleted forever.')
+  })
 })
