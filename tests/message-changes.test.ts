@@ -189,6 +189,17 @@ describe('changing messages', () => {
     expect(showError).not.toHaveBeenCalled()
   })
 
+  it('leaves a message alone and says nothing when it left the folder before it goes to Trash', async () => {
+    const { changes, store, show, showError, after, boxes } = setUp()
+    store.upsert([{ ...mail('m-1'), mailboxIds: ['pr'] }])
+    changes.remove(['m-1'])
+    await vi.waitFor(() => expect(after.settled).toHaveBeenCalled())
+    expect(boxes('m-1')).toEqual(['pr'])
+    expect(after.left).not.toHaveBeenCalled()
+    expect(show).not.toHaveBeenCalled()
+    expect(showError).not.toHaveBeenCalled()
+  })
+
   it('leaves the reader when the open message is marked as unread', () => {
     const { changes, after } = setUp()
     changes.markUnread(['m-2'])

@@ -78,27 +78,25 @@ describe('mail actions', () => {
     expect(store.inFolder(store.get('e1')!, archive)).toBe(true)
   })
 
-  it('keeps every other folder of a message that left the open folder while Archive was being made', async () => {
+  it.each(['Bills', 'Trash'])('leaves a message in %s that was moved there while Archive was being made', async (name) => {
     const { model, actions, store } = await setup((m) => {
       for (const id of ['e1', 'e2']) m.deliver({ id, minutes: 1 })
     })
-    const bills = await actions.createFolder('Bills')
-    const projects = await actions.createFolder('Projects')
+    const other = name === 'Trash' ? store.ids.trash : await actions.createFolder(name)
     model.hook = (method) => {
       if (method !== 'Mailbox/set') return
       model.hook = null
       model.update('e2', (email) => {
-        email.mailboxIds = { [bills]: true, [projects]: true }
+        email.mailboxIds = { [other]: true }
       })
     }
     const archive = await actions.roleFolder('archive')
-    expect(store.get('e2')!.mailboxIds).not.toContain('in')
     const result = await actions.move(['e1', 'e2'], archive, 'in')
+    expect(result.moved).toEqual(['e1'])
+    expect(result.failed).toEqual([])
     expect(model.emails.get('e1')!.mailboxIds).toEqual({ [archive]: true })
-    expect(model.emails.get('e2')!.mailboxIds).toEqual({ [bills]: true, [projects]: true, [archive]: true })
-    expect([...store.get('e2')!.mailboxIds!].sort()).toEqual([bills, projects, archive].sort())
-    await actions.undoMove(result)
-    expect(model.emails.get('e2')!.mailboxIds).toEqual({ [bills]: true, [projects]: true })
+    expect(model.emails.get('e2')!.mailboxIds).toEqual({ [other]: true })
+    expect(store.get('e2')!.mailboxIds).toEqual([other])
   })
 
   it('undoes a move only for messages still in the target', async () => {
