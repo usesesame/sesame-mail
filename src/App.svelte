@@ -2,11 +2,13 @@
   import type * as OpenPGP from 'openpgp'
   import { onMount, tick, untrack } from 'svelte'
   import AccountMenu from './lib/components/AccountMenu.svelte'
-  import ActionMenu, { type ActionIcon, type MenuAction } from './lib/components/ActionMenu.svelte'
+  import type { ActionIcon, MenuAction } from './lib/components/ActionMenu.svelte'
   import ComposeDock from './lib/components/ComposeDock.svelte'
   import MessageList from './lib/components/MessageList.svelte'
   import Composer from './lib/components/Composer.svelte'
-  import MessageBody from './lib/components/MessageBody.svelte'
+  import MessageContent from './lib/components/MessageContent.svelte'
+  import MessageDetails from './lib/components/MessageDetails.svelte'
+  import MessageToolbar from './lib/components/MessageToolbar.svelte'
   import Select from './lib/components/Select.svelte'
   import SelectionBar from './lib/components/SelectionBar.svelte'
   import SesameMailMark from './lib/components/SesameMailMark.svelte'
@@ -64,10 +66,7 @@
   } from './lib/oidc'
   import { parseMessageLocally } from './lib/parser'
   import { findCode } from './lib/codes'
-  import { structuredCard } from './lib/structuredData'
-  import { MAX_CALENDAR_BYTES, calendarCard } from './lib/calendarCard'
-  import { linkMismatch } from './lib/linkClean'
-  import { isAutomated, isNewsletter, listName, trustedSenderDomain, unsubscribeOptions, type UnsubscribeOptions } from './lib/mailHeaders'
+  import { isAutomated, isNewsletter, listName, type UnsubscribeOptions } from './lib/mailHeaders'
   import {
     browserStorage,
     clampListWidth,
@@ -79,16 +78,13 @@
     type MailPreferences,
     type ThemePreference,
   } from './lib/preferences'
-  import {
-    decryptBytes,
-    decryptStart,
-    formatFingerprint,
-  } from './lib/pgp'
-  import { lockMessages, openSealedDraftMessage, revealSubject, sameEncryptedSource, sealStoredMessage, readEncryptedMessage, type E2eeContext, type OpenedMessage } from './lib/e2ee'
+  import { decryptBytes, decryptStart } from './lib/pgp'
+  import { lockMessages, openSealedDraftMessage, revealSubject, sealStoredMessage, type E2eeContext } from './lib/e2ee'
   import { formatPinMark, parsePinMark, type PinMarks } from './lib/keyPins'
   import { KeySession, type PinCarryStore } from './lib/keySession'
-  import { HIDDEN_SUBJECT, parseMime, shownSubject, type MimeBody } from './lib/mime'
-  import { FileVault } from './lib/fileVault'
+  import { HIDDEN_SUBJECT, parseMime, shownSubject } from './lib/mime'
+  import { MessageOpener } from './lib/openMessage.svelte'
+  import { saveFile } from './lib/saveFile'
   import { LiveTokens } from './lib/liveTokens'
   import { TAB_RETURN_MS, TAB_SEEN_EVERY_MS, type KeepKey } from './lib/openKey'
   import { OpenTabs, type TabNews } from './lib/openTabs'
@@ -99,7 +95,6 @@
   import { lookupWkdKey } from './lib/wkd'
   import { readRuntimeConfig } from './lib/runtimeConfig'
   import { DEMO_CHANGED_ADDRESS, createDemoEncryption, createDemoPinApi, demoWkdLookup } from './lib/demoData'
-  import { MAX_INLINE_IMAGE_BYTES, buildMessage } from './lib/messageDocument'
   import { SessionGuard } from './lib/sessionGuard'
   import { navigateTo, replaceWith } from './lib/navigate'
   import { MailSearchIndex, folderMatcher, hasTextTerms, messageMatches, parseQuery } from './lib/search'
@@ -279,11 +274,7 @@
   let liveTokens: LiveTokens | null = null
   let finishingSignIn = false
   let unlockForm = $state<{ focus: () => void } | null>(null)
-  let openingMessage = $state('')
-  let openedAttempt = ''
-  let openProblem = $state('')
   let e2eeContext = $state.raw<E2eeContext | null>(null)
-  const decryptedFiles = new FileVault()
   let searchInputEl = $state<HTMLInputElement | null>(null)
   const demoStorage = isDemoMode ? createDemoStorage() : null
   let scheduled = $state<ScheduledSend[]>(isDemoMode ? createDemoScheduled() : [])
@@ -306,6 +297,15 @@
     key: () => mailKey.unlocked,
     guard,
     refresh: () => refreshLiveMessages(true),
+  })
+  const opener = new MessageOpener({
+    client: () => jmapClient,
+    context: () => e2eeContext,
+    ownAddresses,
+    isSelected: (id) => selectedId === id,
+    store,
+    notices,
+    guard,
   })
   const appPasswords = new AppPasswords(
     { api: () => accountApi, notices, guard, confirmPerson: (label) => leaveToConfirm({ account: accountAddress, next: 'app-password', label }) },
@@ -387,7 +387,7 @@
       account: () => isDemoMode ? DEMO_ACCOUNT_ADDRESS : accountAddress,
       storage: preferenceStorage,
       keepsKeyIn,
-      downloadFile,
+      downloadFile: saveFile,
       notices,
       guard,
       preview: isDemoMode,
@@ -413,7 +413,7 @@
   }
 
   function clearDecrypted(): void {
-    decryptedFiles.clear()
+    opener.files.clear()
     previewReader.clear()
     const opened = [...openedPreviews.keys()]
     openedPreviews.clear()
@@ -891,53 +891,6 @@
       .sort((a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt) || (a.id < b.id ? -1 : 1))
   })
 
-  const shownHtml = $derived(selectedMessage?.security.decrypted ? selectedMessage.htmlBody : undefined)
-  const messagePage = $derived.by(() => {
-    void readingId
-    return shownHtml ? buildMessage(shownHtml) : null
-  })
-  const attachedFiles = $derived.by(() => {
-    const files = selectedMessage?.decryptedAttachments ?? []
-    const inside = new Set(messagePage?.images.map(({ source }) => source.kind === 'attached' ? source.id : ''))
-    const placed = files.filter((file) => file.type.startsWith('image/') && !!file.contentId && inside.delete(file.contentId))
-    return { listed: files.filter((file) => !placed.includes(file)), placed }
-  })
-
-  async function attachedImage(contentId: string): Promise<Uint8Array | null> {
-    const message = selectedMessage
-    const opened = message?.decryptedAttachments?.find((file) => file.contentId === contentId)
-    if (opened) return decryptedFiles.get(opened.id) ?? null
-    const stored = message?.attachments?.find((file) => file.contentId === contentId)
-    if (!stored?.blobId || !jmapClient) return null
-    return jmapClient.downloadBlob(stored.blobId, MAX_INLINE_IMAGE_BYTES, stored.name, stored.type)
-  }
-
-  const localParsed = $derived.by(() => {
-    if (!selectedMessage || !selectedMessage.security.decrypted) return null
-    const structured = structuredCard(selectedMessage.htmlBody)
-    if (structured) return structured
-    const invite = selectedMessage.decryptedAttachments?.find((file) => (file.type === 'text/calendar' || /\.ics$/i.test(file.name)) && file.size <= MAX_CALENDAR_BYTES)
-    const inviteBytes = invite ? decryptedFiles.get(invite.id) : undefined
-    const calendar = inviteBytes ? calendarCard(new TextDecoder().decode(inviteBytes)) : null
-    if (calendar) return calendar
-    return parseMessageLocally(
-      selectedMessage.from.name,
-      selectedMessage.subject,
-      selectedMessage.textBody,
-    )
-  })
-
-  const messageCode = $derived.by(() => {
-    if (!selectedMessage || selectedMessage.mailbox === 'drafts' || selectedMessage.mailbox === 'sent') return null
-    return findCode(selectedMessage.subject, selectedMessage.security.decrypted ? selectedMessage.textBody : '')
-  })
-
-  const codeSender = $derived(selectedMessage ? trustedSenderDomain(selectedMessage.headers, runtime.mailHostname, selectedMessage.from) : null)
-
-  const unsubscribe = $derived(
-    selectedMessage && selectedMessage.mailbox !== 'sent' && selectedMessage.mailbox !== 'drafts' && selectedMessage.mailbox !== 'junk' ? unsubscribeOptions(selectedMessage.headers) : null,
-  )
-
   function hostOf(url: string): string {
     try {
       return new URL(url).hostname
@@ -946,21 +899,7 @@
     }
   }
 
-  async function copyCode(): Promise<void> {
-    const code = messageCode
-    if (!code) return
-    try {
-      await navigator.clipboard.writeText(code.copy)
-      notices.show('Code copied.')
-    } catch {
-      notices.showError('Could not copy the code.')
-    }
-  }
-
-  function askUnsubscribe(): void {
-    const message = selectedMessage
-    const options = unsubscribe
-    if (!message || !options) return
+  function askUnsubscribe(message: MailMessage, options: UnsubscribeOptions): void {
     mailDialog = { kind: 'unsubscribe', id: message.id, options, name: listName(message.headers, message.from), error: '', busy: false }
   }
 
@@ -999,20 +938,6 @@
       const draft = drafts.openNew({ to: [mailto.to], subject: mailto.subject })
       if (mailto.body) drafts.update(draft.key, { plain: true, plainText: mailto.body })
     }
-  }
-
-  function checkLink(event: MouseEvent): void {
-    const target = event.composedPath()[0]
-    const anchor = target instanceof Element ? target.closest('a[href]') : null
-    if (!(anchor instanceof HTMLAnchorElement)) return
-    const mismatch = linkMismatch(anchor.textContent ?? '', anchor.href)
-    if (!mismatch) return
-    event.preventDefault()
-    mailDialog = { kind: 'link', href: anchor.href, shown: mismatch.shown, real: mismatch.real }
-  }
-
-  function checkMiddleClick(event: MouseEvent): void {
-    if (event.button === 1) checkLink(event)
   }
 
   function openCheckedLink(): void {
@@ -1340,8 +1265,7 @@
 
   function signOutLive(): Promise<unknown> {
     const erased = mailKey.eraseCopies()
-    openingMessage = ''
-    openedAttempt = ''
+    opener.reset()
     guard.invalidate()
     serverPrefsVersion = null
     prefsSaveChain = Promise.resolve()
@@ -1418,7 +1342,7 @@
   }
 
   function showMessage(msg: MailMessage): void {
-    if (selectedId !== msg.id) openedAttempt = ''
+    if (selectedId !== msg.id) opener.forgetAttempt()
     selectedId = msg.id
     messageOpen = true
     showSecurityDetail = false
@@ -1740,6 +1664,12 @@
     return at.toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })
   }
 
+  function returnsAt(message: MailMessage): string {
+    if (!store.ids.snoozed || !message.mailboxIds?.includes(store.ids.snoozed)) return ''
+    const wake = wakeTime(message.keywords)
+    return wake === null ? '' : snoozeLabel(new Date(wake))
+  }
+
   function openSnooze(ids: string[]): void {
     if (!ids.length) return
     const from = folderScoped ? currentFolderId : (store.get(ids[0])?.mailboxIds?.[0] ?? '')
@@ -1932,7 +1862,7 @@
     const message = await withText(selected)
     if (!message) return
     const files = (message.decryptedAttachments ?? []).flatMap((file) => {
-      const bytes = decryptedFiles.get(file.id)
+      const bytes = opener.files.get(file.id)
       return bytes ? [{ name: file.name, type: file.type, bytes }] : []
     })
     drafts.openForward(message, replyFrom(message), files)
@@ -2000,16 +1930,6 @@
     aliases.startTurnOff(aliasId)
   }
 
-  function downloadFile(content: string, filename: string, mimeType: string): void {
-    const blob = new Blob([content], { type: mimeType })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename
-    link.click()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-  }
-
   async function chooseKeySource(file: boolean): Promise<void> {
     mailKey.useKeyFile = file
     await tick()
@@ -2034,28 +1954,6 @@
 
   function ownAddresses(): Set<string> {
     return new Set([accountAddress, ...fromOptions].filter(Boolean).map((item) => item.toLowerCase()))
-  }
-
-  async function downloadArmor(message: MailMessage): Promise<{ context: E2eeContext; armored: string } | null> {
-    const context = e2eeContext
-    if (!context) {
-      notices.showError('Unlock your mail first.')
-      return null
-    }
-    const armored = message.pgpArmor ?? (message.pgpBlobId && jmapClient ? await jmapClient.downloadEncrypted(message.pgpBlobId) : null)
-    if (e2eeContext?.gen !== context.gen) return null
-    if (!armored) {
-      notices.showError('The encrypted message could not be downloaded.')
-      return null
-    }
-    return { context, armored }
-  }
-
-  async function openEncrypted(message: MailMessage): Promise<{ opened: OpenedMessage; body: MimeBody; sentCopy: boolean } | null> {
-    const found = await downloadArmor(message)
-    if (!found) return null
-    const { context, armored } = found
-    return readEncryptedMessage(context, armored, message.from.email, ownAddresses(), () => e2eeContext?.gen === context.gen)
   }
 
   const openedPreviews = new SvelteMap<string, OpenedPreview>()
@@ -2109,79 +2007,20 @@
     if (e2eeContext && mailKey.pinState !== 'loading') untrack(() => previewReader.want([...shown, ...ahead.filter(hidesSubject)]))
   })
 
-  function openingProblem(err: unknown): string {
-    const reason = err instanceof Error ? err.message : ''
-    if (/no decryption key packets|session key decryption failed/i.test(reason)) return "This message was locked with a different key, so it can't open."
-    if (/modification detected/i.test(reason)) return "This message was changed or damaged, so it wasn't opened."
-    return "This message couldn't be opened."
-  }
-
-  async function decryptSelectedMessage(): Promise<void> {
-    const message = selectedMessage
-    if (!message || !(message.pgpArmor || message.pgpBlobId)) return
-    const gen = guard.snapshot()
-    const keyGen = e2eeContext?.gen
-    const targetId = message.id
-    openingMessage = targetId
-    openProblem = ''
-    try {
-      const read = await openEncrypted(message)
-      if (!read || !guard.isCurrent(gen) || e2eeContext?.gen !== keyGen) return
-      const current = store.get(targetId)
-      if (!current || !sameEncryptedSource(current, message)) return
-      const { opened, body, sentCopy } = read
-      decryptedFiles.dropPrefix(`${targetId}:`)
-      const files = body.attachments.map((att, index) => {
-        const id = `${targetId}:${index}`
-        decryptedFiles.set(id, att.bytes)
-        return { id, name: att.name, type: att.type, size: att.bytes.byteLength, ...(att.contentId ? { contentId: att.contentId } : {}) }
-      })
-      store.patch(targetId, (item) =>
-        sameEncryptedSource(item, message)
-          ? {
-              ...revealSubject(item, body.protectedSubject),
-              bodyLoaded: true,
-              textBody: body.text,
-              htmlBody: body.html || undefined,
-              preview: previewText(body),
-              decryptedAttachments: files.length ? files : undefined,
-              security: {
-                encrypted: true,
-                decrypted: true,
-                signed: opened.signed,
-                verified: opened.verified,
-                keyFingerprint: opened.fingerprint ? formatFingerprint(opened.fingerprint) : undefined,
-                keyChanged: opened.sender?.status === 'changed',
-                sentCopy,
-              },
-            }
-          : item,
-      )
-    } catch (err) {
-      if (!guard.isCurrent(gen) || selectedId !== targetId) return
-      openProblem = openingProblem(err)
-    } finally {
-      if (openingMessage === targetId) openingMessage = ''
-    }
-  }
-
   const messageLocked = $derived(Boolean(selectedMessage && (selectedMessage.pgpArmor || selectedMessage.pgpBlobId) && !selectedMessage.security.decrypted))
 
   $effect(() => {
     const message = selectedMessage
     const context = e2eeContext
     if (!message || !context || !messageLocked || activeView === 'settings' || mailKey.pinState === 'loading') return
-    const attempt = `${context.gen}:${message.id}`
-    if (attempt === openedAttempt) return
-    openedAttempt = attempt
-    untrack(() => void decryptSelectedMessage())
+    untrack(() => opener.openOnce(message, context))
   })
 
   async function openSealedDraft(message: MailMessage): Promise<void> {
     const gen = guard.snapshot()
     const keyGen = e2eeContext?.gen
     try {
-      const found = await downloadArmor(message)
+      const found = await opener.download(message)
       if (!found || !guard.isCurrent(gen)) return
       const { context, armored } = found
       const result = await openSealedDraftMessage(context, armored, () => e2eeContext?.gen === context.gen, ownAddresses())
@@ -2201,17 +2040,6 @@
     }
   }
 
-  function saveDecryptedFile(id: string, name: string, type: string): void {
-    const data = decryptedFiles.get(id)
-    if (!data) return
-    const url = URL.createObjectURL(new Blob([data as BlobPart], { type: type || 'application/octet-stream' }))
-    const link = document.createElement('a')
-    link.href = url
-    link.download = name
-    link.click()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-  }
-
   function encryptedArmor(list: MailMessage[]): ReturnType<typeof collectEncryptedArmor> {
     const client = jmapClient
     return collectEncryptedArmor(list, (blobId) => (client ? client.downloadEncrypted(blobId) : Promise.resolve(null)))
@@ -2227,7 +2055,7 @@
       notices.showError("Couldn't download the encrypted message.")
       return
     }
-    downloadFile(exportMessageToEml(message, armor), safeExportFilename(message.subject, 'eml'), 'message/rfc822')
+    saveFile(exportMessageToEml(message, armor), safeExportFilename(message.subject, 'eml'), 'message/rfc822')
   }
 
   async function exportAllMbox(): Promise<void> {
@@ -2240,7 +2068,7 @@
     const list = store.list()
     const { armor, missing } = await encryptedArmor(list)
     if (!guard.isCurrent(gen)) return
-    downloadFile(exportMessagesToMbox(list.filter((item) => !missing.has(item.id)), armor), 'sesame-mail.mbox', 'application/mbox')
+    saveFile(exportMessagesToMbox(list.filter((item) => !missing.has(item.id)), armor), 'sesame-mail.mbox', 'application/mbox')
     if (missing.size) notices.showError(leftOutMessage(missing.size))
   }
 
@@ -3093,52 +2921,21 @@
 
           <article class="reading-pane" bind:this={readingPane} use:settleOn={readingId}>
             {#if selectedMessage}
-              <div class="reading-head">
-                <div class="toolbar">
-                  <button type="button" class="back-button" aria-label={searching ? 'Back to search' : `Back to ${viewTitle(activeView)}`} onclick={closeMessage}>
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <path d="M20 12H4m7 7-7-7 7-7" />
-                    </svg>
-                  </button>
-                  <button type="button" class="icon-button reply-action" title="Reply" aria-label="Reply" onclick={() => replyTo(selectedMessage)}>
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <polyline points="9 17 4 12 9 7" />
-                      <path d="M20 18v-2a4 4 0 0 0-4-4H4" />
-                    </svg>
-                    <span>Reply</span>
-                  </button>
-                  <button type="button" class="icon-button" title="Reply all" aria-label="Reply all" onclick={() => replyAllTo(selectedMessage)}>
-                    {@render actionIcon('replyAll')}
-                  </button>
-                  <button type="button" class="icon-button" title="Forward" aria-label="Forward" onclick={() => forward(selectedMessage)}>
-                    {@render actionIcon('forward')}
-                  </button>
-                  <button type="button" class="icon-button archive-action" title="Archive" aria-label="Archive" onclick={() => void archive(openIds('folder'))}>
-                    {@render actionIcon('archive')}
-                  </button>
-                  <button
-                    type="button"
-                    class="icon-button"
-                    title={inTrashScope(openIds('folder')) ? 'Delete forever' : 'Move to trash'}
-                    aria-label={inTrashScope(openIds('folder')) ? 'Delete forever' : 'Move to trash'}
-                    onclick={() => void remove(openIds('folder'))}
-                  >
-                    {@render actionIcon('trash')}
-                  </button>
-                  <button
-                    type="button"
-                    class="icon-button star-button"
-                    class:on={selectedStarred}
-                    title={selectedStarred ? 'Remove star' : 'Star'}
-                    aria-label={selectedStarred ? 'Remove star' : 'Star'}
-                    aria-pressed={selectedStarred}
-                    onclick={() => void setFlag([selectedMessage.id], '$flagged', !selectedStarred)}
-                  >
-                    {@render actionIcon(selectedStarred ? 'starred' : 'star')}
-                  </button>
-                  <ActionMenu label="More actions" items={openMessageActions(selectedMessage)} icon={actionIcon} closeOn={selectedMessage.id} />
-                </div>
-              </div>
+              <MessageToolbar
+                messageId={selectedMessage.id}
+                starred={selectedStarred}
+                inTrash={inTrashScope(openIds('folder'))}
+                backLabel={searching ? 'Back to search' : `Back to ${viewTitle(activeView)}`}
+                more={openMessageActions(selectedMessage)}
+                icon={actionIcon}
+                onback={closeMessage}
+                onreply={() => void replyTo(selectedMessage)}
+                onreplyall={() => replyAllTo(selectedMessage)}
+                onforward={() => void forward(selectedMessage)}
+                onarchive={() => void archive(openIds('folder'))}
+                onremove={() => void remove(openIds('folder'))}
+                onstar={() => void setFlag([selectedMessage.id], '$flagged', !selectedStarred)}
+              />
 
               <h2 class="reading-subject">{shownSubject(selectedMessage.subject)}</h2>
               {#if threadMessages.length > 1}
@@ -3161,84 +2958,21 @@
                 </ol>
               {/if}
 
-              <div class="reading-meta">
-                <div class="meta-lines">
-                  <div class="meta-row">
-                    <div class="meta-from">
-                      <strong>{selectedMessage.from.name || selectedMessage.from.email}</strong>
-                      {#if selectedMessage.from.name && selectedMessage.from.name !== selectedMessage.from.email}
-                        <span>{selectedMessage.from.email}</span>
-                      {/if}
-                    </div>
-                    <div class="meta-right">
-                      {#if selectedMessage.security.encrypted && selectedMessage.security.decrypted}
-                        <button
-                          type="button"
-                          class="lock-button"
-                          class:open={showSecurityDetail}
-                          aria-label="Encryption details"
-                          onclick={() => (showSecurityDetail = !showSecurityDetail)}
-                        >
-                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                            <rect width="18" height="11" x="3" y="11" rx="2" />
-                            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                          </svg>
-                        </button>
-                      {/if}
-                      <time datetime={selectedMessage.receivedAt}>{formatTime(selectedMessage.receivedAt, true)}</time>
-                    </div>
-                  </div>
-
-                  <div class="meta-row">
-                    <div class="meta-to">
-                      <span>To</span>
-                      <code>{selectedMessage.to.map((r) => r.email).join(', ')}</code>
-                    </div>
-                    {#if unsubscribe}
-                      <button type="button" class="inline-action" onclick={askUnsubscribe}>Unsubscribe</button>
-                    {/if}
-                    {#if selectedAlias?.active}
-                      <button
-                        type="button"
-                        class="inline-action"
-                        onclick={() => askTurnOffAlias(selectedAlias.id)}
-                      >
-                        Turn off alias
-                      </button>
-                    {:else if selectedAlias}
-                      <span class="row-note">This alias is turned off.</span>
-                    {/if}
-                  </div>
-                </div>
-              </div>
-
-              {#if showSecurityDetail && selectedMessage.security.encrypted && selectedMessage.security.decrypted}
-                <div class="inset-panel security-detail" data-verified={selectedMessage.security.verified && !selectedMessage.security.sentCopy}>
-                  <span class="security-line">
-                    {#if selectedMessage.security.sentCopy}
-                      Your copy is stored encrypted with your key. The message wasn't sent end-to-end encrypted.
-                    {:else if selectedMessage.security.verified}
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 5 5 9-10" /></svg>
-                      Body encrypted and signed by {selectedMessage.from.email}
-                    {:else if selectedMessage.security.keyChanged}
-                      The message text is stored encrypted with your key. The sender's key changed, so their signature isn't checked.
-                    {:else if selectedMessage.security.signed}
-                      The message text is stored encrypted with your key. The sender's signature couldn't be checked.
-                    {:else}
-                      The message text is stored encrypted with your key.
-                    {/if}
-                  </span>
-                  {#if selectedMessage.security.verified && selectedMessage.security.keyFingerprint && !selectedMessage.security.sentCopy}
-                    <code>{selectedMessage.security.keyFingerprint}</code>
-                  {/if}
-                </div>
-              {/if}
+              <MessageDetails
+                message={selectedMessage}
+                sentAt={formatTime(selectedMessage.receivedAt, true)}
+                alias={selectedAlias}
+                securityShown={showSecurityDetail}
+                ontogglesecurity={() => (showSecurityDetail = !showSecurityDetail)}
+                onunsubscribe={(options) => askUnsubscribe(selectedMessage, options)}
+                onturnoffalias={askTurnOffAlias}
+              />
 
               {#if messageLocked}
-                {#if mailKey.unlocked && mailKey.pinState !== 'loading' && openingMessage !== selectedMessage.id}
+                {#if mailKey.unlocked && mailKey.pinState !== 'loading' && opener.opening !== selectedMessage.id}
                   <div class="inset-panel image-notice">
-                    <span role="alert">{openProblem || "This message didn't open."}</span>
-                    <button type="button" class="inline-action" onclick={() => void decryptSelectedMessage()}>Try again</button>
+                    <span role="alert">{opener.problem || "This message didn't open."}</span>
+                    <button type="button" class="inline-action" onclick={() => void opener.open(selectedMessage)}>Try again</button>
                   </div>
                 {:else if mailKey.unlocked || mailKey.finding}
                   <p class="row-note" role="status">Opening your message...</p>
@@ -3265,91 +2999,20 @@
                 {/if}
               {/if}
 
-              {#if messageCode}
-                <div class="inset-panel code-chip">
-                  <span class="code-chip-value">Code <code>{messageCode.code}</code></span>
-                  <span class="row-note">{codeSender ? `From ${codeSender}` : 'Sender not verified'}</span>
-                  <button type="button" class="inline-action" onclick={() => void copyCode()}>Copy</button>
-                </div>
-              {/if}
-
-              {#if localParsed && preferences.smartCards}
-                <div class="inset-panel">
-                  <div class="parser-head">
-                    <strong>{localParsed.title}</strong>
-                  </div>
-                  <div class="parser-grid">
-                    {#each localParsed.fields as field (field.label)}
-                      <div class="parser-field">
-                        <span>{field.label}</span>
-                        {#if field.mono}
-                          <code>{field.value}</code>
-                        {:else}
-                          <strong>{field.value}</strong>
-                        {/if}
-                      </div>
-                    {/each}
-                  </div>
-                </div>
-              {/if}
-
-              {#if preferences.remoteImages === 'ask' && messagePage && messagePage.remoteImages > 0 && !imagesShownFor.has(selectedMessage.id)}
-                <div class="inset-panel image-notice">
-                  <span>Remote images are blocked so the sender cannot see your IP address.</span>
-                  <button
-                    type="button"
-                    class="inline-action"
-                    onclick={() => (imagesShownFor = new Set([...imagesShownFor, selectedMessage.id]))}
-                  >
-                    Show images
-                  </button>
-                </div>
-              {/if}
-
-              {#if store.ids.snoozed && selectedMessage.mailboxIds?.includes(store.ids.snoozed)}
-                {@const wake = wakeTime(selectedMessage.keywords)}
-                {#if wake !== null}
-                  <p class="snooze-note">Returns to Inbox {snoozeLabel(new Date(wake))}.</p>
-                {/if}
-              {/if}
-
-              <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-              <div class="reading-body" onclick={checkLink} onauxclick={checkMiddleClick}>
-                {#if messagePage && !messageLocked && readingShown}
-                  <MessageBody
-                    message={messagePage}
-                    dark={resolvedTheme === 'dark'}
-                    showImages={preferences.remoteImages === 'ask' && imagesShownFor.has(selectedMessage.id)}
-                    attached={attachedImage}
-                  />
-                  {#if messagePage.shortened}<p class="row-note">This message is too long to show in full.</p>{/if}
-                {:else if !messagePage && !messageLocked}
-                  {#each selectedMessage.textBody.split('\n\n') as para, idx (idx)}
-                    <p>{para}</p>
-                  {/each}
-                {/if}
-              </div>
-
-              {#snippet fileList(files: typeof attachedFiles.listed, label: string)}
-                <ul class="decrypted-files" aria-label={label}>
-                  {#each files as file (file.id)}
-                    <li>
-                      <span class="decrypted-file-name">{file.name}</span>
-                      <span class="decrypted-file-size">{formatBytes(file.size)}</span>
-                      <button type="button" class="inline-action" onclick={() => saveDecryptedFile(file.id, file.name, file.type)}>Save</button>
-                    </li>
-                  {/each}
-                </ul>
-              {/snippet}
-              {#if attachedFiles.listed.length}{@render fileList(attachedFiles.listed, 'Attachments')}{/if}
-              {#if attachedFiles.placed.length}
-                {#key readingId}
-                  <details class="placed-files">
-                    <summary>Pictures in this message</summary>
-                    {@render fileList(attachedFiles.placed, 'Pictures in this message')}
-                  </details>
-                {/key}
-              {/if}
+              <MessageContent
+                message={selectedMessage}
+                {opener}
+                locked={messageLocked}
+                shown={readingShown}
+                dark={resolvedTheme === 'dark'}
+                {preferences}
+                imagesShown={imagesShownFor.has(selectedMessage.id)}
+                returnsAt={returnsAt(selectedMessage)}
+                mailHostname={runtime.mailHostname}
+                {notices}
+                onshowimages={() => (imagesShownFor = new Set([...imagesShownFor, selectedMessage.id]))}
+                onlink={(link) => (mailDialog = { kind: 'link', ...link })}
+              />
 
               {#if inlineDraft}
                 <div class="inline-reply">
