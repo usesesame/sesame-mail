@@ -8,6 +8,7 @@ import { FileVault } from '../src/lib/fileVault'
 import { TAB_RETURN_MS, TAB_SEEN_EVERY_MS } from '../src/lib/openKey'
 import { JmapClient } from '../src/lib/jmap'
 import { KeySession } from '../src/lib/keySession'
+import { OpenedPreviews } from '../src/lib/openedPreviews.svelte'
 import { ACCOUNT_API, ADDRESS, FakeServer, JMAP, endLiveSession, json, startLiveSession } from './support/liveServer'
 import { enterPassphrase, messageRoot, newPassphrase, openSettings, pasteKey } from './support/ui'
 
@@ -18,6 +19,7 @@ const keys = vi.hoisted(() => ({
   sealGate: Promise.resolve() as Promise<void>,
   deviceGate: Promise.resolve() as Promise<void>,
   plaintext: '',
+  readableBy: '',
   decrypts: 0,
   seals: 0,
   left: [] as string[],
@@ -68,9 +70,9 @@ vi.mock('../src/lib/pgp', async (importOriginal) => {
     encryptBytes: async () => 'fictional sealed bytes',
     exportOpenKey: (key: OpenPGP.PrivateKey) => `open:${key.getFingerprint()}`,
     importOpenKey: async (text: string) => fake(text.slice(5).toUpperCase()),
-    decryptBytes: async (armored: string) => {
+    decryptBytes: async (armored: string, key: OpenPGP.PrivateKey) => {
       keys.decrypts += 1
-      if (armored.includes('olderkey')) throw new Error('Session key decryption failed.')
+      if (armored.includes('olderkey') || (keys.readableBy && key.getFingerprint().toUpperCase() !== keys.readableBy)) throw new Error('Session key decryption failed.')
       await keys.decryptGate
       return { data: new TextEncoder().encode(keys.plaintext || 'Content-Type: text/plain; charset=utf-8\r\n\r\nsecret body 9901'), signed: false, verified: false }
     },
@@ -105,6 +107,7 @@ beforeEach(() => {
   keys.sealGate = Promise.resolve()
   keys.deviceGate = Promise.resolve()
   keys.plaintext = ''
+  keys.readableBy = ''
   keys.decrypts = 0
   keys.seals = 0
   keys.left = []
@@ -891,6 +894,43 @@ describe('a key that stays open in this browser', () => {
       await fireEvent.click(screen.getByRole('menuitem', { name: 'Lock mail' }))
       await waitFor(() => expect(row()).not.toContain('secret body 9901'))
       expect(row()).toContain('Second note')
+    })
+
+    it('forgets the hidden subject and the line of each message at sign out', async () => {
+      keys.plaintext = 'Subject: Quince-5521 plan\r\nHP-Outer: Subject: [...]\r\nContent-Type: text/plain; charset=utf-8; hp="cipher"\r\n\r\nsecret body 9901'
+      server.messages = [SEALED, { ...MIME, subject: '[...]' }]
+      const wanted = vi.spyOn(OpenedPreviews.prototype, 'want')
+      await start()
+      await unlocked()
+      await waitFor(() => expect(row()).toContain('Quince-5521 plan'))
+      const previews = wanted.mock.contexts[0] as OpenedPreviews
+      const message = wanted.mock.calls.flatMap(([messages]) => messages).find(({ id }) => id === 'm-mime')!
+      wanted.mockRestore()
+      expect(previews.lineOf(message)).toEqual({ subject: 'Quince-5521 plan', preview: 'secret body 9901' })
+      await fireEvent.click(screen.getAllByRole('button', { name: /Account menu/ })[0])
+      await fireEvent.click(screen.getByRole('menuitem', { name: 'Sign out' }))
+      await screen.findByRole('button', { name: 'Sign in' })
+      expect(previews.lineOf(message)).toBe(message)
+    })
+
+    it('takes the line of each message away when the key is replaced', async () => {
+      keys.readableBy = FP_A
+      keys.generated.push(keyPair(FP_B))
+      server.route(`PUT ${ACCOUNT_API}/v1/mail/pgp-key`, () => {
+        published = FP_B
+        return json(profile())
+      })
+      await start()
+      await unlocked()
+      await waitFor(() => expect(row()).toContain('secret body 9901'))
+      await openEncryption()
+      await createKey()
+      await screen.findAllByText(/Your key is ready\./)
+      await waitFor(() => expect(screen.getByText('Unlocked')).toBeTruthy())
+      await fireEvent.click(screen.getAllByRole('button', { name: /^Inbox/ })[0])
+      await waitFor(() => expect(row()).toContain('Second note'))
+      await settle()
+      expect(row()).not.toContain('secret body 9901')
     })
 
     it.each([
