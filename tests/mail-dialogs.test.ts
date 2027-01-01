@@ -1,0 +1,101 @@
+import { describe, expect, it, vi } from 'vitest'
+import type { MailAccountApi } from '../src/lib/accountApi'
+import type { MailActions } from '../src/lib/actions'
+import type { DraftManager } from '../src/lib/drafts.svelte'
+import type { JmapClient } from '../src/lib/jmap'
+import { MailDialogs } from '../src/lib/mailDialogs.svelte'
+import { NoticeCenter } from '../src/lib/notices.svelte'
+import { SessionGuard } from '../src/lib/sessionGuard'
+import type { MailFolder, MailMessage } from '../src/lib/types'
+
+const message = { id: 'm-1', from: { name: 'Pine Cinema', email: 'news@pine-cinema.test' } } as MailMessage
+const folder = { id: 'f-1', name: 'Travel', role: 'folder' } as MailFolder
+const moved = { moved: ['m-1'], failed: [], target: 'f-1', previous: new Map(), previousKeywords: new Map() }
+
+function setUp() {
+  let answer!: () => void
+  const answered = new Promise<void>((resolve) => { answer = resolve })
+  const later = <T>(value: T) => vi.fn(() => answered.then(() => value))
+  const guard = new SessionGuard()
+  const notices = new NoticeCenter()
+  const show = vi.spyOn(notices, 'show')
+  const server = { blockSender: later(undefined), getServerSettings: later({ foreignScript: null, blocked: [] as Array<{ address: string }> }) }
+  const actions = {
+    destroyForever: later({ destroyed: ['m-1'], failed: [] }),
+    snooze: later(moved),
+    createFolder: later('f-2'),
+    deleteFolder: later(undefined),
+    folderDeletePlan: () => ({ subfolders: false, messages: 0 }),
+  }
+  const after = { folderCreated: vi.fn(), folderDeleted: vi.fn(), deleted: vi.fn(), snoozed: vi.fn(), move: vi.fn(), reportSpam: vi.fn(async () => undefined) }
+  const dialogs = new MailDialogs({
+    api: () => ({ oneClickUnsubscribe: later(undefined) }) as unknown as MailAccountApi,
+    client: () => server as unknown as JmapClient,
+    ownAddresses: () => ['mira@mail.example.test'],
+    openMessage: () => 'm-1',
+    actions: actions as unknown as MailActions,
+    drafts: {} as DraftManager,
+    notices,
+    guard,
+    ...after,
+  })
+  return { dialogs, guard, show, actions, server, after, answer }
+}
+
+type Parts = ReturnType<typeof setUp>
+
+const requests: Array<[string, (parts: Parts) => Promise<void>]> = [
+  ['deleting forever', ({ dialogs }) => { dialogs.askDeleteForever(['m-1']); return dialogs.deleteForever() }],
+  ['snoozing', ({ dialogs }) => { dialogs.askSnooze(['m-1'], 'inbox'); return dialogs.snoozeUntil(new Date('2026-12-09T08:00:00Z')) }],
+  ['making a folder', ({ dialogs }) => { dialogs.askFolder('create'); return dialogs.saveFolder() }],
+  ['deleting a folder', ({ dialogs }) => { dialogs.askDeleteFolder(folder); return dialogs.deleteFolder() }],
+  ['unsubscribing', ({ dialogs }) => { dialogs.askUnsubscribe(message, { oneClick: 'https://pine-cinema.test/leave', page: null, mailto: null }); return dialogs.unsubscribe() }],
+  ['blocking', ({ dialogs }) => {
+    dialogs.askBlock(message, ['m-1'])
+    if (dialogs.shown?.kind === 'block') dialogs.shown.checked = true
+    return dialogs.block()
+  }],
+]
+
+describe('the small windows in Mail', () => {
+  it.each(requests)('closes and carries on after %s', async (_, ask) => {
+    const parts = setUp()
+    const done = ask(parts)
+    expect(parts.dialogs.shown).not.toBeNull()
+    parts.answer()
+    await done
+    expect(parts.dialogs.shown).toBeNull()
+    expect(parts.show.mock.calls.length + Object.values(parts.after).filter((next) => next.mock.calls.length).length).toBeGreaterThan(0)
+  })
+
+  it.each(requests)('changes nothing when the answer to %s comes after sign out', async (_, ask) => {
+    const parts = setUp()
+    const done = ask(parts)
+    parts.guard.invalidate()
+    parts.dialogs.help()
+    parts.answer()
+    await done
+    expect(parts.dialogs.shown?.kind).toBe('help')
+    expect(parts.show).not.toHaveBeenCalled()
+    for (const next of Object.values(parts.after)) expect(next).not.toHaveBeenCalled()
+  })
+
+  it('offers to block everyone at a domain only when it is not your own', () => {
+    const { dialogs } = setUp()
+    dialogs.askBlock(message, [])
+    expect(dialogs.shown).toMatchObject({ domain: 'pine-cinema.test' })
+    dialogs.askBlock({ ...message, from: { name: 'Kai', email: 'kai@Mail.example.test' } }, [])
+    expect(dialogs.shown).toMatchObject({ email: 'kai@mail.example.test', domain: '' })
+  })
+
+  it('waits for your filters before it blocks anyone', async () => {
+    const { dialogs, server, answer } = setUp()
+    dialogs.askBlock(message, [])
+    await dialogs.block()
+    expect(server.blockSender).not.toHaveBeenCalled()
+    answer()
+    await vi.waitFor(() => expect(dialogs.shown).toMatchObject({ checked: true }))
+    await dialogs.block()
+    expect(server.blockSender).toHaveBeenCalledWith('news@pine-cinema.test')
+  })
+})

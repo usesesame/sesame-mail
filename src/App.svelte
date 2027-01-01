@@ -4,6 +4,7 @@
   import AccountMenu from './lib/components/AccountMenu.svelte'
   import type { ActionIcon, MenuAction } from './lib/components/ActionMenu.svelte'
   import ComposeDock from './lib/components/ComposeDock.svelte'
+  import MailDialogView from './lib/components/MailDialogView.svelte'
   import MessageList from './lib/components/MessageList.svelte'
   import Composer from './lib/components/Composer.svelte'
   import MessageContent from './lib/components/MessageContent.svelte'
@@ -66,7 +67,7 @@
   } from './lib/oidc'
   import { parseMessageLocally } from './lib/parser'
   import { findCode } from './lib/codes'
-  import { isAutomated, isNewsletter, listName, type UnsubscribeOptions } from './lib/mailHeaders'
+  import { isAutomated, isNewsletter } from './lib/mailHeaders'
   import {
     browserStorage,
     clampListWidth,
@@ -83,8 +84,10 @@
   import { formatPinMark, parsePinMark, type PinMarks } from './lib/keyPins'
   import { KeySession, type PinCarryStore } from './lib/keySession'
   import { HIDDEN_SUBJECT, parseMime, shownSubject } from './lib/mime'
+  import { MailDialogs } from './lib/mailDialogs.svelte'
   import { MessageOpener } from './lib/openMessage.svelte'
   import { saveFile } from './lib/saveFile'
+  import { errorText, plural } from './lib/wording'
   import { LiveTokens } from './lib/liveTokens'
   import { TAB_RETURN_MS, TAB_SEEN_EVERY_MS, type KeepKey } from './lib/openKey'
   import { OpenTabs, type TabNews } from './lib/openTabs'
@@ -99,12 +102,11 @@
   import { navigateTo, replaceWith } from './lib/navigate'
   import { MailSearchIndex, folderMatcher, hasTextTerms, messageMatches, parseQuery } from './lib/search'
   import { MailStore } from './lib/mailStore'
+  import { folderLabel } from './lib/mailboxes'
   import { MailWorkspace } from './lib/workspace'
   import { MailActions, WakeTimer, type MoveResult } from './lib/actions'
   import { MailNotifier, browserNotifyDeps } from './lib/notify'
-  import { MAX_BLOCKED_SENDERS, blockedNotice, cleanBlockEntry } from './lib/serverSettings'
-  import { MAX_FOLDER_NAME, conversationRows, hasFiles, isTypingTarget, passesFilter, rangeIds, replyAllRecipients, shortcutFor, snoozeChoices, wakeTime, type ConversationRow, type MailFilter, type Shortcut } from './lib/organise'
-  import Dialog from './lib/components/Dialog.svelte'
+  import { conversationRows, hasFiles, isTypingTarget, passesFilter, rangeIds, replyAllRecipients, shortcutFor, snoozeLabel, wakeTime, type ConversationRow, type MailFilter, type Shortcut } from './lib/organise'
   import type {
     FolderRole,
     MailCustomDomain,
@@ -115,16 +117,6 @@
   type SmartView = 'people' | 'codes' | 'newsletters' | 'packages' | 'receipts' | 'alias'
   type NavView = 'folder' | SmartView | 'scheduled' | 'settings'
   type ListRow = { id: string; row: ConversationRow }
-  type MailDialog =
-    | { kind: 'folder'; mode: 'create' | 'rename'; folderId: string; name: string; error: string; busy: boolean }
-    | { kind: 'deleteFolder'; folderId: string; name: string; messages: number; error: string; busy: boolean }
-    | { kind: 'forever'; ids: string[]; busy: boolean }
-    | { kind: 'block'; email: string; domain: string; choice: 'address' | 'domain'; ids: string[]; foreign: string | null; blocked: string[]; checked: boolean; error: string; busy: boolean }
-    | { kind: 'snooze'; ids: string[]; from: string; at: string; error: string; busy: boolean }
-    | { kind: 'move'; ids: string[] }
-    | { kind: 'help' }
-    | { kind: 'unsubscribe'; id: string; options: UnsubscribeOptions; name: string; error: string; busy: boolean }
-    | { kind: 'link'; href: string; shown: string; real: string }
   type SettingsSection = 'general' | 'compose' | 'rules' | 'addresses' | 'encryption' | 'apps' | 'storage' | 'export' | 'account'
 
   const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSection; label: string; icon: string }> = [
@@ -138,20 +130,6 @@
     { id: 'export', label: 'Export', icon: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3' },
     { id: 'account', label: 'Account', icon: 'M20 21a8 8 0 1 0-16 0M12 13a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z' },
   ]
-
-  const ROLE_LABELS: Record<Exclude<FolderRole, 'folder'>, string> = {
-    inbox: 'Inbox',
-    snoozed: 'Snoozed',
-    sent: 'Sent',
-    drafts: 'Drafts',
-    archive: 'Archive',
-    junk: 'Junk',
-    trash: 'Trash',
-  }
-
-  function folderLabel(folder: MailFolder): string {
-    return folder.role === 'folder' ? folder.name : ROLE_LABELS[folder.role]
-  }
 
   function resolveRegisterUrl(origin: string): string {
     if (!origin) return ''
@@ -260,7 +238,6 @@
   let mailFilter = $state<MailFilter>('all')
   let listedInFilter = $state.raw(new Set<string>())
   let checkAnchor = ''
-  let mailDialog = $state<MailDialog | null>(null)
   let domains = $state.raw<MailCustomDomain[]>([])
   let selectedId = $state<string>(isDemoMode ? 'msg-shipment-1' : '')
   let searchQuery = $state('')
@@ -340,6 +317,36 @@
       canSubmit: (gen) => keySession.canSubmit(gen),
       sealKey: () => keySession.sealKey(accountAddress),
       hasKey: () => (e2eeContext ? e2eeContext.ownUsable : Boolean(mailKey.fingerprint)),
+    },
+  })
+  const dialogs = new MailDialogs({
+    api: () => accountApi,
+    client: () => jmapClient,
+    ownAddresses: () => [accountAddress, ...sender.identities.map((item) => item.email)],
+    openMessage: () => selectedMessage?.id ?? '',
+    actions,
+    drafts,
+    notices,
+    guard,
+    folderCreated: (id) => {
+      if (folders.some((folder) => folder.id === id)) void openMailFolder(id)
+    },
+    folderDeleted: (id) => {
+      if (activeFolderId === id) void openMailFolder(store.ids.inbox)
+    },
+    deleted: (ids, openId) => {
+      clearChecks()
+      leaveMessage(ids, openId)
+      void returnToList()
+    },
+    snoozed: (result, at, openId) => {
+      leaveMessage(result.moved, openId)
+      settleMove(result, `Snoozed until ${snoozeLabel(at)}`)
+      wakeTimer.arm()
+    },
+    move: (ids, folderId) => void moveTo(ids, folderId),
+    reportSpam: async (ids) => {
+      if (ids.length && !isJunkView(ids)) await reportJunk(ids, true)
     },
   })
 
@@ -891,62 +898,6 @@
       .sort((a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt) || (a.id < b.id ? -1 : 1))
   })
 
-  function hostOf(url: string): string {
-    try {
-      return new URL(url).hostname
-    } catch {
-      return ''
-    }
-  }
-
-  function askUnsubscribe(message: MailMessage, options: UnsubscribeOptions): void {
-    mailDialog = { kind: 'unsubscribe', id: message.id, options, name: listName(message.headers, message.from), error: '', busy: false }
-  }
-
-  async function confirmUnsubscribe(): Promise<void> {
-    const current = mailDialog
-    if (current?.kind !== 'unsubscribe' || current.busy) return
-    const { oneClick, page, mailto } = current.options
-    if (oneClick) {
-      if (!accountApi) {
-        mailDialog = null
-        notices.show('Unsubscribe request sent.')
-        return
-      }
-      const gen = guard.snapshot()
-      current.busy = true
-      try {
-        await accountApi.oneClickUnsubscribe(oneClick)
-      } catch (err) {
-        if (guard.isCurrent(gen) && mailDialog === current) {
-          current.error = err instanceof AccountApiError && err.code === 'too_many_attempts' ? 'Too many requests. Try again later.' : 'The sender did not accept the request.'
-          current.busy = false
-        }
-        return
-      }
-      if (!guard.isCurrent(gen)) return
-      if (mailDialog === current) mailDialog = null
-      notices.show('Unsubscribe request sent.')
-      return
-    }
-    mailDialog = null
-    if (page) {
-      window.open(page, '_blank', 'noopener,noreferrer')
-      return
-    }
-    if (mailto) {
-      const draft = drafts.openNew({ to: [mailto.to], subject: mailto.subject })
-      if (mailto.body) drafts.update(draft.key, { plain: true, plainText: mailto.body })
-    }
-  }
-
-  function openCheckedLink(): void {
-    const current = mailDialog
-    if (current?.kind !== 'link') return
-    mailDialog = null
-    window.open(current.href, '_blank', 'noopener,noreferrer')
-  }
-
   const selectedAlias = $derived.by(() => {
     if (!selectedMessage?.deliveredToAliasId) return null
     return aliases.list.find((a) => a.id === selectedMessage.deliveredToAliasId) ?? null
@@ -1399,14 +1350,6 @@
     return true
   }
 
-  function plural(count: number, one: string, many: string): string {
-    return `${count} ${count === 1 ? one : many}`
-  }
-
-  function errorText(err: unknown, fallback: string): string {
-    return err instanceof Error && err.message ? err.message : fallback
-  }
-
   function inCurrentFolder(ids: string[]): string[] {
     if (!folderScoped) return ids
     return ids.filter((id) => store.get(id)?.mailboxIds?.includes(currentFolderId))
@@ -1484,10 +1427,10 @@
     const junk = isJunkView(openIds('folder'))
     return [
       { label: 'Mark as unread', icon: 'unread', run: () => markUnread([message.id]) },
-      { label: 'Move to folder', icon: 'move', run: () => openMoveDialog(openIds('folder')) },
+      { label: 'Move to folder', icon: 'move', run: () => dialogs.askMove(openIds('folder')) },
       { label: 'Snooze', icon: 'snooze', run: () => openSnooze(openIds('folder')) },
       { label: junk ? 'Not spam' : 'Report spam', icon: junk ? 'inbox' : 'spam', run: () => void reportJunk(openIds('folder'), !junk) },
-      ...(jmapClient || isDemoMode ? [{ label: 'Block sender', icon: 'block' as const, run: () => openBlockDialog(message, openIds('folder')) }] : []),
+      ...(jmapClient || isDemoMode ? [{ label: 'Block sender', icon: 'block' as const, run: () => dialogs.askBlock(message, openIds('folder')) }] : []),
       { label: 'Export EML', icon: 'export', run: () => void exportSelectedEml() },
     ]
   }
@@ -1501,7 +1444,7 @@
       anyUnread
         ? { title: 'Mark as read', label: 'Mark selected as read', icon: 'read', run: () => void setFlag(checkedIds('all'), '$seen', true) }
         : { title: 'Mark as unread', label: 'Mark selected as unread', icon: 'unread', run: () => markUnread(checkedIds('all')) },
-      { title: 'Move to folder', label: 'Move selected to folder', icon: 'move', run: () => openMoveDialog(checkedIds('folder')) },
+      { title: 'Move to folder', label: 'Move selected to folder', icon: 'move', run: () => dialogs.askMove(checkedIds('folder')) },
     ]
   }
 
@@ -1587,32 +1530,10 @@
   function remove(ids: string[]): Promise<void> | void {
     if (!ids.length) return
     if (inTrashScope(ids)) {
-      mailDialog = { kind: 'forever', ids, busy: false }
+      dialogs.askDeleteForever(ids)
       return
     }
     return moveTo(ids, store.ids.trash)
-  }
-
-  async function deleteForever(): Promise<void> {
-    const current = mailDialog
-    if (current?.kind !== 'forever') return
-    const openId = selectedMessage?.id ?? ''
-    current.busy = true
-    const gen = guard.snapshot()
-    try {
-      const result = await actions.destroyForever(current.ids)
-      if (!guard.isCurrent(gen)) return
-      mailDialog = null
-      clearChecks()
-      leaveMessage(result.destroyed, openId)
-      void returnToList()
-      if (result.failed.length) notices.showError(`${plural(result.failed.length, 'message', 'messages')} could not be deleted.`)
-      else notices.show(result.destroyed.length === 1 ? 'Deleted forever.' : `${result.destroyed.length} messages deleted forever.`)
-    } catch (err) {
-      if (!guard.isCurrent(gen)) return
-      current.busy = false
-      notices.showError(errorText(err, 'Unable to delete messages.'))
-    }
   }
 
   async function reportJunk(ids: string[], toJunk: boolean): Promise<void> {
@@ -1660,10 +1581,6 @@
     return folderScoped ? Boolean(store.ids.junk) && currentFolderId === store.ids.junk : allIn(ids, store.ids.junk)
   }
 
-  function snoozeLabel(at: Date): string {
-    return at.toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })
-  }
-
   function returnsAt(message: MailMessage): string {
     if (!store.ids.snoozed || !message.mailboxIds?.includes(store.ids.snoozed)) return ''
     const wake = wakeTime(message.keywords)
@@ -1671,37 +1588,7 @@
   }
 
   function openSnooze(ids: string[]): void {
-    if (!ids.length) return
-    const from = folderScoped ? currentFolderId : (store.get(ids[0])?.mailboxIds?.[0] ?? '')
-    mailDialog = { kind: 'snooze', ids, from, at: '', error: '', busy: false }
-  }
-
-  async function snoozeUntil(at: Date): Promise<void> {
-    const current = mailDialog
-    if (current?.kind !== 'snooze') return
-    const openId = selectedMessage?.id ?? ''
-    if (Number.isNaN(at.getTime())) {
-      current.error = 'Pick a date and time.'
-      return
-    }
-    current.busy = true
-    const gen = guard.snapshot()
-    try {
-      const result = await actions.snooze(current.ids, at, current.from)
-      if (!guard.isCurrent(gen)) return
-      mailDialog = null
-      leaveMessage(result.moved, openId)
-      settleMove(result, `Snoozed until ${snoozeLabel(at)}`)
-      wakeTimer.arm()
-    } catch (err) {
-      if (!guard.isCurrent(gen)) return
-      current.busy = false
-      current.error = errorText(err, 'Unable to snooze.')
-    }
-  }
-
-  function openMoveDialog(ids: string[]): void {
-    if (ids.length) mailDialog = { kind: 'move', ids }
+    if (ids.length) dialogs.askSnooze(ids, folderScoped ? currentFolderId : (store.get(ids[0])?.mailboxIds?.[0] ?? ''))
   }
 
   function ruleFolders(): Array<{ id: string; name: string }> {
@@ -1720,132 +1607,8 @@
     else if (permission === 'unsupported') alertNote = 'This browser cannot show alerts.'
   }
 
-  function openBlockDialog(message: MailMessage, ids: string[]): void {
-    const email = message.from.email.trim().toLowerCase()
-    const at = email.lastIndexOf('@')
-    const own = new Set([accountAddress, ...sender.identities.map((item) => item.email)].map((item) => item.slice(item.lastIndexOf('@') + 1).toLowerCase()))
-    const domain = at > 0 && !own.has(email.slice(at + 1)) ? email.slice(at + 1) : ''
-    const client = jmapClient
-    mailDialog = { kind: 'block', email, domain, choice: 'address', ids, foreign: null, blocked: [], checked: !client, error: '', busy: false }
-    const dialog = mailDialog
-    if (!client) return
-    const gen = guard.snapshot()
-    void client
-      .getServerSettings()
-      .then((snapshot) => {
-        if (!guard.isCurrent(gen) || mailDialog !== dialog || dialog.kind !== 'block') return
-        dialog.foreign = snapshot.foreignScript
-        dialog.blocked = snapshot.blocked.map((item) => item.address.toLowerCase())
-        dialog.checked = true
-      })
-      .catch(() => {
-        if (guard.isCurrent(gen) && mailDialog === dialog && dialog.kind === 'block') dialog.error = 'Could not check your filters. Close this and try again.'
-      })
-  }
-
-  async function blockSender(): Promise<void> {
-    const current = mailDialog
-    if (current?.kind !== 'block' || current.busy || !current.checked) return
-    let entry: string
-    try {
-      entry = cleanBlockEntry(current.choice === 'domain' ? `@${current.domain}` : current.email)
-    } catch (err) {
-      current.error = err instanceof Error ? err.message : 'Could not block.'
-      return
-    }
-    if (current.blocked.includes(entry)) {
-      current.error = 'That sender is already blocked.'
-      return
-    }
-    if (current.blocked.length >= MAX_BLOCKED_SENDERS) {
-      current.error = `You can block up to ${MAX_BLOCKED_SENDERS} senders.`
-      return
-    }
-    const client = jmapClient
-    if (!client) {
-      mailDialog = null
-      return
-    }
-    const gen = guard.snapshot()
-    current.busy = true
-    try {
-      await client.blockSender(entry)
-    } catch (err) {
-      if (guard.isCurrent(gen) && mailDialog === current) {
-        current.error = err instanceof Error ? err.message : 'Could not block.'
-        current.busy = false
-      }
-      return
-    }
-    if (!guard.isCurrent(gen)) return
-    mailDialog = null
-    notices.show(blockedNotice(entry))
-    if (current.ids.length && !isJunkView(current.ids)) await reportJunk(current.ids, true)
-  }
-
   function moveTargets(): MailFolder[] {
     return folders.filter((folder) => folder.id !== currentFolderId && folder.role !== 'drafts' && folder.role !== 'sent' && folder.role !== 'snoozed' && folder.role !== 'junk')
-  }
-
-  function openFolderDialog(mode: 'create' | 'rename', folder?: MailFolder): void {
-    mailDialog = { kind: 'folder', mode, folderId: folder?.id ?? '', name: folder?.name ?? '', error: '', busy: false }
-  }
-
-  async function saveFolder(event: SubmitEvent): Promise<void> {
-    event.preventDefault()
-    const current = mailDialog
-    if (current?.kind !== 'folder' || current.busy) return
-    current.busy = true
-    current.error = ''
-    const gen = guard.snapshot()
-    try {
-      if (current.mode === 'create') {
-        const id = await actions.createFolder(current.name.trim())
-        if (!guard.isCurrent(gen)) return
-        mailDialog = null
-        if (folders.some((folder) => folder.id === id)) openMailFolder(id)
-      } else {
-        await actions.renameFolder(current.folderId, current.name.trim())
-        if (!guard.isCurrent(gen)) return
-        mailDialog = null
-      }
-    } catch (err) {
-      if (!guard.isCurrent(gen)) return
-      current.busy = false
-      current.error = errorText(err, 'The folder could not be saved.')
-    }
-  }
-
-  function openDeleteFolder(folder: MailFolder): void {
-    try {
-      const plan = actions.folderDeletePlan(folder.id)
-      if (plan.subfolders) {
-        notices.showError('Delete or move its subfolders first.')
-        return
-      }
-      mailDialog = { kind: 'deleteFolder', folderId: folder.id, name: folder.name, messages: plan.messages, error: '', busy: false }
-    } catch (err) {
-      notices.showError(errorText(err, 'The folder could not be deleted.'))
-    }
-  }
-
-  async function confirmDeleteFolder(): Promise<void> {
-    const current = mailDialog
-    if (current?.kind !== 'deleteFolder' || current.busy) return
-    current.busy = true
-    current.error = ''
-    const gen = guard.snapshot()
-    try {
-      await actions.deleteFolder(current.folderId, current.messages)
-      if (!guard.isCurrent(gen)) return
-      mailDialog = null
-      if (activeFolderId === current.folderId) openMailFolder(store.ids.inbox)
-      notices.show('Folder deleted.')
-    } catch (err) {
-      if (!guard.isCurrent(gen)) return
-      current.busy = false
-      current.error = errorText(err, 'The folder could not be deleted.')
-    }
   }
 
   function replyAllTo(message: MailMessage): void {
@@ -1886,7 +1649,7 @@
     if (shortcut === 'compose') return openCompose()
     if (shortcut === 'search') return void searchInputEl?.focus()
     if (shortcut === 'help') {
-      mailDialog = { kind: 'help' }
+      dialogs.help()
       return
     }
     if (!listed) return
@@ -2205,7 +1968,7 @@
         closeNav()
         return
       }
-      if (event.key === 'Escape' && !event.defaultPrevented && selecting && !mailDialog && isMailView(activeView) && !isTypingTarget(event.target)) {
+      if (event.key === 'Escape' && !event.defaultPrevented && selecting && !dialogs.shown && isMailView(activeView) && !isTypingTarget(event.target)) {
         event.preventDefault()
         void leaveSelecting()
         return
@@ -2215,7 +1978,7 @@
       const target = origin instanceof Element ? origin : document.activeElement
       const shortcut = shortcutFor(
         { key: event.key, ctrlKey: event.ctrlKey, metaKey: event.metaKey, altKey: event.altKey, target, isComposing: event.isComposing, defaultPrevented: event.defaultPrevented },
-        mailDialog !== null || navOpen || activeView === 'settings' || document.querySelector('[role="menu"]') !== null,
+        dialogs.shown !== null || navOpen || activeView === 'settings' || document.querySelector('[role="menu"]') !== null,
       )
       if (!shortcut) return
       event.preventDefault()
@@ -2630,7 +2393,7 @@
           <div class="nav-group">
             <div class="nav-heading-row">
               <h2 class="nav-heading">Folders</h2>
-              <button type="button" class="nav-add" title="New folder" aria-label="New folder" onclick={() => openFolderDialog('create')}>
+              <button type="button" class="nav-add" title="New folder" aria-label="New folder" onclick={() => dialogs.askFolder('create')}>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M12 5v14" />
                   <path d="M5 12h14" />
@@ -2784,8 +2547,8 @@
             </button>
           {/if}
           {#if folderScoped && currentFolder?.role === 'folder'}
-            <button type="button" class="secondary-button" onclick={() => openFolderDialog('rename', currentFolder)}>Rename</button>
-            <button type="button" class="secondary-button" onclick={() => openDeleteFolder(currentFolder)}>Delete folder</button>
+            <button type="button" class="secondary-button" onclick={() => dialogs.askFolder('rename', currentFolder)}>Rename</button>
+            <button type="button" class="secondary-button" onclick={() => dialogs.askDeleteFolder(currentFolder)}>Delete folder</button>
           {/if}
           {#if session && sessionExpired}
             <button type="button" class="primary-button" onclick={() => void startLiveSignIn()}>Sign in</button>
@@ -2964,7 +2727,7 @@
                 alias={selectedAlias}
                 securityShown={showSecurityDetail}
                 ontogglesecurity={() => (showSecurityDetail = !showSecurityDetail)}
-                onunsubscribe={(options) => askUnsubscribe(selectedMessage, options)}
+                onunsubscribe={(options) => dialogs.askUnsubscribe(selectedMessage, options)}
                 onturnoffalias={askTurnOffAlias}
               />
 
@@ -3011,7 +2774,7 @@
                 mailHostname={runtime.mailHostname}
                 {notices}
                 onshowimages={() => (imagesShownFor = new Set([...imagesShownFor, selectedMessage.id]))}
-                onlink={(link) => (mailDialog = { kind: 'link', ...link })}
+                onlink={(link) => dialogs.checkLink(link)}
               />
 
               {#if inlineDraft}
@@ -3159,138 +2922,7 @@
     </main>
   </div>
 
-  {#if mailDialog?.kind === 'folder'}
-    <Dialog title={mailDialog.mode === 'create' ? 'New folder' : 'Rename folder'} onclose={() => (mailDialog = null)}>
-      <form class="compose-form" onsubmit={(event) => void saveFolder(event)}>
-        <label class="field">
-          Name
-          <input type="text" maxlength={MAX_FOLDER_NAME} bind:value={mailDialog.name} oninput={() => { if (mailDialog?.kind === 'folder') mailDialog.error = '' }} autocomplete="off" />
-        </label>
-        {#if mailDialog.error}<p class="form-error" role="alert">{mailDialog.error}</p>{/if}
-        <div class="modal-actions">
-          <button type="button" class="secondary-button" onclick={() => (mailDialog = null)}>Cancel</button>
-          <button type="submit" class="primary-button" disabled={mailDialog.busy}>{mailDialog.mode === 'create' ? 'Create' : 'Rename'}</button>
-        </div>
-      </form>
-    </Dialog>
-  {:else if mailDialog?.kind === 'deleteFolder'}
-    <Dialog title="Delete folder" onclose={() => (mailDialog = null)}>
-      <p class="dialog-text">
-        {#if mailDialog.messages > 0}
-          Delete {mailDialog.name}? Its {plural(mailDialog.messages, 'message moves', 'messages move')} to Trash.
-        {:else}
-          Delete {mailDialog.name}?
-        {/if}
-      </p>
-      {#if mailDialog.error}<p class="form-error" role="alert">{mailDialog.error}</p>{/if}
-      <div class="modal-actions">
-        <button type="button" class="secondary-button" onclick={() => (mailDialog = null)}>Cancel</button>
-        <button type="button" class="danger-button" disabled={mailDialog.busy} onclick={() => void confirmDeleteFolder()}>Delete folder</button>
-      </div>
-    </Dialog>
-  {:else if mailDialog?.kind === 'forever'}
-    <Dialog title="Delete forever" onclose={() => (mailDialog = null)}>
-      <p class="dialog-text">Delete {plural(mailDialog.ids.length, 'message', 'messages')} forever? This cannot be undone.</p>
-      <div class="modal-actions">
-        <button type="button" class="secondary-button" onclick={() => (mailDialog = null)}>Cancel</button>
-        <button type="button" class="danger-button" disabled={mailDialog.busy} onclick={() => void deleteForever()}>Delete forever</button>
-      </div>
-    </Dialog>
-  {:else if mailDialog?.kind === 'block'}
-    {@const blockState = mailDialog}
-    <Dialog title="Block sender" onclose={() => (mailDialog = null)}>
-      <div class="block-choices" role="radiogroup" aria-label="Who to block">
-        <label class="check-label">
-          <input type="radio" name="block-choice" checked={blockState.choice === 'address'} onchange={() => (blockState.choice = 'address')} />
-          <span>{blockState.email}</span>
-        </label>
-        {#if blockState.domain}
-          <label class="check-label">
-            <input type="radio" name="block-choice" checked={blockState.choice === 'domain'} onchange={() => (blockState.choice = 'domain')} />
-            <span>Everyone at {blockState.domain}</span>
-          </label>
-        {/if}
-      </div>
-      <p class="dialog-text">Their mail will go to Junk.{blockState.foreign ? ` Filters from ${blockState.foreign} will be turned off.` : ''}</p>
-      {#if blockState.error}
-        <p class="form-error" role="alert">{blockState.error}</p>
-      {/if}
-      <div class="modal-actions">
-        <button type="button" class="secondary-button" onclick={() => (mailDialog = null)}>Cancel</button>
-        <button type="button" class="danger-button" disabled={blockState.busy || !blockState.checked} onclick={() => void blockSender()}>Block</button>
-      </div>
-    </Dialog>
-  {:else if mailDialog?.kind === 'unsubscribe'}
-    {@const unsubscribeState = mailDialog}
-    <Dialog title="Unsubscribe" onclose={() => (mailDialog = null)}>
-      <p class="dialog-text">
-        {#if unsubscribeState.options.oneClick}
-          Sesame asks {hostOf(unsubscribeState.options.oneClick)} to stop sending you {unsubscribeState.name}.
-        {:else if unsubscribeState.options.page}
-          This opens {hostOf(unsubscribeState.options.page)} in a new tab, where you can unsubscribe from {unsubscribeState.name}.
-        {:else if unsubscribeState.options.mailto}
-          This starts an email to {unsubscribeState.options.mailto.to} asking to unsubscribe.
-        {/if}
-      </p>
-      {#if unsubscribeState.error}
-        <p class="form-error" role="alert">{unsubscribeState.error}</p>
-      {/if}
-      <div class="modal-actions">
-        <button type="button" class="secondary-button" onclick={() => (mailDialog = null)}>Cancel</button>
-        <button type="button" class="primary-button" disabled={unsubscribeState.busy} onclick={() => void confirmUnsubscribe()}>Unsubscribe</button>
-      </div>
-    </Dialog>
-  {:else if mailDialog?.kind === 'link'}
-    {@const linkState = mailDialog}
-    <Dialog title="Check this link" onclose={() => (mailDialog = null)}>
-      <p class="dialog-text">The link says {linkState.shown} but opens {linkState.real}.</p>
-      <div class="modal-actions">
-        <button type="button" class="secondary-button" onclick={() => (mailDialog = null)}>Cancel</button>
-        <button type="button" class="primary-button" onclick={openCheckedLink}>Open {linkState.real}</button>
-      </div>
-    </Dialog>
-  {:else if mailDialog?.kind === 'snooze'}
-    {@const dialogState = mailDialog}
-    <Dialog title="Snooze until" onclose={() => (mailDialog = null)}>
-      <div class="choice-list">
-        {#each snoozeChoices(new Date()) as choice (choice.label)}
-          <button type="button" class="choice-row" disabled={dialogState.busy} onclick={() => void snoozeUntil(choice.at)}>
-            <span>{choice.label}</span>
-            <span class="choice-detail">{snoozeLabel(choice.at)}</span>
-          </button>
-        {/each}
-      </div>
-      <form class="compose-form snooze-custom" onsubmit={(event) => { event.preventDefault(); void snoozeUntil(new Date(dialogState.at)) }}>
-        <label class="field">
-          Pick a time
-          <input type="datetime-local" bind:value={dialogState.at} />
-        </label>
-        {#if dialogState.error}<p class="form-error" role="alert">{dialogState.error}</p>{/if}
-        <div class="modal-actions">
-          <button type="submit" class="primary-button" disabled={dialogState.busy || !dialogState.at}>Snooze</button>
-        </div>
-      </form>
-    </Dialog>
-  {:else if mailDialog?.kind === 'move'}
-    {@const ids = mailDialog.ids}
-    <Dialog title="Move to" onclose={() => (mailDialog = null)}>
-      <div class="choice-list">
-        {#each moveTargets() as folder (folder.id)}
-          <button type="button" class="choice-row" onclick={() => { void moveTo(ids, folder.id); mailDialog = null }}>
-            <span>{folderLabel(folder)}</span>
-          </button>
-        {/each}
-      </div>
-    </Dialog>
-  {:else if mailDialog?.kind === 'help'}
-    <Dialog title="Keyboard shortcuts" onclose={() => (mailDialog = null)}>
-      <dl class="shortcut-list">
-        {#each [['j / k', 'Next or previous conversation'], ['o', 'Open'], ['x', 'Select'], ['e', 'Archive'], ['#', 'Move to trash'], ['s', 'Star'], ['u', 'Read or unread'], ['!', 'Report spam'], ['r', 'Reply'], ['a', 'Reply all'], ['f', 'Forward'], ['c', 'Compose'], ['/', 'Search']] as [keys, action] (keys)}
-          <div><dt><kbd>{keys}</kbd></dt><dd>{action}</dd></div>
-        {/each}
-      </dl>
-    </Dialog>
-  {/if}
+  <MailDialogView {dialogs} folders={moveTargets()} />
 
   <Toast center={notices} />
   <ComposeDock

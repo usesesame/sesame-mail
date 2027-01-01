@@ -12,6 +12,16 @@ export interface JmapMailboxRecord {
 
 export const SYSTEM_ROLES: readonly SystemRole[] = ['inbox', 'sent', 'drafts', 'archive', 'trash', 'junk', 'snoozed']
 
+const ROLE_LABELS: Record<Exclude<FolderRole, 'folder'>, string> = {
+  inbox: 'Inbox',
+  snoozed: 'Snoozed',
+  sent: 'Sent',
+  drafts: 'Drafts',
+  archive: 'Archive',
+  junk: 'Junk',
+  trash: 'Trash',
+}
+
 export const MAILBOX_PROPERTIES = ['id', 'name', 'role', 'parentId', 'sortOrder', 'totalEmails', 'unreadEmails']
 
 const SAFE_ID = /^[A-Za-z0-9._-]{1,256}$/
@@ -168,4 +178,8 @@ export function buildFolders(boxes: JmapMailboxRecord[]): { folders: MailFolder[
     if (!placed.has(box.id)) ordered.push(toFolder(box, 'folder', Math.min(depthOf(box), MAX_DEPTH)))
   }
   return { folders: [...system, ...ordered], ids, placeById }
+}
+
+export function folderLabel(folder: MailFolder): string {
+  return folder.role === 'folder' ? folder.name : ROLE_LABELS[folder.role]
 }
