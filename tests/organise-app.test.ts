@@ -863,6 +863,18 @@ describe('message actions', () => {
     }
   })
 
+  it('moves a large message from Storage to Trash, and Undo puts it back where it was', async () => {
+    server.messages = [mail('m1', 'mb-in', 1), mail('big', 'mb-sent', 2, { size: 24_800_000 })]
+    await signIn('m1')
+    await fireEvent.click(within(nav()).getByRole('button', { name: /^Sent/ }))
+    await waitFor(() => expect(row('big')).toBeTruthy())
+    await fireEvent.click(document.querySelector('.storage-meter') as HTMLElement)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Move Subject big to Trash' }))
+    await waitFor(() => expect(boxesOf('big')).toEqual(['mb-trash']))
+    await fireEvent.click(await screen.findByRole('button', { name: 'Undo' }))
+    await waitFor(() => expect(boxesOf('big')).toEqual(['mb-sent']))
+  })
+
   it('leaves Junk, Snoozed, Sent and Drafts out of Move to, since those need their own action', async () => {
     server.mailboxes!.push({ id: 'mb-snz', name: 'Snoozed', role: 'snoozed' })
     server.messages = [mail('v1', 'mb-in', 1)]

@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte'
 import { tick } from 'svelte'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import App from '../src/App.svelte'
@@ -379,13 +379,6 @@ describe('mail app settings', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'By alias' }))
     expect(screen.getByRole('button', { name: 'Collapse sidebar' })).toBeTruthy()
     expect(document.getElementById('alias-views')).toBeTruthy()
-  })
-
-  it('moves a large message to Trash from Storage', async () => {
-    render(App)
-    await fireEvent.click(screen.getByTitle('2.1 GB of 15 GB used'))
-    await fireEvent.click(screen.getByRole('button', { name: 'Move Signed lease and floor plans to Trash' }))
-    await waitFor(() => expect(screen.queryByRole('button', { name: 'Move Signed lease and floor plans to Trash' })).toBeNull())
   })
 
   it('opens Storage from the sidebar', async () => {

@@ -193,7 +193,7 @@ export class FakeServer {
     if (first === 'Email/query') {
       const [, args, callId] = body.methodCalls[0]
       const folder = (args.filter as { inMailbox?: string } | undefined)?.inMailbox ?? ''
-      const inFolder = this.messages.filter((item) => (item.mailboxIds as Record<string, boolean> | undefined)?.[folder])
+      const inFolder = this.messages.filter((item) => !args.filter || (item.mailboxIds as Record<string, boolean> | undefined)?.[folder])
       const ids = inFolder.map((item) => String(item.id))
       const start = typeof args.anchor === 'string' ? ids.indexOf(args.anchor) + 1 : typeof args.position === 'number' ? args.position : 0
       const page = ids.slice(start, start + Number(args.limit ?? 100))
