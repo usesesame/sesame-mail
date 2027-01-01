@@ -152,11 +152,10 @@ export class MailActions {
   move(ids: string[], target: string, from?: string): Promise<MoveResult> {
     if (!target) throw new ActionError('Destination mailbox is unavailable.')
     return this.apply(this.messages(ids), target, (message) => {
-      if (from && message.mailboxIds?.includes(from)) {
-        const kept = (message.mailboxIds ?? []).filter((box) => box !== from && box !== target)
-        return { patch: { removeMailboxes: [from], addMailboxes: [target] }, next: [...kept, target] }
-      }
-      return { patch: { mailboxIds: [target] }, next: [target] }
+      if (!from) return { patch: { mailboxIds: [target] }, next: [target] }
+      const boxes = message.mailboxIds ?? []
+      const kept = boxes.filter((box) => box !== from && box !== target)
+      return { patch: { removeMailboxes: boxes.includes(from) ? [from] : [], addMailboxes: [target] }, next: [...kept, target] }
     })
   }
 

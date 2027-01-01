@@ -12,6 +12,7 @@ const MAILBOXES = [
   { id: 'ar', name: 'Archive', role: 'archive' },
   { id: 'tr', name: 'Trash', role: 'trash' },
   { id: 'ju', name: 'Junk', role: 'junk' },
+  { id: 'pr', name: 'Projects', role: null },
 ]
 
 function mail(id: string, box = 'in'): MailMessage {
@@ -166,13 +167,13 @@ describe('changing messages', () => {
 
   it('takes a message out of the folder it was moved from when another folder opens before the new one is ready', async () => {
     const { changes, state, store, boxes } = setUp()
-    store.upsert([{ ...mail('m-1'), mailboxIds: ['in', 'tr'] }])
+    store.upsert([{ ...mail('m-1'), mailboxIds: ['in', 'pr'] }])
     let ready!: (id: string) => void
     const moving = changes.move(['m-1'], () => new Promise<string>((resolve) => { ready = resolve }))
-    state.folder = 'tr'
+    state.folder = 'pr'
     ready('ar')
     await moving
-    expect(boxes('m-1')?.sort()).toEqual(['ar', 'tr'])
+    expect(boxes('m-1')?.sort()).toEqual(['ar', 'pr'])
   })
 
   it.each(['ar', 'gone'])('moves nothing and says nothing after sign out while the folder %s is being made', async (made) => {
