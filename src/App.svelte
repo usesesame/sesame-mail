@@ -86,11 +86,13 @@
   import { formatPinMark, parsePinMark, type PinMarks } from './lib/keyPins'
   import { KeySession, type PinCarryStore } from './lib/keySession'
   import { shownSubject } from './lib/mime'
+  import { ListChoice, type ListRow } from './lib/listChoice.svelte'
   import { MailDialogs } from './lib/mailDialogs.svelte'
+  import { MessageChanges } from './lib/messageChanges'
   import { MessageOpener } from './lib/openMessage.svelte'
   import { OpenedPreviews } from './lib/openedPreviews.svelte'
   import { saveFile } from './lib/saveFile'
-  import { errorText, fullTime, listTime, plural } from './lib/wording'
+  import { fullTime, listTime, plural } from './lib/wording'
   import { LiveTokens } from './lib/liveTokens'
   import { TAB_RETURN_MS, TAB_SEEN_EVERY_MS, type KeepKey } from './lib/openKey'
   import { OpenTabs, type TabNews } from './lib/openTabs'
@@ -106,9 +108,9 @@
   import { MailStore } from './lib/mailStore'
   import { folderLabel } from './lib/mailboxes'
   import { MailWorkspace } from './lib/workspace'
-  import { MailActions, WakeTimer, type MoveResult } from './lib/actions'
+  import { MailActions, WakeTimer } from './lib/actions'
   import { MailNotifier, browserNotifyDeps } from './lib/notify'
-  import { conversationRows, hasFiles, isTypingTarget, passesFilter, rangeIds, replyAllRecipients, shortcutFor, snoozeLabel, wakeTime, type ConversationRow, type MailFilter, type Shortcut } from './lib/organise'
+  import { conversationRows, isTypingTarget, messageRow, passesFilter, replyAllRecipients, shortcutFor, snoozeLabel, wakeTime, type MailFilter, type Shortcut } from './lib/organise'
   import type {
     MailCustomDomain,
     MailFolder,
@@ -117,7 +119,6 @@
     SmartView,
   } from './lib/types'
 
-  type ListRow = { id: string; row: ConversationRow }
   type SettingsSection = 'general' | 'compose' | 'rules' | 'addresses' | 'encryption' | 'apps' | 'storage' | 'export' | 'account'
 
   const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSection; label: string; icon: string }> = [
@@ -242,11 +243,7 @@
     local: isDemoMode,
   })
   const wakeTimer = new WakeTimer(() => actions.nextWake(), () => actions.wakeDue())
-  let checked = $state.raw<Set<string>>(new Set())
-  let selectMode = $state(false)
-  let mailFilter = $state<MailFilter>('all')
-  let listedInFilter = $state.raw(new Set<string>())
-  let checkAnchor = ''
+  const choice = new ListChoice(() => viewRows)
   let domains = $state.raw<MailCustomDomain[]>([])
   let selectedId = $state<string>(isDemoMode ? 'msg-shipment-1' : '')
   let searchQuery = $state('')
@@ -344,18 +341,36 @@
       if (activeFolderId === id) void openMailFolder(store.ids.inbox)
     },
     deleted: (ids, openId) => {
-      clearChecks()
-      leaveMessage(ids, openId)
+      choice.clear()
+      changes.leave(ids, openId)
       void returnToList()
     },
     snoozed: (result, at, openId) => {
-      leaveMessage(result.moved, openId)
-      settleMove(result, `Snoozed until ${snoozeLabel(at)}`)
+      changes.settle(result, openId, `Snoozed until ${snoozeLabel(at)}`)
       wakeTimer.arm()
     },
-    move: (ids, folderId) => void moveTo(ids, folderId),
+    move: (ids, folderId) => void changes.move(ids, folderId),
     reportSpam: async (ids) => {
-      if (ids.length && !isJunkView(ids)) await reportJunk(ids, true)
+      if (ids.length && !changes.inJunk(ids)) await changes.reportJunk(ids, true)
+    },
+  })
+
+  const changes = new MessageChanges({
+    client: () => jmapClient,
+    folder: () => (folderScoped ? currentFolderId : null),
+    openMessage: () => selectedMessage?.id ?? '',
+    store,
+    actions,
+    notices,
+    guard,
+    askDeleteForever: (ids) => dialogs.askDeleteForever(ids),
+    left: () => {
+      messageOpen = false
+      void returnToList()
+    },
+    settled: () => {
+      choice.clear()
+      void returnToList()
     },
   })
 
@@ -624,7 +639,7 @@
 
   function clearSearch(): void {
     searchQuery = ''
-    clearChecks()
+    choice.clear()
     searchInputEl?.focus()
   }
 
@@ -643,7 +658,7 @@
   }
 
   function openFolder(folder: SmartView | 'scheduled', aliasId = ''): void {
-    showEverything()
+    choice.show('all')
     activeView = folder
     activeAliasId = folder === 'alias' ? aliasId : ''
     messageOpen = false
@@ -651,7 +666,7 @@
   }
 
   async function openMailFolder(folderId: string): Promise<void> {
-    showEverything()
+    choice.show('all')
     activeView = 'folder'
     activeFolderId = folderId
     activeAliasId = ''
@@ -836,19 +851,6 @@
     return activeView === 'folder' && !searching && !workspace.folderComplete(currentFolderId)
   })
 
-
-  function singleRow(message: MailMessage): ConversationRow {
-    return {
-      key: `m:${message.id}`,
-      latest: message,
-      ids: [message.id],
-      count: 1,
-      unread: message.unread ? 1 : 0,
-      flagged: message.keywords?.includes('$flagged') ?? false,
-      hasAttachment: hasFiles(message),
-    }
-  }
-
   const viewRows = $derived.by((): ListRow[] => {
     void storeVersion
     if (activeView === 'folder' && !searching && currentFolder?.role !== 'drafts') {
@@ -857,15 +859,8 @@
         .filter((row) => shown.has(row.latest.id))
         .map((row) => ({ id: row.key, row }))
     }
-    return filteredMessages.map((message) => ({ id: `m:${message.id}`, row: singleRow(message) }))
+    return filteredMessages.map((message) => ({ id: `m:${message.id}`, row: messageRow(message) }))
   })
-
-  const listRows = $derived(
-    mailFilter === 'all' ? viewRows : viewRows.filter(({ id, row }) => listedInFilter.has(id) || (passesFilter(row, mailFilter) && listedInFilter.add(id))),
-  )
-  const pickedRows = $derived(listRows.filter((item) => checked.has(item.id)))
-  const selecting = $derived(selectMode || pickedRows.length > 0)
-  const everyRowPicked = $derived(pickedRows.length > 0 && pickedRows.length === listRows.length)
 
   const olderMailComing = $derived.by(() => {
     void storeVersion
@@ -879,9 +874,9 @@
     })),
   )
 
-  const listedIds = $derived(new Set(listRows.flatMap(({ row }) => row.ids)))
+  const listedIds = $derived(new Set(choice.rows.flatMap(({ row }) => row.ids)))
   const selectedMessage = $derived(
-    (listedIds.has(selectedId) && messages.find((m) => m.id === selectedId)) || (listRows[0]?.row.latest ?? null),
+    (listedIds.has(selectedId) && messages.find((m) => m.id === selectedId)) || (choice.rows[0]?.row.latest ?? null),
   )
 
   const readingId = $derived(selectedMessage?.id)
@@ -938,10 +933,10 @@
 
   function emptyText(view: NavView): string {
     if (searching) return 'No messages match your search.'
-    if (mailFilter === 'all' ? folderHasMore : olderMailComing) return 'Loading mail.'
-    if (mailFilter === 'unread') return 'No unread mail.'
-    if (mailFilter === 'starred') return 'No starred mail.'
-    if (mailFilter === 'files') return 'No mail with files.'
+    if (choice.filter === 'all' ? folderHasMore : olderMailComing) return 'Loading mail.'
+    if (choice.filter === 'unread') return 'No unread mail.'
+    if (choice.filter === 'starred') return 'No starred mail.'
+    if (choice.filter === 'files') return 'No mail with files.'
     if (view === 'people') return 'Mail from people shows up here.'
     if (view === 'codes') return 'Sign-in and verification codes show up here.'
     if (view === 'newsletters') return 'Newsletters and mailing lists show up here.'
@@ -1238,7 +1233,7 @@
     cancelingScheduled = []
     scheduledLoadSeq += 1
     selectedId = ''
-    showEverything()
+    choice.show('all')
     keySession.close()
     mailKey.reset()
     olderMail.reset()
@@ -1310,110 +1305,34 @@
     if (failed.length && guard.isCurrent(gen)) notices.showError("Couldn't mark the message as read.")
   }
 
-  function moveNotice(targetId: string): string {
-    const folder = folders.find((item) => item.id === targetId)
-    if (folder?.role === 'archive') return 'Archived'
-    if (folder?.role === 'trash') return 'Moved to Trash'
-    return `Moved to ${folder ? folderLabel(folder) : 'folder'}`
-  }
-
-  async function moveMessage(messageId: string, targetId: string, fromId?: string): Promise<boolean> {
-    const gen = guard.snapshot()
-    if (!targetId || !folders.some((folder) => folder.id === targetId)) {
-      notices.showError('Destination mailbox is unavailable.')
-      return false
-    }
-    if (jmapClient) {
-      try {
-        await jmapClient.moveToMailbox(messageId, targetId)
-      } catch (err) {
-        if (guard.isCurrent(gen)) notices.showError(err instanceof Error ? err.message : 'Unable to move message.')
-        return false
-      }
-    }
-    if (!guard.isCurrent(gen)) return false
-    store.moveLocal(messageId, targetId)
-    if (fromId) {
-      notices.show(moveNotice(targetId), {
-        action: {
-          label: 'Undo',
-          run: () => {
-            void moveMessage(messageId, fromId).then((moved) => {
-              if (moved) notices.show('Moved back.')
-            })
-          },
-        },
-      })
-    }
-    return true
-  }
-
-  function inCurrentFolder(ids: string[]): string[] {
-    if (!folderScoped) return ids
-    return ids.filter((id) => store.get(id)?.mailboxIds?.includes(currentFolderId))
-  }
-
-  function moveFrom(): string | undefined {
-    return folderScoped ? currentFolderId : undefined
-  }
-
   function checkedIds(scope: 'all' | 'folder'): string[] {
-    const ids = pickedRows.flatMap((item) => item.row.ids)
-    return scope === 'folder' ? inCurrentFolder(ids) : ids
+    return scope === 'folder' ? changes.here(choice.ids()) : choice.ids()
   }
 
   function openIds(scope: 'all' | 'folder'): string[] {
     if (!selectedMessage) return []
     if (scope === 'all') return [selectedMessage.id]
     const conversation = threadMessages.length > 1 ? threadMessages.map((message) => message.id) : [selectedMessage.id]
-    return inCurrentFolder(conversation)
-  }
-
-  function uncheckAll(): void {
-    checkAnchor = ''
-    checked = new Set()
-  }
-
-  function clearChecks(): void {
-    uncheckAll()
-    selectMode = false
+    return changes.here(conversation)
   }
 
   function chooseFilter(next: MailFilter): void {
-    clearChecks()
-    listedInFilter = new Set()
-    mailFilter = next
+    choice.show(next)
     const shown = selectedMessage
     selectedId = shown?.id ?? ''
     if (shown && !shown.bodyLoaded) void workspace.loadBodies([shown.id])
   }
 
-  function showEverything(): void {
-    clearChecks()
-    mailFilter = 'all'
-  }
-
   async function leaveSelecting(): Promise<void> {
     const first = document.querySelector<HTMLInputElement>('.message-list .row-check:checked')
-    clearChecks()
+    choice.clear()
     await tick()
     if (first?.isConnected && getComputedStyle(first).visibility !== 'hidden') first.focus()
     else document.querySelector<HTMLElement>('.select-button')?.focus()
   }
 
-  function toggleCheck(item: ListRow, event: MouseEvent): void {
-    const on = !checked.has(item.id)
-    const keys = event.shiftKey && checkAnchor ? rangeIds(listRows.map((entry) => entry.id), checkAnchor, item.id) : [item.id]
-    const kept = [...checked].filter((key) => !keys.includes(key))
-    checked = new Set(on ? [...kept, ...keys] : kept)
-    checkAnchor = checked.size ? item.id : ''
-    if (on) void keepRowInView(item.row.latest.id)
-  }
-
-  function toggleAll(): void {
-    selectMode = true
-    checkAnchor = ''
-    checked = new Set(everyRowPicked ? [] : listRows.map((item) => item.id))
+  function toggleCheck(item: ListRow, range: boolean): void {
+    if (choice.toggle(item.id, range)) void keepRowInView(item.row.latest.id)
   }
 
   async function keepRowInView(id: string): Promise<void> {
@@ -1422,43 +1341,43 @@
   }
 
   function openMessageActions(message: MailMessage): MenuAction[] {
-    const junk = isJunkView(openIds('folder'))
+    const junk = changes.inJunk(openIds('folder'))
     return [
-      { label: 'Mark as unread', icon: 'unread', run: () => markUnread([message.id]) },
+      { label: 'Mark as unread', icon: 'unread', run: () => changes.markUnread([message.id]) },
       { label: 'Move to folder', icon: 'move', run: () => dialogs.askMove(openIds('folder')) },
       { label: 'Snooze', icon: 'snooze', run: () => openSnooze(openIds('folder')) },
-      { label: junk ? 'Not spam' : 'Report spam', icon: junk ? 'inbox' : 'spam', run: () => void reportJunk(openIds('folder'), !junk) },
+      { label: junk ? 'Not spam' : 'Report spam', icon: junk ? 'inbox' : 'spam', run: () => void changes.reportJunk(openIds('folder'), !junk) },
       ...(jmapClient || isDemoMode ? [{ label: 'Block sender', icon: 'block' as const, run: () => dialogs.askBlock(message, openIds('folder')) }] : []),
       { label: 'Export EML', icon: 'export', run: () => void exportSelectedEml() },
     ]
   }
 
   function checkedActions(): Array<MenuAction & { title: string }> {
-    const inTrash = inTrashScope(checkedIds('folder'))
+    const inTrash = changes.inTrash(checkedIds('folder'))
     const anyUnread = checkedIds('all').some((id) => store.get(id)?.unread)
     return [
-      { title: 'Archive', label: 'Archive selected', icon: 'archive', run: () => void archive(checkedIds('folder')) },
-      { title: inTrash ? 'Delete forever' : 'Move to trash', label: inTrash ? 'Delete selected forever' : 'Move selected to trash', icon: 'trash', run: () => void remove(checkedIds('folder')) },
+      { title: 'Archive', label: 'Archive selected', icon: 'archive', run: () => void changes.archive(checkedIds('folder')) },
+      { title: inTrash ? 'Delete forever' : 'Move to trash', label: inTrash ? 'Delete selected forever' : 'Move selected to trash', icon: 'trash', run: () => changes.remove(checkedIds('folder')) },
       anyUnread
-        ? { title: 'Mark as read', label: 'Mark selected as read', icon: 'read', run: () => void setFlag(checkedIds('all'), '$seen', true) }
-        : { title: 'Mark as unread', label: 'Mark selected as unread', icon: 'unread', run: () => markUnread(checkedIds('all')) },
+        ? { title: 'Mark as read', label: 'Mark selected as read', icon: 'read', run: () => void changes.setFlag(checkedIds('all'), '$seen', true) }
+        : { title: 'Mark as unread', label: 'Mark selected as unread', icon: 'unread', run: () => changes.markUnread(checkedIds('all')) },
       { title: 'Move to folder', label: 'Move selected to folder', icon: 'move', run: () => dialogs.askMove(checkedIds('folder')) },
     ]
   }
 
   function moreCheckedActions(): MenuAction[] {
-    const junk = isJunkView(checkedIds('folder'))
+    const junk = changes.inJunk(checkedIds('folder'))
     const allStarred = checkedIds('all').every((id) => store.get(id)?.keywords?.includes('$flagged'))
     return [
-      { label: allStarred ? 'Remove star' : 'Star', icon: allStarred ? 'starred' : 'star', run: () => void setFlag(checkedIds('all'), '$flagged', !allStarred) },
+      { label: allStarred ? 'Remove star' : 'Star', icon: allStarred ? 'starred' : 'star', run: () => void changes.setFlag(checkedIds('all'), '$flagged', !allStarred) },
       { label: 'Snooze', icon: 'snooze', run: () => openSnooze(checkedIds('folder')) },
-      { label: junk ? 'Not spam' : 'Report spam', icon: junk ? 'inbox' : 'spam', run: () => void reportJunk(checkedIds('folder'), !junk) },
+      { label: junk ? 'Not spam' : 'Report spam', icon: junk ? 'inbox' : 'spam', run: () => void changes.reportJunk(checkedIds('folder'), !junk) },
     ]
   }
 
   function openRow(item: ListRow, event?: MouseEvent): void {
-    if (event && (selecting || (event.shiftKey && checkAnchor))) {
-      toggleCheck(item, event)
+    if (event && choice.picksWith(event)) {
+      toggleCheck(item, event.shiftKey)
       return
     }
     const message = item.row.latest
@@ -1467,116 +1386,6 @@
     if (message.threadId && jmapClient) void workspace.loadThread(message.threadId)
     const others = item.row.ids.filter((id) => id !== message.id && store.get(id)?.unread)
     if (others.length) void actions.setKeyword(others, '$seen', true)
-  }
-
-  function leaveMessage(ids: string[], openId: string): void {
-    if (!openId || !ids.includes(openId)) return
-    messageOpen = false
-    void returnToList()
-  }
-
-  function settleMove(result: MoveResult, title: string): void {
-    clearChecks()
-    void returnToList()
-    if (result.failed.length) notices.showError(`${plural(result.failed.length, 'message', 'messages')} could not be moved.`)
-    if (!result.moved.length) return
-    notices.show(title, {
-      action: {
-        label: 'Undo',
-        run: () => {
-          void undoMove(result)
-        },
-      },
-    })
-  }
-
-  async function undoMove(result: MoveResult): Promise<void> {
-    const gen = guard.snapshot()
-    try {
-      const back = await actions.undoMove(result)
-      if (!guard.isCurrent(gen)) return
-      if (back.failed.length) notices.showError(`${plural(back.failed.length, 'message', 'messages')} could not be moved back.`)
-      else if (back.moved.length) notices.show('Moved back.')
-    } catch (err) {
-      if (guard.isCurrent(gen)) notices.showError(errorText(err, 'Unable to move messages back.'))
-    }
-  }
-
-  async function moveTo(ids: string[], target: string | (() => Promise<string>)): Promise<void> {
-    if (!ids.length) return
-    const openId = selectedMessage?.id ?? ''
-    const gen = guard.snapshot()
-    try {
-      const targetId = typeof target === 'string' ? target : await target()
-      if (!targetId || !folders.some((folder) => folder.id === targetId)) {
-        notices.showError('Destination mailbox is unavailable.')
-        return
-      }
-      const result = await actions.move(ids, targetId, moveFrom())
-      if (!guard.isCurrent(gen)) return
-      leaveMessage(result.moved, openId)
-      settleMove(result, moveNotice(targetId))
-    } catch (err) {
-      if (guard.isCurrent(gen)) notices.showError(errorText(err, 'Unable to move messages.'))
-    }
-  }
-
-  function archive(ids: string[]): Promise<void> {
-    return moveTo(ids, () => actions.roleFolder('archive'))
-  }
-
-  function remove(ids: string[]): Promise<void> | void {
-    if (!ids.length) return
-    if (inTrashScope(ids)) {
-      dialogs.askDeleteForever(ids)
-      return
-    }
-    return moveTo(ids, store.ids.trash)
-  }
-
-  async function reportJunk(ids: string[], toJunk: boolean): Promise<void> {
-    if (!ids.length) return
-    const openId = selectedMessage?.id ?? ''
-    const gen = guard.snapshot()
-    try {
-      const result = await actions.junk(ids, toJunk)
-      if (!guard.isCurrent(gen)) return
-      leaveMessage(result.moved, openId)
-      settleMove(result, toJunk ? 'Reported as spam' : 'Moved to Inbox')
-    } catch (err) {
-      if (guard.isCurrent(gen)) notices.showError(errorText(err, 'Unable to move messages.'))
-    }
-  }
-
-  async function setFlag(ids: string[], keyword: '$seen' | '$flagged', on: boolean): Promise<void> {
-    if (!ids.length) return
-    const gen = guard.snapshot()
-    try {
-      const failed = await actions.setKeyword(ids, keyword, on)
-      if (!guard.isCurrent(gen)) return
-      if (failed.length) notices.showError(`${plural(failed.length, 'message', 'messages')} could not be changed.`)
-    } catch (err) {
-      if (guard.isCurrent(gen)) notices.showError(errorText(err, 'Unable to change messages.'))
-    }
-  }
-
-  function markUnread(ids: string[]): void {
-    const openId = selectedMessage?.id ?? ''
-    void setFlag(ids, '$seen', false)
-    leaveMessage(ids, openId)
-  }
-
-  function allIn(ids: string[], box: string | undefined): boolean {
-    if (!box || !ids.length) return false
-    return ids.every((id) => Boolean(store.get(id)?.mailboxIds?.includes(box)))
-  }
-
-  function inTrashScope(ids: string[]): boolean {
-    return folderScoped ? Boolean(store.ids.trash) && currentFolderId === store.ids.trash : allIn(ids, store.ids.trash)
-  }
-
-  function isJunkView(ids: string[]): boolean {
-    return folderScoped ? Boolean(store.ids.junk) && currentFolderId === store.ids.junk : allIn(ids, store.ids.junk)
   }
 
   function returnsAt(message: MailMessage): string {
@@ -1631,13 +1440,13 @@
 
   function rowIndex(): number {
     if (!selectedMessage) return -1
-    return listRows.findIndex((item) => item.row.ids.includes(selectedMessage.id))
+    return choice.rows.findIndex((item) => item.row.ids.includes(selectedMessage.id))
   }
 
   function stepRow(delta: number): void {
-    if (!listRows.length) return
+    if (!choice.rows.length) return
     const index = rowIndex()
-    const next = listRows[Math.min(listRows.length - 1, Math.max(0, index < 0 ? 0 : index + delta))]
+    const next = choice.rows[Math.min(choice.rows.length - 1, Math.max(0, index < 0 ? 0 : index + delta))]
     selectedId = next.row.latest.id
     void focusSelectedRow()
   }
@@ -1656,31 +1465,31 @@
     const message = selectedMessage
     if (shortcut === 'next') return stepRow(1)
     if (shortcut === 'previous') return stepRow(-1)
-    const current = listRows[rowIndex()]
+    const current = choice.rows[rowIndex()]
     if (shortcut === 'select') {
-      if (current) toggleCheck(current, new MouseEvent('click'))
+      if (current) toggleCheck(current, false)
       return
     }
     if (shortcut === 'open') {
-      if (current && !selecting) openRow(current)
+      if (current && !choice.active) openRow(current)
       return
     }
-    if (selecting && !pickedRows.length) return
-    const folderIds = selecting ? checkedIds('folder') : openIds('folder')
-    const allIds = selecting ? checkedIds('all') : openIds('all')
-    if (shortcut === 'archive') return void archive(folderIds)
-    if (shortcut === 'delete') return void remove(folderIds)
-    if (shortcut === 'spam') return void reportJunk(folderIds, !isJunkView(folderIds))
+    if (choice.active && !choice.picked.length) return
+    const folderIds = choice.active ? checkedIds('folder') : openIds('folder')
+    const allIds = choice.active ? checkedIds('all') : openIds('all')
+    if (shortcut === 'archive') return void changes.archive(folderIds)
+    if (shortcut === 'delete') return changes.remove(folderIds)
+    if (shortcut === 'spam') return void changes.reportJunk(folderIds, !changes.inJunk(folderIds))
     if (shortcut === 'star') {
       const on = !allIds.every((id) => store.get(id)?.keywords?.includes('$flagged'))
-      return void setFlag(allIds, '$flagged', on)
+      return void changes.setFlag(allIds, '$flagged', on)
     }
     if (shortcut === 'toggleRead') {
       const unread = allIds.some((id) => store.get(id)?.unread)
-      if (unread) return void setFlag(allIds, '$seen', true)
-      return markUnread(allIds)
+      if (unread) return void changes.setFlag(allIds, '$seen', true)
+      return changes.markUnread(allIds)
     }
-    if (selecting || !message || message.mailbox === 'drafts') return
+    if (choice.active || !message || message.mailbox === 'drafts') return
     if (shortcut === 'reply') return void replyTo(message)
     if (shortcut === 'replyAll') return replyAllTo(message)
     if (shortcut === 'forward') return void forward(message)
@@ -1923,7 +1732,7 @@
         closeNav()
         return
       }
-      if (event.key === 'Escape' && !event.defaultPrevented && selecting && !dialogs.shown && isMailView(activeView) && !isTypingTarget(event.target)) {
+      if (event.key === 'Escape' && !event.defaultPrevented && choice.active && !dialogs.shown && isMailView(activeView) && !isTypingTarget(event.target)) {
         event.preventDefault()
         void leaveSelecting()
         return
@@ -2204,7 +2013,7 @@
                 bind:this={searchInputEl}
                 type="search"
                 bind:value={searchQuery}
-                oninput={uncheckAll}
+                oninput={() => choice.uncheck()}
                 placeholder="Search mail"
                 aria-label="Search mail"
                 aria-keyshortcuts="/"
@@ -2248,31 +2057,31 @@
       {#if isMailView(activeView)}
         <section
           class="mail-layout"
-          class:message-open={messageOpen && selectedMessage && !selecting}
+          class:message-open={messageOpen && selectedMessage && !choice.active}
           class:dragging={listDragging}
-          class:selecting
+          class:selecting={choice.active}
           aria-label="Messages"
         >
           <div class="list-panel">
-            {#if viewRows.length > 0 || mailFilter !== 'all' || selecting}
+            {#if viewRows.length > 0 || choice.filter !== 'all' || choice.active}
               <div class="list-tools">
-                {#if selecting}
+                {#if choice.active}
                   <label class="select-all">
-                    <input type="checkbox" class="row-check" checked={everyRowPicked} indeterminate={pickedRows.length > 0 && !everyRowPicked} disabled={!listRows.length} onchange={toggleAll} />
+                    <input type="checkbox" class="row-check" checked={choice.everyRow} indeterminate={choice.picked.length > 0 && !choice.everyRow} disabled={!choice.rows.length} onchange={() => choice.toggleEvery()} />
                     Select all
                   </label>
                 {:else}
-                  <Select label="Filter mail" kind="filter" options={filterOptions} value={mailFilter} onpick={chooseFilter} />
+                  <Select label="Filter mail" kind="filter" options={filterOptions} value={choice.filter} onpick={chooseFilter} />
                 {/if}
                 <button
                   type="button"
                   class="select-button"
-                  class:done={selecting}
-                  aria-label={selecting ? 'Done selecting' : 'Select messages'}
-                  title={selecting ? undefined : 'Select messages'}
-                  onclick={() => (selecting ? clearChecks() : (selectMode = true))}
+                  class:done={choice.active}
+                  aria-label={choice.active ? 'Done selecting' : 'Select messages'}
+                  title={choice.active ? undefined : 'Select messages'}
+                  onclick={() => (choice.active ? choice.clear() : choice.start())}
                 >
-                  {#if selecting}<span>Done</span>{:else}<MailIcon id="select" />{/if}
+                  {#if choice.active}<span>Done</span>{:else}<MailIcon id="select" />{/if}
                 </button>
               </div>
             {/if}
@@ -2280,17 +2089,17 @@
               <p class="search-note" role="status">{searchNote}</p>
             {/if}
 
-            {#if pickedRows.length > 0}
-              <SelectionBar count={pickedRows.length} actions={checkedActions()} more={moreCheckedActions()} />
+            {#if choice.picked.length > 0}
+              <SelectionBar count={choice.picked.length} actions={checkedActions()} more={moreCheckedActions()} />
             {/if}
 
-            {#key `${activeView}:${currentFolderId}:${activeAliasId}:${mailFilter}`}
+            {#key `${activeView}:${currentFolderId}:${activeAliasId}:${choice.filter}`}
             <MessageList
               bind:this={messageList}
-              items={listRows}
+              items={choice.rows}
               loaded={viewRows.length}
               hasMore={folderHasMore}
-              resetKey={`${activeView}:${currentFolderId}:${activeAliasId}:${mailFilter}:${searchQuery}`}
+              resetKey={`${activeView}:${currentFolderId}:${activeAliasId}:${choice.filter}:${searchQuery}`}
               onNearEnd={() => void workspace.loadMore(currentFolderId)}
               onShown={(rows) => (shownMessages = rows.map((item) => item.row.latest))}
             >
@@ -2300,16 +2109,16 @@
                   line={previews.lineOf(item.row.latest)}
                   {today}
                   current={Boolean(selectedMessage && item.row.ids.includes(selectedMessage.id))}
-                  checked={checked.has(item.id)}
-                  {selecting}
-                  oncheck={(event) => toggleCheck(item, event)}
+                  checked={choice.has(item.id)}
+                  selecting={choice.active}
+                  oncheck={(event) => toggleCheck(item, event.shiftKey)}
                   onopen={(event) => openRow(item, event)}
                 />
               {/snippet}
               {#snippet empty()}
                 <div class="empty-state">
                   <p aria-live="polite">{emptyText(activeView)}</p>
-                  {#if mailFilter !== 'all'}
+                  {#if choice.filter !== 'all'}
                     <button type="button" class="secondary-button" onclick={() => chooseFilter('all')}>Show all mail</button>
                   {/if}
                 </div>
@@ -2337,16 +2146,16 @@
               <MessageToolbar
                 messageId={selectedMessage.id}
                 starred={selectedStarred}
-                inTrash={inTrashScope(openIds('folder'))}
+                inTrash={changes.inTrash(openIds('folder'))}
                 backLabel={searching ? 'Back to search' : `Back to ${viewTitle(activeView)}`}
                 more={openMessageActions(selectedMessage)}
                 onback={closeMessage}
                 onreply={() => void replyTo(selectedMessage)}
                 onreplyall={() => replyAllTo(selectedMessage)}
                 onforward={() => void forward(selectedMessage)}
-                onarchive={() => void archive(openIds('folder'))}
-                onremove={() => void remove(openIds('folder'))}
-                onstar={() => void setFlag([selectedMessage.id], '$flagged', !selectedStarred)}
+                onarchive={() => void changes.archive(openIds('folder'))}
+                onremove={() => changes.remove(openIds('folder'))}
+                onstar={() => void changes.setFlag([selectedMessage.id], '$flagged', !selectedStarred)}
               />
 
               <h2 class="reading-subject">{shownSubject(selectedMessage.subject)}</h2>
@@ -2527,7 +2336,7 @@
                 {quotaBytes}
                 {notices}
                 {guard}
-                onMove={(id, target) => moveMessage(id, store.ids[target], store.get(id)?.mailboxIds?.[0])}
+                onMove={(id, target) => changes.moveStored(id, store.ids[target], store.get(id)?.mailboxIds?.[0])}
                 onEmptied={(ids) => {
                   if (ids) store.removeLocal(messages.filter((m) => ids.includes(m.id) || m.mailbox === 'trash').map((m) => m.id))
                   else void refreshLiveMessages()

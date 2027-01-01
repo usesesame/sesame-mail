@@ -134,6 +134,18 @@ export function hasFiles(message: MailMessage): boolean {
   return Boolean(message.hasAttachment) || files.some((file) => !file.contentId || (file.type && !file.type.startsWith('image/')))
 }
 
+export function messageRow(message: MailMessage): ConversationRow {
+  return {
+    key: `m:${message.id}`,
+    latest: message,
+    ids: [message.id],
+    count: 1,
+    unread: message.unread ? 1 : 0,
+    flagged: message.keywords?.includes('$flagged') ?? false,
+    hasAttachment: hasFiles(message),
+  }
+}
+
 export function conversationRows(
   messages: readonly MailMessage[],
   folderId: string,

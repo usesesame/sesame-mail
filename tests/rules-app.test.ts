@@ -196,6 +196,23 @@ describe('rules the server acts on', () => {
     await waitFor(() => expect(boxesOf('m1')).toEqual(['mb-junk']))
   })
 
+  it('leaves a message that is already in Junk alone when its sender is blocked', async () => {
+    server.messages = [mail('m1', 'mb-in', 1), mail('j1', 'mb-junk', 1, { from: [{ name: 'Promo', email: 'deals@promo.example.test' }] })]
+    await signIn('m1')
+    await fireEvent.click(within(document.getElementById('mail-sidebar') as HTMLElement).getByRole('button', { name: /^Junk/ }))
+    await waitFor(() => expect(row('j1')).toBeTruthy())
+    await fireEvent.click(row('j1')!)
+    const pane = document.querySelector('.reading-pane') as HTMLElement
+    await fireEvent.click(within(pane).getByRole('button', { name: 'More actions' }))
+    await fireEvent.click(within(pane).getByRole('menuitem', { name: 'Block sender' }))
+    const block = within(await screen.findByRole('dialog', { name: 'Block sender' })).getByRole('button', { name: 'Block' }) as HTMLButtonElement
+    await waitFor(() => expect(block.disabled).toBe(false))
+    await fireEvent.click(block)
+    await waitFor(() => expect(server.blocked.map((item) => item.address)).toEqual(['deals@promo.example.test']))
+    await new Promise((done) => setTimeout(done, 50))
+    expect(server.messages.find((item) => item.id === 'j1')?.keywords).not.toHaveProperty('$junk')
+  })
+
   it("never offers to block everyone at the user's own mail domain", async () => {
     server.messages = [mail('m1', 'mb-in', 1, { from: [{ name: 'Kai', email: 'kai@mail.example.test' }] })]
     await signIn('m1')
