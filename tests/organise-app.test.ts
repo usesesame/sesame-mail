@@ -653,6 +653,23 @@ describe('message actions', () => {
     expect(boxesOf('odd')).toEqual(['mb-arch', 'mb-drafts'])
   })
 
+  it('says how many messages could not be deleted forever and keeps them in Trash', async () => {
+    server.messages = [mail('i1', 'mb-in', 1), mail('d1', 'mb-trash', 3), mail('d2', 'mb-trash', 2)]
+    server.failUpdates.add('d2')
+    await signIn('i1')
+    await fireEvent.click(within(nav()).getByRole('button', { name: /^Trash/ }))
+    await waitFor(() => expect(row('d2')).toBeTruthy())
+    await fireEvent.click(check('d1'))
+    await fireEvent.click(check('d2'))
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete selected forever' }))
+    await fireEvent.click(within(await screen.findByRole('dialog', { name: 'Delete forever' })).getByRole('button', { name: 'Delete forever' }))
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('1 message could not be deleted.'))
+    await waitFor(() => expect(row('d1')).toBeFalsy())
+    expect(row('d2')).toBeTruthy()
+    expect(boxesOf('d2')).toEqual(['mb-trash'])
+    expect(document.body.textContent).not.toContain('Deleted forever.')
+  })
+
   it('returns to the list after deleting selected mail that is not open', async () => {
     server.messages = [mail('i1', 'mb-in', 1), mail('d1', 'mb-trash', 3), mail('d2', 'mb-trash', 2)]
     await signIn('i1')

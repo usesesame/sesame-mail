@@ -245,3 +245,7 @@ export function snoozeChoices(now: Date): Array<{ label: string; at: Date }> {
     { label: 'Next week', at: nextWeek },
   ]
 }
+
+export function snoozeLabel(at: Date): string {
+  return at.toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })
+}

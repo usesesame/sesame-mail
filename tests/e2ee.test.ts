@@ -446,8 +446,8 @@ describe('Encrypted sends', () => {
     const { client, calls, uploads } = fakeEngine()
     const { manager } = managerWith(client, () => ctx)
     const draft = manager.openNew()
-    manager.update(draft.key, { to: [LENA], subject: 'Plans', html: '<p>The vault code is 7781</p>' })
-    await manager.attach(draft.key, [new File(['attachment secret 5521'], 'notes.txt', { type: 'text/plain' })])
+    manager.update(draft.key, { to: [LENA], subject: 'Plans', html: '<p>The vault code is quince-7781</p>' })
+    await manager.attach(draft.key, [new File(['attachment secret quince-5521'], 'notes.txt', { type: 'text/plain' })])
     await settle(manager, draft.key)
     expect(manager.find(draft.key)?.security.view.state).toBe('e2ee')
     await manager.send(draft.key)
@@ -455,18 +455,18 @@ describe('Encrypted sends', () => {
     const raw = uploads[0]
     expect(raw).toMatch(/Content-Type: multipart\/encrypted; protocol="application\/pgp-encrypted"/)
     const everything = uploads.join('\n') + JSON.stringify(calls)
-    expect(everything).not.toContain('7781')
+    expect(everything).not.toContain('quince-7781')
     expect(raw).toMatch(/^Subject: \[\.\.\.\]\r?$/m)
     expect(uploads.join('\n')).not.toContain('Plans')
-    expect(everything).not.toContain('5521')
-    expect(everything).not.toContain(btoa('attachment secret 5521'))
+    expect(everything).not.toContain('quince-5521')
+    expect(everything).not.toContain(btoa('attachment secret quince-5521'))
     expect(methodNames(calls)).toEqual(expect.arrayContaining(['Email/import', 'EmailSubmission/set']))
     const opened = await decryptBytes(armorFrom(raw), lena.privateKey, own.publicKey)
     expect(opened.verified).toBe(true)
     const body = parseMime(opened.data)
     expect(body.protectedSubject).toBe('Plans')
-    expect(body.html).toContain('7781')
-    expect(new TextDecoder().decode(body.attachments[0].bytes)).toBe('attachment secret 5521')
+    expect(body.html).toContain('quince-7781')
+    expect(new TextDecoder().decode(body.attachments[0].bytes)).toBe('attachment secret quince-5521')
     expect(await canDecrypt(raw, own.privateKey)).toBe(true)
   })
 
@@ -1189,15 +1189,15 @@ describe('Sealed drafts', () => {
     const { manager } = managerWith(client, () => ctx)
     const draft = manager.openNew()
     expect(draft.sealed).toBe(true)
-    manager.update(draft.key, { to: [LENA], subject: 'Draft', html: '<p>draft secret 6612</p>' })
-    await manager.attach(draft.key, [new File(['draft file 8890'], 'd.txt', { type: 'text/plain' })])
+    manager.update(draft.key, { to: [LENA], subject: 'Draft', html: '<p>draft secret quince-6612</p>' })
+    await manager.attach(draft.key, [new File(['draft file quince-8890'], 'd.txt', { type: 'text/plain' })])
     await manager.flush(draft.key)
     expect(uploads).toHaveLength(1)
     expect(uploads[0]).toMatch(/multipart\/encrypted/)
-    expect(uploads.join('') + JSON.stringify(calls)).not.toMatch(/6612|8890/)
+    expect(uploads.join('') + JSON.stringify(calls)).not.toMatch(/quince-6612|quince-8890/)
     const opened = parseMime((await decryptBytes(armorFrom(uploads[0]), own.privateKey, own.publicKey)).data)
-    expect(opened.html).toContain('6612')
-    expect(new TextDecoder().decode(opened.attachments[0].bytes)).toBe('draft file 8890')
+    expect(opened.html).toContain('quince-6612')
+    expect(new TextDecoder().decode(opened.attachments[0].bytes)).toBe('draft file quince-8890')
     expect(await canDecrypt(uploads[0], lena.privateKey)).toBe(false)
     const imported = calls.flat().find(([name]) => name === 'Email/import') as Call
     expect(imported[1].emails).toMatchObject({ d0: { keywords: { $draft: true, $seen: true }, mailboxIds: { 'mb-drafts': true } } })
@@ -1213,10 +1213,10 @@ describe('Sealed drafts', () => {
     expect(uploads).toHaveLength(1)
     ctx = null
     manager.afterLock()
-    manager.update(draft.key, { html: '<p>after lock 4410</p>' })
+    manager.update(draft.key, { html: '<p>after lock quince-4410</p>' })
     await manager.flush(draft.key)
     expect(uploads).toHaveLength(1)
-    expect(JSON.stringify(calls)).not.toContain('4410')
+    expect(JSON.stringify(calls)).not.toContain('quince-4410')
     expect(manager.find(draft.key)?.saveBlocked).toBe(true)
     expect(manager.find(draft.key)?.error).toBe('Unlock your mail to save this draft.')
   })
@@ -1228,7 +1228,7 @@ describe('Sealed drafts', () => {
     const { manager, notices } = managerWith(client, () => ctx)
     const draft = manager.openNew()
     manager.update(draft.key, { to: [LENA], subject: 'Draft', html: '<p>kept 7120</p>' })
-    await manager.attach(draft.key, [new File(['kept file 3304'], 'k.txt', { type: 'text/plain' })])
+    await manager.attach(draft.key, [new File(['kept file quince-3304'], 'k.txt', { type: 'text/plain' })])
     await manager.flush(draft.key)
     manager.discard(draft.key)
     const opened = await openEncryptedMessage(ctx, armorFrom(uploads[0]), OWN, new Set([OWN]))
@@ -1254,9 +1254,9 @@ describe('Sealed drafts', () => {
     await manager.send(reopened.key)
     expect(notices.notice?.title).toBe('Accepted for sending.')
     const sent = uploads[uploads.length - 1]
-    expect(sent).not.toContain('3304')
+    expect(sent).not.toContain('quince-3304')
     const body = parseMime((await decryptBytes(armorFrom(sent), lena.privateKey)).data)
-    expect(new TextDecoder().decode(body.attachments[0].bytes)).toBe('kept file 3304')
+    expect(new TextDecoder().decode(body.attachments[0].bytes)).toBe('kept file quince-3304')
   })
 
   it('keeps attachments of a sealed draft local and uploads them only for a plaintext send', async () => {
@@ -1280,17 +1280,17 @@ describe('Sealed draft trust', () => {
     const upsertDraft = vi.fn()
     const { manager } = managerWith(client, () => ctx, { local: { upsertDraft, remove: vi.fn(), addSent: vi.fn() } })
     const draft = manager.openNew()
-    manager.update(draft.key, { to: [LENA], subject: 'Draft', html: '<p>local secret 5521</p>' })
-    await manager.attach(draft.key, [new File(['local file 7734'], 'l.txt', { type: 'text/plain' })])
+    manager.update(draft.key, { to: [LENA], subject: 'Draft', html: '<p>local secret quince-5521</p>' })
+    await manager.attach(draft.key, [new File(['local file quince-7734'], 'l.txt', { type: 'text/plain' })])
     await manager.flush(draft.key)
     const local = upsertDraft.mock.calls.at(-1)?.[0] as MailMessage
-    expect(JSON.stringify({ ...local, pgpArmor: '' })).not.toMatch(/5521|7734/)
+    expect(JSON.stringify({ ...local, pgpArmor: '' })).not.toMatch(/quince-5521|quince-7734/)
     expect(local.security).toEqual({ encrypted: true, decrypted: false, signed: false, verified: false })
     expect(local.attachments).toEqual([])
     const inner = parseMime((await decryptBytes(local.pgpArmor as string, own.privateKey, own.publicKey)).data)
-    expect(inner.html).toContain('5521')
+    expect(inner.html).toContain('quince-5521')
     expect(lockMessages([local])[0]).toEqual({ ...local, subject: '[...]', outerSubject: undefined })
-    expect(exportMessageToEml(local)).not.toMatch(/5521/)
+    expect(exportMessageToEml(local)).not.toMatch(/quince-5521/)
   })
 
   it('opens a sealed draft only when it is signed by the own key', async () => {
@@ -1323,14 +1323,14 @@ describe('Sealed draft trust', () => {
     const { manager } = managerWith(client, () => ctx)
     expect(manager.openNew().sealed).toBe(false)
     const sealed = manager.openNew({ sealed: true })
-    manager.update(sealed.key, { to: [LENA], subject: 'Draft', html: '<p>kept 9015</p>' })
+    manager.update(sealed.key, { to: [LENA], subject: 'Draft', html: '<p>kept quince-9015</p>' })
     await manager.flush(sealed.key)
     expect(uploads).toEqual([])
     expect(manager.find(sealed.key)?.saveBlocked).toBe(true)
     manager.afterUnlock()
     expect(manager.find(sealed.key)?.sealed).toBe(true)
     await manager.flush(sealed.key)
-    expect(uploads.join('')).not.toContain('9015')
+    expect(uploads.join('')).not.toContain('quince-9015')
   })
 })
 
@@ -1355,23 +1355,23 @@ describe('Drafts and sends with a locked or unusable key', () => {
     const ctx = await context({ key: expired })
     const { client, calls, uploads } = fakeEngine()
     const { manager } = managerWith(client, () => ctx)
-    const reply = manager.openReply(decrypted('enc-3', 'quoted secret 4471'), OWN)
+    const reply = manager.openReply(decrypted('enc-3', 'quoted secret quince-4471'), OWN)
     expect(reply.sealed).toBe(true)
     manager.update(reply.key, { html: '<p>answer</p>' })
     await manager.flush(reply.key)
-    expect(uploads.join('') + JSON.stringify(calls)).not.toContain('4471')
+    expect(uploads.join('') + JSON.stringify(calls)).not.toContain('quince-4471')
     expect(manager.find(reply.key)?.saveBlocked).toBe(true)
-    const forward = manager.openForward({ ...decrypted('enc-5', 'quoted secret 6642'), subject: 'Board plan 7720' }, OWN)
+    const forward = manager.openForward({ ...decrypted('enc-5', 'quoted secret quince-6642'), subject: 'Board plan quince-7720' }, OWN)
     expect(forward.sealed).toBe(true)
     manager.update(forward.key, { includeQuote: false, html: '<p>see below</p>' })
     await manager.flush(forward.key)
-    expect(uploads.join('') + JSON.stringify(calls)).not.toMatch(/7720|6642/)
+    expect(uploads.join('') + JSON.stringify(calls)).not.toMatch(/quince-7720|quince-6642/)
     expect(manager.find(forward.key)?.saveBlocked).toBe(true)
     const locked = managerWith(client, () => null).manager
-    const lockedReply = locked.openReply(decrypted('enc-4', 'quoted secret 5582'), OWN)
+    const lockedReply = locked.openReply(decrypted('enc-4', 'quoted secret quince-5582'), OWN)
     locked.update(lockedReply.key, { html: '<p>answer</p>' })
     await locked.flush(lockedReply.key)
-    expect(uploads.join('') + JSON.stringify(calls)).not.toContain('5582')
+    expect(uploads.join('') + JSON.stringify(calls)).not.toContain('quince-5582')
   })
 
   it('leaves the subject empty when the message it answers is still locked', () => {
@@ -1386,22 +1386,22 @@ describe('Drafts and sends with a locked or unusable key', () => {
     const { client, calls, uploads } = fakeEngine()
     const upsertDraft = vi.fn()
     const { manager } = managerWith(client, () => ctx, { local: { upsertDraft, remove: vi.fn(), addSent: vi.fn() } })
-    const source = { ...decrypted('enc-9', 'quoted secret 6631'), subject: 'Quarterly plan 6620' }
+    const source = { ...decrypted('enc-9', 'quoted secret 6631'), subject: 'Quarterly plan quince-6620' }
     const reply = manager.openReply(source, OWN)
-    expect(reply.subject).toBe('Re: Quarterly plan 6620')
+    expect(reply.subject).toBe('Re: Quarterly plan quince-6620')
     manager.update(reply.key, { includeQuote: false, html: '<p>answer</p>' })
     await manager.flush(reply.key)
     const forward = manager.openForward(source, OWN)
     manager.update(forward.key, { to: [LENA], includeQuote: false, html: '<p>see below</p>' })
     await manager.flush(forward.key)
     expect(uploads.length).toBeGreaterThan(1)
-    expect(uploads.join('\n') + JSON.stringify(calls)).not.toContain('6620')
+    expect(uploads.join('\n') + JSON.stringify(calls)).not.toContain('quince-6620')
     expect(uploads.every((raw) => raw.includes('Subject: [...]'))).toBe(true)
     const local = upsertDraft.mock.calls.at(-1)?.[0] as MailMessage
     expect(local.outerSubject).toBe('[...]')
     expect(lockMessages([local])[0].subject).toBe('[...]')
     const inner = parseSealedDraft((await decryptBytes(local.pgpArmor as string, own.privateKey, own.publicKey)).data)
-    expect(inner?.headers.subject).toBe('Fwd: Quarterly plan 6620')
+    expect(inner?.headers.subject).toBe('Fwd: Quarterly plan quince-6620')
   })
 
   it('asks before a sealed draft goes out in plaintext because the own key was locked', async () => {
@@ -1548,13 +1548,13 @@ describe('Drafts and sends with a locked or unusable key', () => {
     const addSent = vi.fn()
     const { manager } = managerWith(null, () => ctx, { local: { upsertDraft, remove: vi.fn(), addSent } })
     const draft = manager.openNew()
-    manager.update(draft.key, { to: [LENA], subject: 'Hi', html: '<p>preview secret 6203</p>' })
+    manager.update(draft.key, { to: [LENA], subject: 'Hi', html: '<p>preview secret quince-6203</p>' })
     await manager.flush(draft.key)
-    expect(JSON.stringify({ ...upsertDraft.mock.calls.at(-1)?.[0], pgpArmor: '' })).not.toContain('6203')
+    expect(JSON.stringify({ ...upsertDraft.mock.calls.at(-1)?.[0], pgpArmor: '' })).not.toContain('quince-6203')
     await settle(manager, draft.key)
     await manager.send(draft.key)
     const sent = addSent.mock.calls.at(-1)?.[0] as MailMessage
-    expect(JSON.stringify({ ...sent, pgpArmor: '' })).not.toContain('6203')
+    expect(JSON.stringify({ ...sent, pgpArmor: '' })).not.toContain('quince-6203')
     expect(sent.mailbox).toBe('sent')
     expect(await canDecrypt(`x\n${sent.pgpArmor}\n`, lena.privateKey)).toBe(true)
   })
@@ -1601,20 +1601,20 @@ describe('Replies that quote encrypted mail', () => {
       receivedAt: '2026-12-01T10:00:00Z',
       subject: 'Secret',
       preview: 'the secret',
-      textBody: 'the secret 4417',
+      textBody: 'the secret quince-4417',
       pgpBlobId: 'blob1',
       attachments: [{ name: 'encrypted.asc', size: 900, blobId: 'blob1' }],
       security: { encrypted: true, decrypted: true, signed: false, verified: false },
     } as MailMessage
-    const forward = manager.openForward(source, OWN, [{ name: 'plan.txt', type: 'text/plain', bytes: new TextEncoder().encode('plan 5150') }])
+    const forward = manager.openForward(source, OWN, [{ name: 'plan.txt', type: 'text/plain', bytes: new TextEncoder().encode('plan quince-5150') }])
     expect(forward.attachments.map((att) => [att.name, att.local, att.blobId])).toEqual([['plan.txt', true, undefined]])
     manager.update(forward.key, { to: ['nobody@example.test'] })
     await manager.flush(forward.key)
     const opened = await openEncryptedMessage(ctx, armorFrom(uploads[uploads.length - 1]), OWN, new Set([OWN]))
     const sealed = sealedDraftFrom(opened!)!
     expect(sealed.headers.quotesEncrypted).toBe(true)
-    expect(sealed.body.attachments.map((att) => [att.name, new TextDecoder().decode(att.bytes)])).toEqual([['plan.txt', 'plan 5150']])
-    expect(uploads.some((body) => body.includes('plan 5150') || body.includes('4417'))).toBe(false)
+    expect(sealed.body.attachments.map((att) => [att.name, new TextDecoder().decode(att.bytes)])).toEqual([['plan.txt', 'plan quince-5150']])
+    expect(uploads.some((body) => body.includes('plan quince-5150') || body.includes('quince-4417'))).toBe(false)
     await settle(manager, forward.key)
     await manager.send(forward.key)
     expect(manager.find(forward.key)?.prompt).toBe('plain-confirm')
@@ -1635,12 +1635,12 @@ describe('Replies that quote encrypted mail', () => {
       receivedAt: '2026-12-01T10:00:00Z',
       subject: 'Secret',
       preview: 'the secret',
-      textBody: 'the secret 4417',
+      textBody: 'the secret quince-4417',
       pgpBlobId: 'blob1',
       attachments: [{ name: 'encrypted.asc', size: 900, blobId: 'blob1' }],
       security: { encrypted: true, decrypted: true, signed: false, verified: false },
     } as MailMessage
-    const forward = manager.openForward(source, OWN, [{ name: 'plan.txt', type: 'text/plain', bytes: new TextEncoder().encode('plan 5150') }])
+    const forward = manager.openForward(source, OWN, [{ name: 'plan.txt', type: 'text/plain', bytes: new TextEncoder().encode('plan quince-5150') }])
     manager.update(forward.key, { to: ['nobody@example.test'], includeQuote: false })
     await manager.flush(forward.key)
     const opened = await openEncryptedMessage(ctx, armorFrom(uploads[uploads.length - 1]), OWN, new Set([OWN]))
@@ -1649,7 +1649,7 @@ describe('Replies that quote encrypted mail', () => {
     await manager.send(forward.key)
     expect(manager.find(forward.key)?.prompt).toBe('plain-confirm')
     expect(manager.find(forward.key)?.plainWarnings).toEqual([FILES_WARNING])
-    expect(uploads.some((body) => body.includes('plan 5150') || body.includes('4417'))).toBe(false)
+    expect(uploads.some((body) => body.includes('plan quince-5150') || body.includes('quince-4417'))).toBe(false)
     expect(methodNames(calls)).not.toContain('EmailSubmission/set')
   })
 
@@ -1666,7 +1666,7 @@ describe('Replies that quote encrypted mail', () => {
       receivedAt: '2026-12-01T10:00:00Z',
       subject: 'Secret',
       preview: 'the secret',
-      textBody: 'the secret 6620',
+      textBody: 'the secret quince-6620',
       pgpBlobId: 'blob1',
       messageId: ['orig@example.test'],
       security: { encrypted: true, decrypted: true, signed: false, verified: false },
@@ -1683,7 +1683,7 @@ describe('Replies that quote encrypted mail', () => {
     expect(manager.openSealed({ ...source, id: 'em-d0', mailbox: 'drafts' }, sealed).key).toBe(reopened.key)
     expect(other.state).toBe('minimised')
     expect(reopened.state).toBe('open')
-    expect(reopened.html).toContain('6620')
+    expect(reopened.html).toContain('quince-6620')
     await settle(manager, reopened.key)
     await manager.send(reopened.key)
     expect(manager.find(reopened.key)?.prompt).toBe('plain-confirm')
@@ -2099,17 +2099,17 @@ describe('Export of encrypted mail', () => {
       to: [{ name: 'Mira', email: OWN }],
       receivedAt: '2026-12-07T10:00:00Z',
       subject: 'Codes',
-      preview: 'decrypted 5150',
-      textBody: 'decrypted 5150',
+      preview: 'decrypted quince-5150',
+      textBody: 'decrypted quince-5150',
       pgpBlobId: 'blob9',
       security: { encrypted: true, decrypted: true, signed: true, verified: true },
     } as MailMessage
     const armored = '-----BEGIN PGP MESSAGE-----\n\nwcBMA\n-----END PGP MESSAGE-----'
     const eml = exportMessageToEml(opened, new Map([['enc-2', armored]]))
     expect(eml).toContain('-----BEGIN PGP MESSAGE-----')
-    expect(eml).not.toContain('5150')
-    expect(exportMessageToEml(opened)).not.toContain('5150')
-    expect(exportMessagesToMbox([opened])).not.toContain('5150')
+    expect(eml).not.toContain('quince-5150')
+    expect(exportMessageToEml(opened)).not.toContain('quince-5150')
+    expect(exportMessagesToMbox([opened])).not.toContain('quince-5150')
   })
 
   it('downloads the ciphertext of blob-backed messages and names each one that could not be downloaded', async () => {
