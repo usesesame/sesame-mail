@@ -1,18 +1,16 @@
 <script lang="ts">
-  import type { Snippet } from 'svelte'
   import { slip } from '../motion'
-  import ActionMenu, { type ActionIcon, type MenuAction } from './ActionMenu.svelte'
+  import ActionMenu, { type MenuAction } from './ActionMenu.svelte'
+  import MailIcon from './MailIcon.svelte'
 
   const {
     count,
     actions,
     more,
-    icon,
   }: {
     count: number
     actions: Array<MenuAction & { title: string }>
     more: MenuAction[]
-    icon: Snippet<[ActionIcon]>
   } = $props()
 </script>
 
@@ -21,9 +19,9 @@
   <div class="bulk-actions">
     {#each actions as action, index (index)}
       <button type="button" class="icon-button" title={action.title} aria-label={action.label} onclick={action.run}>
-        {@render icon(action.icon)}
+        <MailIcon id={action.icon} />
       </button>
     {/each}
-    <ActionMenu label="More for selected" items={more} {icon} up />
+    <ActionMenu label="More for selected" items={more} up />
   </div>
 </div>

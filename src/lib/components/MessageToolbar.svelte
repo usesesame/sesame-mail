@@ -1,6 +1,6 @@
 <script lang="ts">
-  import type { Snippet } from 'svelte'
-  import ActionMenu, { type ActionIcon, type MenuAction } from './ActionMenu.svelte'
+  import ActionMenu, { type MenuAction } from './ActionMenu.svelte'
+  import MailIcon from './MailIcon.svelte'
 
   interface Props {
     messageId: string
@@ -8,7 +8,6 @@
     inTrash: boolean
     backLabel: string
     more: MenuAction[]
-    icon: Snippet<[ActionIcon]>
     onback: () => void
     onreply: () => void
     onreplyall: () => void
@@ -18,7 +17,7 @@
     onstar: () => void
   }
 
-  const { messageId, starred, inTrash, backLabel, more, icon, onback, onreply, onreplyall, onforward, onarchive, onremove, onstar }: Props = $props()
+  const { messageId, starred, inTrash, backLabel, more, onback, onreply, onreplyall, onforward, onarchive, onremove, onstar }: Props = $props()
 </script>
 
 <div class="reading-head">
@@ -36,13 +35,13 @@
       <span>Reply</span>
     </button>
     <button type="button" class="icon-button" title="Reply all" aria-label="Reply all" onclick={onreplyall}>
-      {@render icon('replyAll')}
+      <MailIcon id="replyAll" />
     </button>
     <button type="button" class="icon-button" title="Forward" aria-label="Forward" onclick={onforward}>
-      {@render icon('forward')}
+      <MailIcon id="forward" />
     </button>
     <button type="button" class="icon-button archive-action" title="Archive" aria-label="Archive" onclick={onarchive}>
-      {@render icon('archive')}
+      <MailIcon id="archive" />
     </button>
     <button
       type="button"
@@ -51,7 +50,7 @@
       aria-label={inTrash ? 'Delete forever' : 'Move to trash'}
       onclick={onremove}
     >
-      {@render icon('trash')}
+      <MailIcon id="trash" />
     </button>
     <button
       type="button"
@@ -62,8 +61,8 @@
       aria-pressed={starred}
       onclick={onstar}
     >
-      {@render icon(starred ? 'starred' : 'star')}
+      <MailIcon id={starred ? 'starred' : 'star'} />
     </button>
-    <ActionMenu label="More actions" items={more} {icon} closeOn={messageId} />
+    <ActionMenu label="More actions" items={more} closeOn={messageId} />
   </div>
 </div>

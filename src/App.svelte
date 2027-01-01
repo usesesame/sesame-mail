@@ -2,9 +2,11 @@
   import type * as OpenPGP from 'openpgp'
   import { onMount, tick, untrack } from 'svelte'
   import AccountMenu from './lib/components/AccountMenu.svelte'
-  import type { ActionIcon, MenuAction } from './lib/components/ActionMenu.svelte'
+  import type { MenuAction } from './lib/components/ActionMenu.svelte'
   import ComposeDock from './lib/components/ComposeDock.svelte'
   import MailDialogView from './lib/components/MailDialogView.svelte'
+  import MailIcon, { type ActionIcon } from './lib/components/MailIcon.svelte'
+  import MailSidebar from './lib/components/MailSidebar.svelte'
   import MessageList from './lib/components/MessageList.svelte'
   import Composer from './lib/components/Composer.svelte'
   import MessageContent from './lib/components/MessageContent.svelte'
@@ -33,9 +35,9 @@
   import { focusAfterRender } from './lib/focus'
   import { NoticeCenter } from './lib/notices.svelte'
   import { slidingSelection } from './lib/slidingSelection'
-  import { settleOn, turning, unfold } from './lib/motion'
+  import { settleOn, turning } from './lib/motion'
   import { AccountApiError, MailAccountApi, type ServerMailPreferences } from './lib/accountApi'
-  import { buildAccountLinks, formatBytes, formatStorage } from './lib/accountLinks'
+  import { buildAccountLinks, formatStorage } from './lib/accountLinks'
   import {
     DEMO_ACCOUNT_ADDRESS,
     DEMO_MAILBOXES,
@@ -108,14 +110,13 @@
   import { MailNotifier, browserNotifyDeps } from './lib/notify'
   import { conversationRows, hasFiles, isTypingTarget, passesFilter, rangeIds, replyAllRecipients, shortcutFor, snoozeLabel, wakeTime, type ConversationRow, type MailFilter, type Shortcut } from './lib/organise'
   import type {
-    FolderRole,
     MailCustomDomain,
     MailFolder,
     MailMessage,
+    NavView,
+    SmartView,
   } from './lib/types'
 
-  type SmartView = 'people' | 'codes' | 'newsletters' | 'packages' | 'receipts' | 'alias'
-  type NavView = 'folder' | SmartView | 'scheduled' | 'settings'
   type ListRow = { id: string; row: ConversationRow }
   type SettingsSection = 'general' | 'compose' | 'rules' | 'addresses' | 'encryption' | 'apps' | 'storage' | 'export' | 'account'
 
@@ -245,7 +246,7 @@
   let imagesShownFor = $state.raw<ReadonlySet<string>>(new Set())
   let viewHeadingEl = $state<HTMLHeadingElement | null>(null)
   let navToggleEl = $state<HTMLButtonElement | null>(null)
-  let sidebarEl = $state<HTMLElement | null>(null)
+  let sidebar = $state<{ focusFirst: () => void }>()
   let listDragging = $state(false)
   let openTabs: OpenTabs | null = null
   let liveTokens: LiveTokens | null = null
@@ -582,7 +583,7 @@
   async function openNav(): Promise<void> {
     navOpen = true
     await tick()
-    sidebarEl?.querySelector<HTMLElement>('.nav-item')?.focus()
+    sidebar?.focusFirst()
   }
 
   function closeNav(): void {
@@ -825,7 +826,6 @@
     return activeView === 'folder' && !searching && !workspace.folderComplete(currentFolderId)
   })
 
-  const storageRatio = $derived(quotaBytes > 0 ? Math.min(1, usedBytes / quotaBytes) : 0)
 
   function singleRow(message: MailMessage): ConversationRow {
     return {
@@ -2150,42 +2150,6 @@
     </div>
   </main>
 {:else}
-  {#snippet folderIconPaths(id: Exclude<FolderRole, 'folder'>)}
-      {#if id === 'inbox'}
-        <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
-        <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
-      {:else if id === 'sent'}
-        <line x1="22" y1="2" x2="11" y2="13" />
-        <polygon points="22 2 15 22 11 13 2 9 22 2" />
-      {:else if id === 'drafts'}
-        <path d="M12 20h9" />
-        <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
-      {:else if id === 'archive'}
-        <rect width="20" height="5" x="2" y="3" rx="1" />
-        <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" />
-        <path d="M10 12h4" />
-      {:else if id === 'junk'}
-        <path d="M12 3 3 7v5c0 5 4 8 9 9 5-1 9-4 9-9V7Z" />
-        <path d="M12 8v5" />
-        <path d="M12 16h.01" />
-      {:else if id === 'snoozed'}
-        <circle cx="12" cy="13" r="8" />
-        <path d="M12 9v4l2 2" />
-        <path d="M5 3 2 6" />
-        <path d="m22 6-3-3" />
-      {:else}
-        <path d="M3 6h18" />
-        <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
-        <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
-      {/if}
-  {/snippet}
-
-  {#snippet folderIcon(id: Exclude<FolderRole, 'folder'>)}
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      {@render folderIconPaths(id)}
-    </svg>
-  {/snippet}
-
   {#snippet accountMenu(compact: boolean, placement: 'up' | 'down')}
     <AccountMenu
       name={sender.name}
@@ -2205,92 +2169,8 @@
 
   {#snippet refreshButton()}
     <button type="button" class="icon-button refresh-button" class:busy={refreshing} title="Refresh" aria-label="Refresh" aria-busy={refreshing} onclick={() => void refreshByHand()}>
-      <span class="refresh-icon" use:turning={refreshing}>{@render actionIcon('refresh')}</span>
+      <span class="refresh-icon" use:turning={refreshing}><MailIcon id="refresh" /></span>
     </button>
-  {/snippet}
-
-  {#snippet actionIcon(id: ActionIcon)}
-    <svg viewBox="0 0 24 24" fill={id === 'starred' ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      {#if id === 'archive' || id === 'trash' || id === 'inbox'}
-        {@render folderIconPaths(id)}
-      {:else if id === 'read'}
-        <path d="M21.2 8.4c.5.38.8.97.8 1.6v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V10a2 2 0 0 1 .8-1.6l8-6a2 2 0 0 1 2.4 0Z" />
-        <path d="m22 10-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 10" />
-      {:else if id === 'unread'}
-        <rect width="20" height="16" x="2" y="4" rx="2" />
-        <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
-      {:else if id === 'star' || id === 'starred'}
-        <path d="m12 2 3.1 6.3 6.9 1-5 4.9 1.2 6.8-6.2-3.2-6.2 3.2L7 14.2 2 9.3l6.9-1Z" />
-      {:else if id === 'move'}
-        <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
-        <path d="M12 10v6" />
-        <path d="m15 13-3 3-3-3" />
-      {:else if id === 'spam'}
-        {@render folderIconPaths('junk')}
-      {:else if id === 'snooze'}
-        {@render folderIconPaths('snoozed')}
-      {:else if id === 'block'}
-        <circle cx="12" cy="12" r="9" />
-        <path d="m5.6 5.6 12.8 12.8" />
-      {:else if id === 'attach'}
-        <path d="m21 11.5-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6l8-7.9" />
-      {:else if id === 'select'}
-        <circle cx="12" cy="12" r="8.2" />
-        <path d="m8.6 12.2 2.4 2.4 4.5-5" />
-      {:else if id === 'export'}
-        <path d="M12 3v12" />
-        <path d="m7 10 5 5 5-5" />
-        <path d="M5 21h14" />
-      {:else if id === 'refresh'}
-        <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8.25" />
-        <path d="M21 3v5.25h-5.25" />
-      {:else if id === 'close'}
-        <path d="M18 6 6 18" />
-        <path d="m6 6 12 12" />
-      {:else if id === 'replyAll'}
-        <polyline points="7 17 2 12 7 7" />
-        <polyline points="12 17 7 12 12 7" />
-        <path d="M22 18v-2a4 4 0 0 0-4-4H7" />
-      {:else if id === 'forward'}
-        <polyline points="15 17 20 12 15 7" />
-        <path d="M4 18v-2a4 4 0 0 1 4-4h12" />
-      {:else}
-        <circle cx="12" cy="5" r="1" />
-        <circle cx="12" cy="12" r="1" />
-        <circle cx="12" cy="19" r="1" />
-      {/if}
-    </svg>
-  {/snippet}
-
-  {#snippet viewIcon(id: SmartView)}
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      {#if id === 'people'}
-        <circle cx="12" cy="8" r="4" />
-        <path d="M4 21a8 8 0 0 1 16 0" />
-      {:else if id === 'codes'}
-        <circle cx="8" cy="15" r="4" />
-        <path d="m10.8 12.2 8.7-8.7" />
-        <path d="m17 6 3 3" />
-        <path d="m14.5 8.5 2 2" />
-      {:else if id === 'newsletters'}
-        <path d="M4 5h13v14a2 2 0 0 0 2 2H6a2 2 0 0 1-2-2Z" />
-        <path d="M17 9h3v10a2 2 0 0 1-2 2" />
-        <path d="M8 9h5" />
-        <path d="M8 13h5" />
-        <path d="M8 17h3" />
-      {:else if id === 'packages'}
-        <path d="M21 8 12 3 3 8v8l9 5 9-5Z" />
-        <path d="m3 8 9 5 9-5" />
-        <path d="M12 13v8" />
-      {:else if id === 'receipts'}
-        <path d="M5 3v18l2.5-1.5L10 21l2-1.5 2 1.5 2.5-1.5L19 21V3l-2.5 1.5L14 3l-2 1.5L10 3 7.5 4.5Z" />
-        <path d="M9 9h6" />
-        <path d="M9 13h6" />
-      {:else}
-        <circle cx="12" cy="12" r="4" />
-        <path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" />
-      {/if}
-    </svg>
   {/snippet}
 
   <div class="app-shell" class:nav-open={navOpen} class:rail={preferences.sidebarCollapsed}>
@@ -2321,187 +2201,39 @@
       <button type="button" class="nav-scrim" tabindex="-1" aria-label="Close folders" onclick={closeNav}></button>
     {/if}
 
-    <aside class="sidebar" id="mail-sidebar" bind:this={sidebarEl}>
-      <div class="brand">
-        <SesameMailMark size={24} />
-        <span class="brand-wordmark">Sesame Mail</span>
-        <button
-          type="button"
-          class="icon-button rail-toggle"
-          aria-label={preferences.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-          aria-pressed={preferences.sidebarCollapsed}
-          title={preferences.sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-          onclick={toggleSidebar}
-        >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect width="18" height="18" x="3" y="3" rx="2" />
-            <path d="M9 3v18" />
-          </svg>
-        </button>
-      </div>
-
-      <button type="button" class="primary-button sidebar-compose" title="Compose" onclick={openCompose}>
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 20h9" />
-          <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
-        </svg>
-        <span class="nav-label">Compose</span>
-      </button>
-
-      <nav class="sidebar-nav" aria-label="Mail folders" use:slidingSelection>
-        <div class="nav-group">
-          {#each folders.filter((folder) => folder.role !== 'folder') as folder (folder.id)}
-            {@const count = folderCount(folder)}
-            <button
-              type="button"
-              class="nav-item"
-              class:active={activeView === 'folder' && currentFolderId === folder.id}
-              aria-current={activeView === 'folder' && currentFolderId === folder.id ? 'page' : undefined}
-              title={folderLabel(folder)}
-              onclick={() => openMailFolder(folder.id)}
-            >
-              {#if folder.role !== 'folder'}{@render folderIcon(folder.role)}{/if}
-              <span class="nav-label">{folderLabel(folder)}</span>
-              {#if count}
-                <span class="nav-count" class:strong={count.strong} aria-label={count.label}>{count.value}</span>
-              {/if}
-            </button>
-          {/each}
-          {#if scheduled.length > 0 || activeView === 'scheduled'}
-            <button
-              type="button"
-              class="nav-item"
-              class:active={activeView === 'scheduled'}
-              aria-current={activeView === 'scheduled' ? 'page' : undefined}
-              title="Scheduled"
-              onclick={() => {
-                openFolder('scheduled')
-                void loadScheduled()
-              }}
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="9" />
-                <path d="M12 7v5l3 2" />
-              </svg>
-              <span class="nav-label">Scheduled</span>
-              {#if scheduled.length > 0}<span class="nav-count" aria-label={`${scheduled.length} scheduled`}>{scheduled.length}</span>{/if}
-            </button>
-          {/if}
-        </div>
-
-        {#if folders.some((folder) => folder.role === 'folder') || (folders.length > 0 && !preferences.sidebarCollapsed)}
-          <div class="nav-group">
-            <div class="nav-heading-row">
-              <h2 class="nav-heading">Folders</h2>
-              <button type="button" class="nav-add" title="New folder" aria-label="New folder" onclick={() => dialogs.askFolder('create')}>
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M12 5v14" />
-                  <path d="M5 12h14" />
-                </svg>
-              </button>
-            </div>
-            {#each folders.filter((folder) => folder.role === 'folder') as folder (folder.id)}
-              {@const count = folderCount(folder)}
-              <button
-                type="button"
-                class="nav-item nav-folder"
-                class:active={activeView === 'folder' && currentFolderId === folder.id}
-                aria-current={activeView === 'folder' && currentFolderId === folder.id ? 'page' : undefined}
-                title={folder.name}
-                style={`--folder-depth: ${folder.depth}`}
-                onclick={() => openMailFolder(folder.id)}
-              >
-                <span class="nav-initial" aria-hidden="true">{folder.name.slice(0, 1).toUpperCase()}</span>
-                <span class="nav-label">{folder.name}</span>
-                {#if count}
-                  <span class="nav-count" aria-label={count.label}>{count.value}</span>
-                {/if}
-              </button>
-            {/each}
-          </div>
-        {/if}
-
-        <div class="nav-group">
-          <h2 class="nav-heading">Views</h2>
-          {#each [['people', 'People', 0], ['codes', 'Codes', viewCounts.codes], ['newsletters', 'Newsletters', 0], ['packages', 'Packages', viewCounts.packages], ['receipts', 'Receipts', viewCounts.receipts]] as const as [id, label, count] (id)}
-            <button
-              type="button"
-              class="nav-item"
-              class:active={activeView === id}
-              aria-current={activeView === id ? 'page' : undefined}
-              title={label}
-              onclick={() => openFolder(id)}
-            >
-              {@render viewIcon(id)}
-              <span class="nav-label">{label}</span>
-              {#if count > 0}<span class="nav-count">{count}</span>{/if}
-            </button>
-          {/each}
-          {#if aliasesWithMail.length > 0}
-            <button
-              type="button"
-              class="nav-item"
-              class:active={activeView === 'alias' && !aliasesOpen}
-              aria-expanded={aliasesOpen}
-              aria-controls="alias-views"
-              title="By alias"
-              onclick={() => {
-                if (preferences.sidebarCollapsed) toggleSidebar()
-                aliasesOpen = !aliasesOpen
-              }}
-            >
-              {@render viewIcon('alias')}
-              <span class="nav-label">By alias</span>
-              <svg class="nav-chevron" class:open={aliasesOpen} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6" /></svg>
-            </button>
-            {#if aliasesOpen}
-              <div class="nav-sub" id="alias-views" transition:unfold>
-                {#each aliasesWithMail as alias (alias.id)}
-                  <button
-                    type="button"
-                    class="nav-item nav-sub-item"
-                    class:active={activeView === 'alias' && activeAliasId === alias.id}
-                    aria-current={activeView === 'alias' && activeAliasId === alias.id ? 'page' : undefined}
-                    title={alias.address}
-                    onclick={() => openFolder('alias', alias.id)}
-                  >
-                    <span class="nav-label">{alias.note || alias.address.split('@')[0]}</span>
-                    <span class="nav-count">{aliasCounts[alias.id]}</span>
-                  </button>
-                {/each}
-              </div>
-            {/if}
-          {/if}
-        </div>
-      </nav>
-
-      <div class="sidebar-bottom">
-        {#if quotaBytes > 0}
-          <button
-            type="button"
-            class="storage-meter"
-            class:warn={storageRatio >= 0.8 && storageRatio < 0.95}
-            class:full={storageRatio >= 0.95}
-            title={storageText}
-            onclick={() => openSettings('storage')}
-          >
-            <span class="storage-meter-text">
-              <span class="nav-label">Storage</span>
-              <span class="storage-meter-value">{formatBytes(usedBytes)} of {formatBytes(quotaBytes)}</span>
-            </span>
-            <span class="storage-meter-track" aria-hidden="true">
-              <span style={`width: ${Math.max(2, storageRatio * 100)}%`}></span>
-            </span>
-          </button>
-        {/if}
-        {#if isDemoMode}
-          <p class="sidebar-status">This preview uses sample mail.</p>
-        {/if}
-        <div class="sidebar-account">
-          {@render accountMenu(preferences.sidebarCollapsed, 'up')}
-        </div>
-      </div>
-    </aside>
+    <MailSidebar
+      bind:this={sidebar}
+      {folders}
+      view={activeView}
+      folderId={currentFolderId}
+      aliasId={activeAliasId}
+      aliases={aliasesWithMail}
+      {aliasesOpen}
+      {aliasCounts}
+      {viewCounts}
+      {folderCount}
+      scheduledCount={scheduled.length}
+      {usedBytes}
+      {quotaBytes}
+      demo={isDemoMode}
+      collapsed={preferences.sidebarCollapsed}
+      oncollapse={toggleSidebar}
+      oncompose={openCompose}
+      onfolder={(id) => void openMailFolder(id)}
+      onview={openFolder}
+      onaliases={() => {
+        if (preferences.sidebarCollapsed) toggleSidebar()
+        aliasesOpen = !aliasesOpen
+      }}
+      onscheduled={() => {
+        openFolder('scheduled')
+        void loadScheduled()
+      }}
+      onnewfolder={() => dialogs.askFolder('create')}
+      onstorage={() => openSettings('storage')}
+    >
+      {@render accountMenu(preferences.sidebarCollapsed, 'up')}
+    </MailSidebar>
 
     <main class="workspace" class:split={isMailView(activeView)} style={`--list-width: ${preferences.listWidth}px`} inert={navOpen}>
       <header class="view-header" class:narrow={activeView === 'settings'}>
@@ -2525,7 +2257,7 @@
               />
               {#if searchQuery}
                 <button type="button" class="icon-button" aria-label="Clear search" onclick={clearSearch}>
-                  {@render actionIcon('close')}
+                  <MailIcon id="close" />
                 </button>
               {:else}
                 <kbd aria-hidden="true">/</kbd>
@@ -2575,7 +2307,7 @@
                     Select all
                   </label>
                 {:else}
-                  <Select label="Filter mail" kind="filter" options={filterOptions} value={mailFilter} onpick={chooseFilter} icon={actionIcon} />
+                  <Select label="Filter mail" kind="filter" options={filterOptions} value={mailFilter} onpick={chooseFilter} />
                 {/if}
                 <button
                   type="button"
@@ -2585,7 +2317,7 @@
                   title={selecting ? undefined : 'Select messages'}
                   onclick={() => (selecting ? clearChecks() : (selectMode = true))}
                 >
-                  {#if selecting}<span>Done</span>{:else}{@render actionIcon('select')}{/if}
+                  {#if selecting}<span>Done</span>{:else}<MailIcon id="select" />{/if}
                 </button>
               </div>
             {/if}
@@ -2594,7 +2326,7 @@
             {/if}
 
             {#if pickedRows.length > 0}
-              <SelectionBar count={pickedRows.length} actions={checkedActions()} more={moreCheckedActions()} icon={actionIcon} />
+              <SelectionBar count={pickedRows.length} actions={checkedActions()} more={moreCheckedActions()} />
             {/if}
 
             {#key `${activeView}:${currentFolderId}:${activeAliasId}:${mailFilter}`}
@@ -2644,7 +2376,7 @@
                         <span class="thread-count" aria-label={`${item.row.count} messages`}>{item.row.count}</span>
                       {/if}
                       {#if item.row.flagged}
-                        <span class="row-star" aria-label="Starred">{@render actionIcon('starred')}</span>
+                        <span class="row-star" aria-label="Starred"><MailIcon id="starred" /></span>
                       {/if}
                       {#if item.row.unread > 0}
                         <span class="unread-dot" role="img" aria-label="Unread"></span>
@@ -2690,7 +2422,6 @@
                 inTrash={inTrashScope(openIds('folder'))}
                 backLabel={searching ? 'Back to search' : `Back to ${viewTitle(activeView)}`}
                 more={openMessageActions(selectedMessage)}
-                icon={actionIcon}
                 onback={closeMessage}
                 onreply={() => void replyTo(selectedMessage)}
                 onreplyall={() => replyAllTo(selectedMessage)}

@@ -1,21 +1,19 @@
 <script lang="ts" generics="Value extends string">
-  import { tick, type Snippet } from 'svelte'
+  import { tick } from 'svelte'
   import { handleMenuItemKeydown, handleMenuTriggerKeydown, menuItemsIn } from '../menuKeys'
-  import type { ActionIcon } from './ActionMenu.svelte'
+  import MailIcon, { type ActionIcon } from './MailIcon.svelte'
 
   const {
     label,
     options,
     value,
     onpick,
-    icon,
     kind = 'field',
   }: {
     label: string
     options: ReadonlyArray<{ value: Value; label: string; icon?: ActionIcon; count?: string }>
     value: Value
     onpick: (value: Value) => void
-    icon?: Snippet<[ActionIcon]>
     kind?: 'field' | 'filter'
   } = $props()
 
@@ -86,7 +84,7 @@
           onclick={() => pick(option.value)}
           onkeydown={(event) => handleMenuItemKeydown(event, container, close)}
         >
-          {#if icon && option.icon}{@render icon(option.icon)}{/if}
+          {#if option.icon}<MailIcon id={option.icon} />{/if}
           <span>{option.label}</span>
           {#if option.count}<small class="menu-count">{option.count}</small>{/if}
           {#if option.value === value}
