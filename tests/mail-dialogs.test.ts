@@ -5,6 +5,7 @@ import type { DraftManager } from '../src/lib/drafts.svelte'
 import type { JmapClient } from '../src/lib/jmap'
 import { MailDialogs } from '../src/lib/mailDialogs.svelte'
 import { NoticeCenter } from '../src/lib/notices.svelte'
+import { blockedNotice } from '../src/lib/serverSettings'
 import { SessionGuard } from '../src/lib/sessionGuard'
 import type { MailFolder, MailMessage } from '../src/lib/types'
 
@@ -24,6 +25,7 @@ function setUp() {
     destroyForever: later({ destroyed: ['m-1'], failed: [] }),
     snooze: later(moved),
     createFolder: later('f-2'),
+    renameFolder: later(undefined),
     deleteFolder: later(undefined),
     folderDeletePlan: () => ({ subfolders: false, messages: 0 }),
   }
@@ -44,28 +46,30 @@ function setUp() {
 
 type Parts = ReturnType<typeof setUp>
 
-const requests: Array<[string, (parts: Parts) => Promise<void>]> = [
-  ['deleting forever', ({ dialogs }) => { dialogs.askDeleteForever(['m-1']); return dialogs.deleteForever() }],
-  ['snoozing', ({ dialogs }) => { dialogs.askSnooze(['m-1'], 'inbox'); return dialogs.snoozeUntil(new Date('2026-12-09T08:00:00Z')) }],
-  ['making a folder', ({ dialogs }) => { dialogs.askFolder('create'); return dialogs.saveFolder() }],
-  ['deleting a folder', ({ dialogs }) => { dialogs.askDeleteFolder(folder); return dialogs.deleteFolder() }],
-  ['unsubscribing', ({ dialogs }) => { dialogs.askUnsubscribe(message, { oneClick: 'https://pine-cinema.test/leave', page: null, mailto: null }); return dialogs.unsubscribe() }],
+const requests: Array<[string, (parts: Parts) => Promise<void>, string[]]> = [
+  ['deleting forever', ({ dialogs }) => { dialogs.askDeleteForever(['m-1']); return dialogs.deleteForever() }, ['deleted', 'Deleted forever.']],
+  ['snoozing', ({ dialogs }) => { dialogs.askSnooze(['m-1'], 'inbox'); return dialogs.snoozeUntil(new Date('2026-12-09T08:00:00Z')) }, ['snoozed']],
+  ['making a folder', ({ dialogs }) => { dialogs.askFolder('create'); return dialogs.saveFolder() }, ['folderCreated']],
+  ['renaming a folder', ({ dialogs }) => { dialogs.askFolder('rename', folder); return dialogs.saveFolder() }, []],
+  ['deleting a folder', ({ dialogs }) => { dialogs.askDeleteFolder(folder); return dialogs.deleteFolder() }, ['folderDeleted', 'Folder deleted.']],
+  ['unsubscribing', ({ dialogs }) => { dialogs.askUnsubscribe(message, { oneClick: 'https://pine-cinema.test/leave', page: null, mailto: null }); return dialogs.unsubscribe() }, ['Unsubscribe request sent.']],
   ['blocking', ({ dialogs }) => {
     dialogs.askBlock(message, ['m-1'])
     if (dialogs.shown?.kind === 'block') dialogs.shown.checked = true
     return dialogs.block()
-  }],
+  }, ['reportSpam', blockedNotice('news@pine-cinema.test')]],
 ]
 
 describe('the small windows in Mail', () => {
-  it.each(requests)('closes and carries on after %s', async (_, ask) => {
+  it.each(requests)('closes and carries on after %s', async (_, ask, expected) => {
     const parts = setUp()
     const done = ask(parts)
     expect(parts.dialogs.shown).not.toBeNull()
     parts.answer()
     await done
     expect(parts.dialogs.shown).toBeNull()
-    expect(parts.show.mock.calls.length + Object.values(parts.after).filter((next) => next.mock.calls.length).length).toBeGreaterThan(0)
+    const ran = Object.entries(parts.after).filter(([, next]) => next.mock.calls.length).map(([name]) => name)
+    expect([...ran, ...parts.show.mock.calls.map(([text]) => text)]).toEqual(expected)
   })
 
   it.each(requests)('changes nothing when the answer to %s comes after sign out', async (_, ask) => {
