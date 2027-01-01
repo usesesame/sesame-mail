@@ -369,6 +369,24 @@ describe('mail app settings', () => {
     expect(screen.queryByText('Light', { selector: '.view-header *' })).toBeNull()
   })
 
+  it('collapses the sidebar, remembers that, and opens it again for the alias list', async () => {
+    render(App)
+    await fireEvent.click(screen.getByRole('button', { name: 'Collapse sidebar' }))
+    expect(document.querySelector('.app-shell')!.classList).toContain('rail')
+    cleanup()
+    render(App)
+    expect(screen.getByRole('button', { name: 'Expand sidebar' })).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: 'By alias' }))
+    expect(screen.getByRole('button', { name: 'Collapse sidebar' })).toBeTruthy()
+    expect(document.getElementById('alias-views')).toBeTruthy()
+  })
+
+  it('opens Storage from the sidebar', async () => {
+    render(App)
+    await fireEvent.click(screen.getByTitle('2.1 GB of 15 GB used'))
+    expect(screen.getByRole('heading', { level: 2, name: 'Storage' })).toBeTruthy()
+  })
+
   it('applies and remembers the theme chosen in Settings', async () => {
     render(App)
     await openSettings()

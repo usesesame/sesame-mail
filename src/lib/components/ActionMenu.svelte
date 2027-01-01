@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  export type ActionIcon = 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'starred' | 'move' | 'spam' | 'inbox' | 'snooze' | 'close' | 'replyAll' | 'forward' | 'more' | 'refresh' | 'block' | 'export' | 'attach' | 'select'
+  import type { ActionIcon } from './MailIcon.svelte'
 
   export interface MenuAction {
     label: string
@@ -9,20 +9,19 @@
 </script>
 
 <script lang="ts">
-  import { tick, type Snippet } from 'svelte'
+  import { tick } from 'svelte'
   import { handleMenuItemKeydown, handleMenuTriggerKeydown, menuItemsIn } from '../menuKeys'
   import { appear, vanish } from '../motion'
+  import MailIcon from './MailIcon.svelte'
 
   const {
     label,
     items,
-    icon,
     up = false,
     closeOn = '',
   }: {
     label: string
     items: MenuAction[]
-    icon: Snippet<[ActionIcon]>
     up?: boolean
     closeOn?: string
   } = $props()
@@ -87,7 +86,7 @@
     onclick={() => (open = !open)}
     onkeydown={triggerKeydown}
   >
-    {@render icon('more')}
+    <MailIcon id="more" />
   </button>
   {#if open}
     <div class="menu-list" role="menu" aria-label={label} in:appear={{ y: up ? 4 : -4 }} out:vanish={{ y: up ? 4 : -4 }}>
@@ -99,7 +98,7 @@
           onclick={() => choose(action)}
           onkeydown={(event) => handleMenuItemKeydown(event, container, close)}
         >
-          {@render icon(action.icon)}
+          <MailIcon id={action.icon} />
           <span>{action.label}</span>
         </button>
       {/each}

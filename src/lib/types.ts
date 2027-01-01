@@ -8,6 +8,10 @@ export type SystemRole = MailboxRole | 'junk' | 'snoozed'
 
 export type FolderRole = SystemRole | 'folder'
 
+export type SmartView = 'people' | 'codes' | 'newsletters' | 'packages' | 'receipts' | 'alias'
+
+export type NavView = 'folder' | SmartView | 'scheduled' | 'settings'
+
 export interface MailFolder {
   id: string
   name: string

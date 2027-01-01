@@ -68,7 +68,7 @@ describe('the small windows in Mail', () => {
     parts.answer()
     await done
     expect(parts.dialogs.shown).toBeNull()
-    const ran = Object.entries(parts.after).filter(([, next]) => next.mock.calls.length).map(([name]) => name)
+    const ran = Object.entries(parts.after).flatMap(([name, next]) => next.mock.calls.map(() => name))
     expect([...ran, ...parts.show.mock.calls.map(([text]) => text)]).toEqual(expected)
   })
 
