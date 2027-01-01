@@ -559,6 +559,7 @@ describe('mail filter', () => {
     await fireEvent.click(row('seen')!)
     await fireEvent.click(within(pane()).getByRole('button', { name: 'Move to trash' }))
     await waitFor(() => expect(boxesOf('seen')).toEqual(['mb-trash']))
+    await waitFor(() => expect(document.activeElement === row('new1')).toBe(true))
     await filterBy(/Unread/)
     await fireEvent.click(await screen.findByRole('button', { name: 'Undo' }))
     await waitFor(() => expect(boxesOf('seen')).toEqual(['mb-in']))

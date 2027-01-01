@@ -12,6 +12,7 @@ const MAILBOXES = [
   { id: 'ar', name: 'Archive', role: 'archive' },
   { id: 'tr', name: 'Trash', role: 'trash' },
   { id: 'ju', name: 'Junk', role: 'junk' },
+  { id: 'bi', name: 'Bills', role: null },
 ]
 
 function mail(id: string, box = 'in'): MailMessage {
@@ -31,6 +32,7 @@ function mail(id: string, box = 'in'): MailMessage {
 }
 
 function setUp(folder: string | null = 'in') {
+  const elsewhere = new Map<string, string[]>()
   const state = { folder, answered: Promise.resolve() as Promise<void>, refused: false }
   const store = new MailStore({ localCounts: true })
   store.setMailboxes(MAILBOXES)
@@ -41,6 +43,7 @@ function setUp(folder: string | null = 'in') {
     return value
   }
   const client = {
+    emailPlaces: vi.fn((ids: string[]) => answer(new Map(ids.map((id) => [id, { mailboxIds: elsewhere.get(id) ?? store.get(id)?.mailboxIds ?? [], keywords: [] }])))),
     patchEmails: vi.fn((patches: Map<string, unknown>) => answer({ updated: [...patches.keys()], failed: [] as string[] })),
     moveToMailbox: vi.fn(() => answer(undefined)),
   }
@@ -54,7 +57,7 @@ function setUp(folder: string | null = 'in') {
   const changes = new MessageChanges({ client: () => client as unknown as JmapClient, folder: () => state.folder, openMessage: () => 'm-1', store, actions, notices, guard, ...after })
   const boxes = (id: string) => store.get(id)?.mailboxIds
   const undo = () => show.mock.lastCall?.[1]?.action?.run()
-  return { changes, state, store, client, guard, show, showError, after, boxes, undo }
+  return { changes, elsewhere, state, store, client, guard, show, showError, after, boxes, undo }
 }
 
 type Parts = ReturnType<typeof setUp>
@@ -128,6 +131,50 @@ describe('changing messages', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(parts.show).not.toHaveBeenCalled()
     expect(parts.showError).not.toHaveBeenCalled()
+  })
+
+  it('takes a message out of the folder that was open at the click when another one opens before Archive is ready', async () => {
+    const { changes, state, store, boxes } = setUp()
+    store.upsert([{ ...mail('m-1'), mailboxIds: ['in', 'bi'] }])
+    let ready!: (id: string) => void
+    const moving = changes.move(['m-1'], () => new Promise<string>((resolve) => { ready = resolve }))
+    state.folder = 'bi'
+    ready('ar')
+    await moving
+    expect(boxes('m-1')?.sort()).toEqual(['ar', 'bi'])
+  })
+
+  it.each([
+    ['a search that is cleared', null, 'in', 'bi'],
+    ['Inbox before Sent opens', 'in', 'se', 'tr'],
+  ])('leaves a message where another device put it after Archive in %s', async (_, clickedIn, openNow, putIn) => {
+    for (const arrived of [false, true]) {
+      const { changes, client, elsewhere, state, store, show, showError, after } = setUp(clickedIn)
+      let ready!: (id: string) => void
+      const moving = changes.move(['m-1'], () => new Promise<string>((resolve) => { ready = resolve }))
+      state.folder = openNow
+      elsewhere.set('m-1', [putIn])
+      if (arrived) store.upsert([mail('m-1', putIn)])
+      ready('ar')
+      await moving
+      expect([...(client.patchEmails.mock.lastCall?.[0].keys() ?? [])]).toEqual([])
+      expect(after.left).not.toHaveBeenCalled()
+      expect(show).not.toHaveBeenCalled()
+      expect(showError).not.toHaveBeenCalled()
+    }
+  })
+
+  it.each(['ar', 'gone'])('moves nothing and says nothing after sign out while the folder %s is being made', async (made) => {
+    const { changes, client, guard, show, showError, boxes } = setUp()
+    let ready!: (id: string) => void
+    const moving = changes.move(['m-1'], () => new Promise<string>((resolve) => { ready = resolve }))
+    guard.invalidate()
+    ready(made)
+    await moving
+    expect(client.patchEmails).not.toHaveBeenCalled()
+    expect(boxes('m-1')).toEqual(['in'])
+    expect(show).not.toHaveBeenCalled()
+    expect(showError).not.toHaveBeenCalled()
   })
 
   it('asks before it deletes, and only when everything is in Trash', () => {

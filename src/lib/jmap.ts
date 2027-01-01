@@ -101,6 +101,11 @@ export interface EmailPatch {
   keywords?: Record<string, boolean>
 }
 
+export interface EmailPlace {
+  mailboxIds: string[]
+  keywords: string[]
+}
+
 export interface OutgoingMessage {
   from: MailAddress
   to: string[]
@@ -312,6 +317,14 @@ function cleanRecords(value: unknown): JmapEmailRecord[] {
 const MAX_PGP_BLOB_BYTES = MAX_ENCRYPTED_MESSAGE_BYTES + 1024 * 1024
 const MAX_PGP_ATTACHMENT_BYTES = 2 * 1024 * 1024
 const MAX_BODY_STRUCTURE_NODES = 256
+
+function safeMailboxIds(item: JmapEmailRecord): string[] {
+  return Object.keys(item.mailboxIds ?? {}).filter((key) => item.mailboxIds?.[key] === true && isSafePathToken(key))
+}
+
+function safeKeywords(item: JmapEmailRecord): string[] {
+  return Object.keys(item.keywords ?? {}).filter((key) => item.keywords?.[key] === true).slice(0, 64)
+}
 
 function isSafePathToken(value: string): boolean {
   return SAFE_BLOB_ID_PATTERN.test(value) && value !== '.' && value !== '..' && !value.includes('..')
@@ -1048,7 +1061,7 @@ export class JmapClient {
   }
 
   private async mapEmail(item: JmapEmailRecord, placeById: Map<string, FolderRole>, withBody: boolean): Promise<MailMessage> {
-    const mailboxIds = Object.keys(item.mailboxIds ?? {}).filter((key) => item.mailboxIds?.[key] === true && isSafePathToken(key))
+    const mailboxIds = safeMailboxIds(item)
     const mailbox = placeOf(mailboxIds, placeById)
     const fromList = mapAddresses(item.from)
     const isDraft = Boolean(item.keywords?.$draft)
@@ -1086,7 +1099,7 @@ export class JmapClient {
       bodyLoaded: withBody,
       unread: !item.keywords?.$seen,
       draft: isDraft,
-      keywords: Object.keys(item.keywords ?? {}).filter((key) => item.keywords?.[key] === true).slice(0, 64),
+      keywords: safeKeywords(item),
       from: fromList[0] ?? { name: 'Unknown sender', email: 'unknown@invalid' },
       to: mapAddresses(item.to),
       cc: mapAddresses(item.cc),
@@ -1223,6 +1236,20 @@ export class JmapClient {
       }
     }
     return batch
+  }
+
+  async emailPlaces(ids: string[]): Promise<Map<string, EmailPlace>> {
+    const session = await this.discover()
+    const clean = [...new Set(ids.filter((id) => isSafePathToken(id)))]
+    const places = new Map<string, EmailPlace>()
+    for (let start = 0; start < clean.length; start += session.maxObjectsInGet) {
+      const chunk = clean.slice(start, start + session.maxObjectsInGet)
+      const responses = await this.call([['Email/get', { accountId: session.accountId, ids: chunk, properties: ['id', 'mailboxIds', 'keywords'] }, 'g0']])
+      const list = responses[0]?.[1]?.list
+      if (!Array.isArray(list)) throw new Error('JMAP response is malformed.')
+      for (const item of cleanRecords(list)) places.set(item.id, { mailboxIds: safeMailboxIds(item), keywords: safeKeywords(item) })
+    }
+    return places
   }
 
   async setKeyword(ids: string[], keyword: string, on: boolean): Promise<{ updated: string[]; failed: string[] }> {
