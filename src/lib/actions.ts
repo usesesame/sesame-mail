@@ -242,7 +242,7 @@ export class MailActions {
     if (!due.length) return []
     this.waking = true
     try {
-      const still = await this.stillIn(due, () => [snoozed])
+      const still = dueToWake(await this.stillIn(due, () => [snoozed]), snoozed, now)
       const result = await this.apply(still, inbox, (message) => {
         const keywords = Object.fromEntries(wakeKeywords(message.keywords).map((keyword) => [keyword, false]))
         const kept = (message.mailboxIds ?? []).filter((box) => box !== snoozed && box !== inbox)

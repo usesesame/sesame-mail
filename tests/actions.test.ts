@@ -166,6 +166,17 @@ describe('mail actions', () => {
     for (const email of model.emails.values()) expect(email.mailboxIds).toEqual({ tr: true })
   })
 
+  it('keeps a message snoozed when another device just gave it a later time', async () => {
+    const { model, actions, store } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const until = new Date(Date.now() + 60_000)
+    const later = wakeKeyword(new Date(Date.now() + 3_600_000))
+    await actions.snooze(['e1'], until, 'in')
+    model.update('e1', (email) => { email.keywords = { [later]: true } })
+    expect(await actions.wakeDue(until.getTime() + 1)).toEqual([])
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ [store.ids.snoozed]: true })
+    expect(model.emails.get('e1')!.keywords).toEqual({ [later]: true })
+  })
+
   it('leaves a message alone that moved while the Snoozed folder was being made', async () => {
     const { model, actions } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
     const bills = await actions.createFolder('Bills')
