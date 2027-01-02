@@ -6,7 +6,6 @@ import {
   dueToWake,
   folderNameProblem,
   hasFiles,
-  junkChange,
   rangeIds,
   replyAllRecipients,
   shortcutFor,
@@ -104,14 +103,6 @@ describe('folder names', () => {
     expect(folderNameProblem('projects', ['Projects'])).toMatch(/already exists/)
     expect(folderNameProblem('Projects', ['Projects'], 'Projects')).toBeNull()
     expect(folderNameProblem(' Receipts 2026 ', ['Projects'])).toBeNull()
-  })
-})
-
-describe('junk', () => {
-  it('moves to Junk with $junk or back to Inbox with $notjunk', () => {
-    expect(junkChange(message('m1'), true, { inbox: 'in', junk: 'ju' })).toEqual({ mailboxIds: ['ju'], add: '$junk', remove: '$notjunk' })
-    expect(junkChange(message('m1', { mailboxIds: ['ju'] }), false, { inbox: 'in', junk: 'ju' })).toEqual({ mailboxIds: ['in'], add: '$notjunk', remove: '$junk' })
-    expect(junkChange(message('m1'), true, { inbox: 'in', junk: '' })).toBeNull()
   })
 })
 

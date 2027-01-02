@@ -1,20 +1,16 @@
-import type { EmailPatch, EmailPlace, JmapClient, TrashDeletion } from './jmap'
+import type { EmailMove, EmailPatch, JmapClient, TrashDeletion } from './jmap'
 import type { MailStore } from './mailStore'
-import { dueToWake, folderNameProblem, junkChange, nextWakeTime, wakeKeyword, wakeKeywords } from './organise'
+import { dueToWake, folderNameProblem, nextWakeTime, wakeKeyword, wakeKeywords } from './organise'
 import type { MailMessage } from './types'
 
 export interface MoveResult {
   moved: string[]
   failed: string[]
-  target: string
-  previous: Map<string, string[]>
-  previousKeywords: Map<string, Record<string, boolean>>
+  left: string[]
+  undo: Map<string, EmailMove>
 }
 
-interface Placing {
-  mailboxIds: string[]
-  keywords?: Record<string, boolean>
-}
+export type SeenMessage = Pick<MailMessage, 'id' | 'mailboxIds' | 'keywords'>
 
 export interface ActionDeps {
   store: MailStore
@@ -81,6 +77,15 @@ export class WakeTimer {
 
 export class ActionError extends Error {}
 
+function reversed({ seen, mailboxIds, keywords = {} }: EmailMove): EmailMove {
+  const changed = Object.entries(keywords)
+  return {
+    seen: { mailboxIds, keywords: [...seen.keywords.filter((keyword) => keywords[keyword] !== false), ...changed.filter(([, on]) => on).map(([keyword]) => keyword)] },
+    mailboxIds: seen.mailboxIds,
+    keywords: Object.fromEntries(changed.map(([keyword]) => [keyword, seen.keywords.includes(keyword)])),
+  }
+}
+
 const ROLE_NAMES = { archive: 'Archive', snoozed: 'Snoozed' } as const
 
 export class MailActions {
@@ -118,78 +123,39 @@ export class MailActions {
     return []
   }
 
-  private unmoved(now: MailMessage, seen: MailMessage, boxes: string[], target: string): boolean {
-    const { trash } = this.deps.store.ids
-    const inBox = (message: MailMessage, box: string) => Boolean(message.mailboxIds?.includes(box))
-    const binned = target !== trash && inBox(now, trash) && !inBox(seen, trash)
-    return !binned && boxes.every((box) => inBox(now, box))
-  }
-
-  private async change(messages: MailMessage[], target: string, plan: (now: MailMessage, seen: MailMessage) => Placing | null): Promise<MoveResult> {
+  private async apply(moves: Map<string, EmailMove>, refreshAfter = true): Promise<MoveResult> {
+    const { store } = this.deps
     const client = this.messageClient()
-    const seen = new Map(messages.map((message) => [message.id, message]))
-    const plans = new Map<string, { now: MailMessage; placing: Placing }>()
-    const planOne = (id: string, place: EmailPlace | null): Placing | null => {
-      const before = seen.get(id)
-      const now = before && { ...before, ...place }
-      const placing = now ? plan(now, before) : null
-      if (now && placing) plans.set(id, { now, placing })
-      return placing
-    }
-    const result: MoveResult = { moved: [], failed: [], target, previous: new Map(), previousKeywords: new Map() }
-    const signedIn = () => this.deps.client() === client
-    const show = (moved: string[]) => {
-      if (!signedIn()) return
-      result.moved.push(...moved)
-      for (const id of moved) {
-        const { now, placing } = plans.get(id)!
-        this.deps.store.placeLocal([id], () => placing.mailboxIds, placing.keywords)
-        result.previous.set(id, [...(now.mailboxIds ?? [])])
-        if (placing.keywords) {
-          const had = new Set(now.keywords ?? [])
-          result.previousKeywords.set(id, Object.fromEntries(Object.keys(placing.keywords).map((keyword) => [keyword, had.has(keyword)])))
-        }
-      }
-    }
-    const ids = [...seen.keys()]
-    if (!client) {
-      show(ids.filter((id) => planOne(id, null)))
-      return result
-    }
-    const { failed, retried } = await client.changePlaces(ids, planOne, show, signedIn)
-    result.failed = failed
-    if (retried || result.moved.length + failed.length < ids.length) void this.deps.refresh().catch(() => undefined)
-    return result
+    const shown = new Map([...moves.keys()].map((id) => [id, store.getBase(id)?.mailboxIds]))
+    const { updated, failed, left } = client
+      ? await client.moveAsSeen(moves, () => this.deps.client() === client)
+      : { updated: [...moves.keys()], failed: [], left: [] }
+    const unchanged = updated.filter((id) => store.getBase(id)?.mailboxIds === shown.get(id))
+    for (const id of unchanged) store.placeLocal([id], () => moves.get(id)!.mailboxIds, moves.get(id)!.keywords)
+    if (refreshAfter && unchanged.length + failed.length < moves.size) void this.deps.refresh().catch(() => undefined)
+    return { moved: updated, failed, left, undo: new Map(updated.map((id) => [id, reversed(moves.get(id)!)])) }
   }
 
-  async move(seen: MailMessage[], target: string, from?: string): Promise<MoveResult> {
+  private plan(messages: SeenMessage[], place: (boxes: string[], keywords: string[]) => Omit<EmailMove, 'seen'>): Map<string, EmailMove> {
+    return new Map(messages.map(({ id, mailboxIds = [], keywords = [] }) => [id, { seen: { mailboxIds, keywords }, ...place(mailboxIds, keywords) }]))
+  }
+
+  async move(seen: SeenMessage[], target: string, from?: string): Promise<MoveResult> {
     if (!target) throw new ActionError('Destination mailbox is unavailable.')
-    return this.change(seen, target, (now, before) => {
-      if (!this.unmoved(now, before, from ? [from] : (before.mailboxIds ?? []), target)) return null
-      const kept = from ? (now.mailboxIds ?? []).filter((box) => box !== from && box !== target) : []
+    return this.apply(this.plan(seen, (boxes) => {
+      const kept = from && boxes.includes(from) ? boxes.filter((box) => box !== from && box !== target) : []
       return { mailboxIds: [...kept, target] }
-    })
+    }))
   }
 
   undoMove(result: MoveResult): Promise<MoveResult> {
-    const { trash } = this.deps.store.ids
-    return this.change(this.messages(result.moved), '', (now) => {
-      const mailboxIds = result.previous.get(now.id)
-      const binned = result.target !== trash && now.mailboxIds?.includes(trash)
-      if (!mailboxIds?.length || binned || !now.mailboxIds?.includes(result.target)) return null
-      return { mailboxIds, keywords: result.previousKeywords.get(now.id) }
-    })
+    return this.apply(result.undo)
   }
 
-  async junk(ids: string[], toJunk: boolean): Promise<MoveResult> {
-    const roles = { inbox: this.deps.store.ids.inbox, junk: this.deps.store.ids.junk }
-    const target = toJunk ? roles.junk : roles.inbox
+  async junk(seen: SeenMessage[], toJunk: boolean): Promise<MoveResult> {
+    const target = toJunk ? this.deps.store.ids.junk : this.deps.store.ids.inbox
     if (!target) throw new ActionError(toJunk ? 'There is no Junk folder.' : 'There is no Inbox.')
-    return this.change(this.messages(ids), target, (now, before) => {
-      if (!this.unmoved(now, before, before.mailboxIds ?? [], target)) return null
-      const change = junkChange(now, toJunk, roles)!
-      return { mailboxIds: change.mailboxIds, keywords: { [change.add]: true, [change.remove]: false } }
-    })
+    return this.apply(this.plan(seen, () => ({ mailboxIds: [target], keywords: { $junk: toJunk, $notjunk: !toJunk } })))
   }
 
   async destroyForever(ids: string[]): Promise<TrashDeletion> {
@@ -208,22 +174,16 @@ export class MailActions {
     return this.deps.store.ids[role] || id
   }
 
-  async snooze(ids: string[], until: Date, from: string): Promise<MoveResult> {
+  async snooze(seen: SeenMessage[], until: Date, from: string): Promise<MoveResult> {
     if (!(until.getTime() > Date.now())) throw new ActionError('Pick a time in the future.')
-    const seen = this.messages(ids)
     const target = await this.roleFolder('snoozed')
-    const wake = wakeKeyword(until)
-    return this.change(seen, target, (message, before) => {
-      if (!this.unmoved(message, before, before.mailboxIds ?? [], target)) return null
-      const keywords: Record<string, boolean> = Object.fromEntries(wakeKeywords(message.keywords).map((keyword) => [keyword, false]))
-      keywords[wake] = true
-      if (!from || !message.mailboxIds?.includes(from)) {
-        const kept = (message.mailboxIds ?? []).filter((box) => box !== target && (box === this.deps.store.ids.sent || box === this.deps.store.ids.archive))
-        return { mailboxIds: [...kept, target], keywords }
-      }
-      const kept = (message.mailboxIds ?? []).filter((box) => box !== from && box !== target)
-      return { mailboxIds: [...kept, target], keywords }
-    })
+    const { sent, archive } = this.deps.store.ids
+    return this.apply(this.plan(seen, (boxes, had) => {
+      const keywords: Record<string, boolean> = Object.fromEntries(wakeKeywords(had).map((keyword) => [keyword, false]))
+      keywords[wakeKeyword(until)] = true
+      const stays = (box: string) => (from && boxes.includes(from) ? box !== from : box === sent || box === archive)
+      return { mailboxIds: [...boxes.filter((box) => box !== target && stays(box)), target], keywords }
+    }))
   }
 
   nextWake(): number | null {
@@ -234,17 +194,15 @@ export class MailActions {
     const snoozed = this.deps.store.ids.snoozed
     const inbox = this.deps.store.ids.inbox
     if (this.waking || !snoozed || !inbox || (!this.deps.client() && !this.deps.local)) return []
-    const isDue = (message: MailMessage) => dueToWake([message], snoozed, now).length > 0 && !message.mailboxIds?.includes(this.deps.store.ids.trash)
-    const due = this.deps.store.list().filter(isDue)
+    const due = dueToWake(this.deps.store.list(), snoozed, now)
     if (!due.length) return []
     this.waking = true
     try {
-      const result = await this.change(due, inbox, (message) => {
-        if (!isDue(message)) return null
-        const keywords = Object.fromEntries(wakeKeywords(message.keywords).map((keyword) => [keyword, false]))
-        const kept = (message.mailboxIds ?? []).filter((box) => box !== snoozed && box !== inbox)
-        return { mailboxIds: [...kept, inbox], keywords }
-      })
+      const moves = this.plan(due, (boxes, had) => ({
+        mailboxIds: [...boxes.filter((box) => box !== snoozed && box !== inbox), inbox],
+        keywords: Object.fromEntries(wakeKeywords(had).map((keyword) => [keyword, false])),
+      }))
+      const result = await this.apply(moves, false)
       return result.moved
     } finally {
       this.waking = false

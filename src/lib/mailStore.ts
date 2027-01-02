@@ -264,13 +264,6 @@ export class MailStore {
     this.remove(ids)
   }
 
-  moveLocal(id: string, targetFolderId: string, fromFolderId?: string): void {
-    const current = this.base.get(id)
-    if (!current) return
-    const kept = (current.mailboxIds ?? []).filter((box) => box !== fromFolderId && box !== targetFolderId)
-    this.placeLocal([id], () => (fromFolderId ? [...kept, targetFolderId] : [targetFolderId]))
-  }
-
   placeLocal(ids: string[], next: (message: MailMessage) => string[], keywords?: Record<string, boolean>): void {
     this.localSeq += 1
     const changed: string[] = []

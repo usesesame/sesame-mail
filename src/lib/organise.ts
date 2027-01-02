@@ -87,16 +87,6 @@ export function folderNameProblem(raw: string, siblings: readonly string[], curr
   return null
 }
 
-export function junkChange(
-  message: Pick<MailMessage, 'mailboxIds'>,
-  toJunk: boolean,
-  ids: { inbox: string; junk: string },
-): { mailboxIds: string[]; add: string; remove: string } | null {
-  const target = toJunk ? ids.junk : ids.inbox
-  if (!target) return null
-  return { mailboxIds: [target], add: toJunk ? '$junk' : '$notjunk', remove: toJunk ? '$notjunk' : '$junk' }
-}
-
 function normal(address: string): string {
   return address.trim().toLowerCase()
 }

@@ -349,14 +349,11 @@
       changes.settle(result, openId, `Snoozed until ${snoozeLabel(at)}`)
       wakeTimer.arm()
     },
-    move: (ids, folderId) => void changes.move(ids, folderId),
-    reportSpam: async (ids) => {
-      if (ids.length && !changes.inJunk(ids)) await changes.reportJunk(ids, true)
-    },
+    chooseToMove: (ids) => changes.choose(ids),
+    chooseSpam: (ids) => changes.chooseJunk(changes.inJunk(ids) ? [] : ids, true),
   })
 
   const changes = new MessageChanges({
-    client: () => jmapClient,
     folder: () => (folderScoped ? currentFolderId : null),
     openMessage: () => selectedMessage?.id ?? '',
     store,
@@ -2336,7 +2333,7 @@
                 {quotaBytes}
                 {notices}
                 {guard}
-                onMove={(id, target) => changes.moveStored(id, store.ids[target], store.get(id)?.mailboxIds?.[0])}
+                onMove={(message, target) => changes.moveStored({ ...store.get(message.id), ...message }, store.ids[target])}
                 onEmptied={(ids) => {
                   if (ids) store.removeLocal(messages.filter((m) => ids.includes(m.id) || m.mailbox === 'trash').map((m) => m.id))
                   else void refreshLiveMessages()

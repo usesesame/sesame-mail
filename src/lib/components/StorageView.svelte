@@ -25,7 +25,7 @@
     quotaBytes: number
     notices: NoticeCenter
     guard: SessionGuard
-    onMove: (id: string, target: MailboxRole) => Promise<boolean>
+    onMove: (message: StorageMessage, target: MailboxRole) => Promise<boolean>
     onEmptied: (ids: string[] | null) => void
   } = $props()
 
@@ -85,7 +85,7 @@
   }
 
   async function moveToTrash(message: StorageMessage): Promise<void> {
-    const moved = await onMove(message.id, 'trash')
+    const moved = await onMove(message, 'trash')
     if (!moved) return
     sizes = { ...sizes, [message.mailbox]: Math.max(0, sizes[message.mailbox] - message.size), trash: sizes.trash + message.size }
     largest = largest.map((item) => (item.id === message.id ? { ...item, mailbox: 'trash' } : item))

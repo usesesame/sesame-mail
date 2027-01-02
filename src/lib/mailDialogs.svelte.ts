@@ -18,9 +18,9 @@ export type MailDialog =
   | ({ kind: 'folder'; mode: 'create' | 'rename'; folderId: string; name: string } & Work)
   | ({ kind: 'deleteFolder'; folderId: string; name: string; messages: number } & Work)
   | { kind: 'forever'; ids: string[]; busy: boolean }
-  | ({ kind: 'block'; email: string; domain: string; choice: 'address' | 'domain'; ids: string[]; foreign: string | null; blocked: string[]; checked: boolean } & Work)
-  | ({ kind: 'snooze'; ids: string[]; from: string; at: string } & Work)
-  | { kind: 'move'; ids: string[] }
+  | ({ kind: 'block'; email: string; domain: string; choice: 'address' | 'domain'; reportSpam: () => Promise<void>; foreign: string | null; blocked: string[]; checked: boolean } & Work)
+  | ({ kind: 'snooze'; at: string; snooze: (until: Date) => Promise<MoveResult> } & Work)
+  | { kind: 'move'; move: (folderId: string) => void }
   | { kind: 'help' }
   | ({ kind: 'unsubscribe'; options: UnsubscribeOptions; name: string } & Work)
   | { kind: 'link'; href: string; shown: string; real: string }
@@ -38,8 +38,8 @@ export interface MailDialogsDeps {
   folderDeleted: (folderId: string) => void
   deleted: (ids: string[], openId: string) => void
   snoozed: (result: MoveResult, at: Date, openId: string) => void
-  move: (ids: string[], folderId: string) => void
-  reportSpam: (ids: string[]) => Promise<void>
+  chooseToMove: (ids: string[]) => (folderId: string) => void
+  chooseSpam: (ids: string[]) => () => Promise<void>
 }
 
 function domainOf(address: string): string {
@@ -141,13 +141,15 @@ export class MailDialogs {
   }
 
   askSnooze(ids: string[], from: string): void {
-    this.shown = { kind: 'snooze', ids, from, at: '', error: '', busy: false }
+    const { actions } = this.deps
+    const seen = actions.messages(ids)
+    this.shown = { kind: 'snooze', at: '', snooze: (until) => actions.snooze(seen, until, from), error: '', busy: false }
   }
 
   async snoozeUntil(at: Date): Promise<void> {
     const current = this.shown
     if (current?.kind !== 'snooze') return
-    const { actions, guard } = this.deps
+    const { guard } = this.deps
     const openId = this.deps.openMessage()
     if (Number.isNaN(at.getTime())) {
       current.error = 'Pick a date and time.'
@@ -156,7 +158,7 @@ export class MailDialogs {
     current.busy = true
     const gen = guard.snapshot()
     try {
-      const result = await actions.snooze(current.ids, at, current.from)
+      const result = await current.snooze(at)
       if (!guard.isCurrent(gen)) return
       this.shown = null
       this.deps.snoozed(result, at, openId)
@@ -168,13 +170,13 @@ export class MailDialogs {
   }
 
   askMove(ids: string[]): void {
-    if (ids.length) this.shown = { kind: 'move', ids }
+    if (ids.length) this.shown = { kind: 'move', move: this.deps.chooseToMove(ids) }
   }
 
   moveTo(folderId: string): void {
     const current = this.shown
     if (current?.kind !== 'move') return
-    this.deps.move(current.ids, folderId)
+    current.move(folderId)
     this.shown = null
   }
 
@@ -184,7 +186,7 @@ export class MailDialogs {
     const own = new Set(this.deps.ownAddresses().map(domainOf))
     const domain = email.lastIndexOf('@') > 0 && !own.has(domainOf(email)) ? domainOf(email) : ''
     const client = this.deps.client()
-    this.shown = { kind: 'block', email, domain, choice: 'address', ids, foreign: null, blocked: [], checked: !client, error: '', busy: false }
+    this.shown = { kind: 'block', email, domain, choice: 'address', reportSpam: this.deps.chooseSpam(ids), foreign: null, blocked: [], checked: !client, error: '', busy: false }
     const current = this.shown
     if (!client) return
     const gen = guard.snapshot()
@@ -239,7 +241,7 @@ export class MailDialogs {
     if (!guard.isCurrent(gen)) return
     this.shown = null
     notices.show(blockedNotice(entry))
-    await this.deps.reportSpam(current.ids)
+    await current.reportSpam()
   }
 
   askFolder(mode: 'create' | 'rename', folder?: MailFolder): void {
