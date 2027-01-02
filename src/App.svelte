@@ -349,7 +349,7 @@
       changes.settle(result, openId, `Snoozed until ${snoozeLabel(at)}`)
       wakeTimer.arm()
     },
-    move: (ids, folderId) => void changes.move(ids, folderId),
+    chooseToMove: (ids) => changes.choose(ids),
     reportSpam: async (ids) => {
       if (ids.length && !changes.inJunk(ids)) await changes.reportJunk(ids, true)
     },

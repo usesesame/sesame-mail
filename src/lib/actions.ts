@@ -7,11 +7,12 @@ export interface MoveResult {
   moved: string[]
   failed: string[]
   target: string
+  written: Map<string, Placing>
   previous: Map<string, string[]>
   previousKeywords: Map<string, Record<string, boolean>>
 }
 
-interface Placing {
+export interface Placing {
   mailboxIds: string[]
   keywords?: Record<string, boolean>
 }
@@ -83,6 +84,17 @@ export class ActionError extends Error {}
 
 const ROLE_NAMES = { archive: 'Archive', snoozed: 'Snoozed' } as const
 
+function isAsWritten(now: MailMessage, written: Placing | undefined): boolean {
+  const boxes = new Set(now.mailboxIds)
+  const keywords = new Set(now.keywords)
+  return (
+    written !== undefined &&
+    boxes.size === written.mailboxIds.length &&
+    written.mailboxIds.every((box) => boxes.has(box)) &&
+    Object.entries(written.keywords ?? {}).every(([keyword, on]) => keywords.has(keyword) === on)
+  )
+}
+
 export class MailActions {
   private readonly deps: ActionDeps
   private waking = false
@@ -140,10 +152,11 @@ export class MailActions {
     const { updated, failed } = client
       ? await client.changePlaces(ids, planOne, () => this.deps.client() === client)
       : { updated: ids.filter((id) => planOne(id, null)), failed: [] }
-    const result: MoveResult = { moved: updated, failed, target, previous: new Map(), previousKeywords: new Map() }
+    const result: MoveResult = { moved: updated, failed, target, written: new Map(), previous: new Map(), previousKeywords: new Map() }
     for (const id of updated) {
       const { now, placing } = plans.get(id)!
       this.deps.store.placeLocal([id], () => placing.mailboxIds, placing.keywords)
+      result.written.set(id, placing)
       result.previous.set(id, [...(now.mailboxIds ?? [])])
       if (placing.keywords) {
         const had = new Set(now.keywords ?? [])
@@ -164,9 +177,9 @@ export class MailActions {
   }
 
   undoMove(result: MoveResult): Promise<MoveResult> {
-    return this.change(this.messages(result.moved), '', (now, before) => {
+    return this.change(this.messages(result.moved), '', (now) => {
       const mailboxIds = result.previous.get(now.id)
-      if (!mailboxIds?.length || !this.unmoved(now, before, [result.target], result.target)) return null
+      if (!mailboxIds?.length || !isAsWritten(now, result.written.get(now.id))) return null
       return { mailboxIds, keywords: result.previousKeywords.get(now.id) }
     })
   }
@@ -197,9 +210,8 @@ export class MailActions {
     return this.deps.store.ids[role] || id
   }
 
-  async snooze(ids: string[], until: Date, from: string): Promise<MoveResult> {
+  async snooze(seen: MailMessage[], until: Date, from: string): Promise<MoveResult> {
     if (!(until.getTime() > Date.now())) throw new ActionError('Pick a time in the future.')
-    const seen = this.messages(ids)
     const target = await this.roleFolder('snoozed')
     const wake = wakeKeyword(until)
     return this.change(seen, target, (message, before) => {

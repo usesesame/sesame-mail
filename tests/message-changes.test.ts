@@ -135,6 +135,17 @@ describe('changing messages', () => {
     expect(parts.showError).not.toHaveBeenCalled()
   })
 
+  it.each([null, 'in'])('leaves a message that moved after it was chosen, with %s open', async (folder) => {
+    const { changes, state, store, show, showError, boxes } = setUp(folder)
+    const moveChosen = changes.choose(['m-1'])
+    store.upsert([mail('m-1', 'bi')])
+    state.folder = 'bi'
+    await moveChosen('ar')
+    expect(boxes('m-1')).toEqual(['bi'])
+    expect(show).not.toHaveBeenCalled()
+    expect(showError).not.toHaveBeenCalled()
+  })
+
   it('takes a message out of the folder that was open at the click when another one opens before Archive is ready', async () => {
     const { changes, state, store, boxes } = setUp()
     store.upsert([{ ...mail('m-1'), mailboxIds: ['in', 'bi'] }])

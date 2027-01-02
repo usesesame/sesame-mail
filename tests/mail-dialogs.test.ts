@@ -11,7 +11,7 @@ import type { MailFolder, MailMessage } from '../src/lib/types'
 
 const message = { id: 'm-1', from: { name: 'Pine Cinema', email: 'news@pine-cinema.test' } } as MailMessage
 const folder = { id: 'f-1', name: 'Travel', role: 'folder' } as MailFolder
-const moved = { moved: ['m-1'], failed: [], target: 'f-1', previous: new Map(), previousKeywords: new Map() }
+const moved = { moved: ['m-1'], failed: [], target: 'f-1', written: new Map(), previous: new Map(), previousKeywords: new Map() }
 
 function setUp() {
   let answer!: () => void
@@ -22,6 +22,7 @@ function setUp() {
   const show = vi.spyOn(notices, 'show')
   const server = { blockSender: later(undefined), getServerSettings: later({ foreignScript: null, blocked: [] as Array<{ address: string }> }) }
   const actions = {
+    messages: vi.fn(() => [message]),
     destroyForever: later({ destroyed: ['m-1'], failed: [] }),
     snooze: later(moved),
     createFolder: later('f-2'),
@@ -29,7 +30,7 @@ function setUp() {
     deleteFolder: later(undefined),
     folderDeletePlan: () => ({ subfolders: false, messages: 0 }),
   }
-  const after = { folderCreated: vi.fn(), folderDeleted: vi.fn(), deleted: vi.fn(), snoozed: vi.fn(), move: vi.fn(), reportSpam: vi.fn(async () => undefined) }
+  const after = { folderCreated: vi.fn(), folderDeleted: vi.fn(), deleted: vi.fn(), snoozed: vi.fn(), chooseToMove: vi.fn(() => vi.fn()), reportSpam: vi.fn(async () => undefined) }
   const dialogs = new MailDialogs({
     api: () => ({ oneClickUnsubscribe: later(undefined) }) as unknown as MailAccountApi,
     client: () => server as unknown as JmapClient,
@@ -82,6 +83,21 @@ describe('the small windows in Mail', () => {
     expect(parts.dialogs.shown?.kind).toBe('help')
     expect(parts.show).not.toHaveBeenCalled()
     for (const next of Object.values(parts.after)) expect(next).not.toHaveBeenCalled()
+  })
+
+  it('snoozes and moves the messages as they were when the window opened', async () => {
+    const { dialogs, actions, after, answer } = setUp()
+    dialogs.askSnooze(['m-1'], 'inbox')
+    actions.messages.mockReturnValue([])
+    answer()
+    const until = new Date('2026-12-09T08:00:00Z')
+    await dialogs.snoozeUntil(until)
+    expect(actions.snooze).toHaveBeenCalledWith([message], until, 'inbox')
+    dialogs.askMove(['m-1'])
+    expect(after.chooseToMove).toHaveBeenCalledWith(['m-1'])
+    dialogs.moveTo('f-1')
+    expect(after.chooseToMove.mock.results[0].value).toHaveBeenCalledWith('f-1')
+    expect(dialogs.shown).toBeNull()
   })
 
   it('offers to block everyone at a domain only when it is not your own', () => {

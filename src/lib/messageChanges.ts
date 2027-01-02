@@ -45,20 +45,26 @@ export class MessageChanges {
     else void this.move(ids, this.deps.store.ids.trash)
   }
 
-  async move(ids: string[], target: string | (() => Promise<string>)): Promise<void> {
-    if (!ids.length) return
+  move(ids: string[], target: string | (() => Promise<string>)): Promise<void> {
+    return this.choose(ids)(target)
+  }
+
+  choose(ids: string[]): (target: string | (() => Promise<string>)) => Promise<void> {
     const { actions, guard, notices } = this.deps
     const openId = this.deps.openMessage()
     const from = this.deps.folder() ?? undefined
     const seen = actions.messages(ids)
     const gen = guard.snapshot()
-    try {
-      const targetId = typeof target === 'string' ? target : await target()
-      if (!guard.isCurrent(gen) || !this.exists(targetId)) return
-      const result = await actions.move(seen, targetId, from)
-      if (guard.isCurrent(gen)) this.settle(result, openId, this.movedTo(targetId))
-    } catch (err) {
-      if (guard.isCurrent(gen)) notices.showError(errorText(err, 'Unable to move messages.'))
+    return async (target) => {
+      if (!ids.length) return
+      try {
+        const targetId = typeof target === 'string' ? target : await target()
+        if (!guard.isCurrent(gen) || !this.exists(targetId)) return
+        const result = await actions.move(seen, targetId, from)
+        if (guard.isCurrent(gen)) this.settle(result, openId, this.movedTo(targetId))
+      } catch (err) {
+        if (guard.isCurrent(gen)) notices.showError(errorText(err, 'Unable to move messages.'))
+      }
     }
   }
 
