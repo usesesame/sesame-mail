@@ -233,27 +233,6 @@ describe('mail actions', () => {
     expect(model.emails.get('e1')!.mailboxIds).toEqual({ [bills]: true })
   })
 
-  it.each(['Email/get', 'Email/set'])('keeps what has moved, with Undo, when a large move breaks at %s', async (broken) => {
-    const ids = ['e1', 'e2', 'e3', 'e4', 'e5']
-    const { model, actions, store } = await setup((m) => {
-      m.maxObjectsInSet = 2
-      for (const id of ids) m.deliver({ id, minutes: 1 })
-    })
-    const archive = await actions.roleFolder('archive')
-    let calls = 0
-    model.hook = (method) => {
-      if (method !== broken || (calls += 1) !== 2) return
-      if (method === 'Email/set') model.update('e3', (email) => { email.mailboxIds = { [archive]: true } })
-      throw new Error('The connection was lost.')
-    }
-    const result = await actions.move(actions.messages(ids), archive, 'in')
-    expect([result.moved, result.failed]).toEqual([['e1', 'e2'], ['e3', 'e4', 'e5']])
-    expect(store.get('e1')!.mailboxIds).toEqual([archive])
-    await vi.waitFor(() => expect(store.get('e3')!.mailboxIds).toEqual(Object.keys(model.emails.get('e3')!.mailboxIds)))
-    expect((await actions.undoMove(result)).moved).toEqual(['e1', 'e2'])
-    expect(model.emails.get('e1')!.mailboxIds).toEqual({ in: true })
-  })
-
   it.each([
     ['no mail', { state: 's1' }],
     ['no state', { list: [{ id: 'e1', mailboxIds: { in: true }, keywords: {} }], notFound: [] }],

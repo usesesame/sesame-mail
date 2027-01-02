@@ -150,7 +150,7 @@ export class MailActions {
         result.previousKeywords.set(id, Object.fromEntries(Object.keys(placing.keywords).map((keyword) => [keyword, had.has(keyword)])))
       }
     }
-    if (client && updated.length < ids.length) void this.deps.refresh().catch(() => undefined)
+    if (client && updated.length + failed.length < ids.length) void this.deps.refresh().catch(() => undefined)
     return result
   }
 
