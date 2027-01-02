@@ -803,6 +803,7 @@ export function newGroupKeyword(): string {
 
 export class JmapClient {
   private readonly baseUrl: URL
+  private readonly fetchWhile: (wanted: () => boolean) => typeof fetch
   private readonly fetchImpl: typeof fetch
   private session: JmapSession | null = null
   private discovery: Promise<JmapSession> | null = null
@@ -828,7 +829,12 @@ export class JmapClient {
     this.baseUrl = assertSafeEndpoint(baseUrl)
     const signed = typeof credentials === 'string' ? fixedToken(credentials) : credentials
     const plain: typeof fetch = fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
-    this.fetchImpl = (input, init) => signed.send(plain, String(input), init ?? {})
+    this.fetchWhile = (wanted) => (input, init) =>
+      signed.send((url, request) => {
+        if (!wanted()) throw new Error('Mail is not connected.')
+        return plain(url, request)
+      }, String(input), init ?? {})
+    this.fetchImpl = this.fetchWhile(() => true)
   }
 
   get accountId(): string | null {
@@ -1025,9 +1031,8 @@ export class JmapClient {
     return responses
   }
 
-  private async callUnchecked(methodCalls: unknown[][], using: readonly string[] = MAIL_USING, optionalTag?: string): Promise<Array<[string, Record<string, unknown>, string]>> {
+  private async callUnchecked(methodCalls: unknown[][], using: readonly string[] = MAIL_USING, optionalTag?: string, fetcher = this.fetchImpl): Promise<Array<[string, Record<string, unknown>, string]>> {
     const session = await this.discover()
-    const fetcher = this.fetchImpl
     const response = await fetcher(session.apiUrl, {
       method: 'POST',
       headers: {
@@ -1318,10 +1323,9 @@ export class JmapClient {
   }
 
   private asking(accountId: string, wanted: () => boolean) {
-    return async (method: string, args: Record<string, unknown>): Promise<Record<string, unknown> | undefined> => {
-      if (!wanted()) throw new Error('Mail is not connected.')
-      return (await this.callUnchecked([[method, { accountId, ...args }, 'm0']]))[0]?.[1]
-    }
+    const fetcher = this.fetchWhile(wanted)
+    return async (method: string, args: Record<string, unknown>): Promise<Record<string, unknown> | undefined> =>
+      (await this.callUnchecked([[method, { accountId, ...args }, 'm0']], MAIL_USING, undefined, fetcher))[0]?.[1]
   }
 
   private async movePartAsSeen(accountId: string, ids: string[], moves: Map<string, EmailMove>, wanted: () => boolean): Promise<EmailMoves> {
@@ -2239,11 +2243,11 @@ export class JmapClient {
   async emptyMailbox(mailboxId: string, wanted: () => boolean, maxRounds = 20): Promise<{ deleted: number; kept: number }> {
     if (!mailboxId.trim()) throw new Error('Trash folder is unavailable.')
     const session = await this.discover()
+    const ask = this.asking(session.accountId, wanted)
     let deleted = 0
     let kept = 0
     for (let round = 0; round < maxRounds; round += 1) {
-      const responses = await this.call([['Email/query', { accountId: session.accountId, filter: { inMailbox: mailboxId }, position: kept, limit: 500 }, 'q0']])
-      const ids = responses[0]?.[1]?.ids
+      const ids = (await ask('Email/query', { filter: { inMailbox: mailboxId }, position: kept, limit: 500 }))?.ids
       if (!Array.isArray(ids) || !ids.length) break
       const { destroyed } = await this.deleteFromTrash(ids, mailboxId, wanted)
       deleted += destroyed.length

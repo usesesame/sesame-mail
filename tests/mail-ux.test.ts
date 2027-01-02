@@ -1171,6 +1171,30 @@ describe('review fixes', () => {
     await waitFor(() => expect(screen.getByText(/Frees 1 KB/)).toBeTruthy())
   })
 
+  it.each([
+    ['worked', () => Promise.resolve({ deleted: 3, kept: 0 })],
+    ['failed', () => Promise.reject(new Error('Some messages could not be deleted.'))],
+  ])('says and loads nothing when Empty Trash %s after the person signed out', async (_, answer) => {
+    const mailboxSizes = vi.fn(async () => ({ sizes: { inbox: 0, sent: 0, drafts: 0, archive: 0, trash: 9000 }, partial: false }))
+    const guard = new SessionGuard()
+    const notices = new NoticeCenter()
+    const onEmptied = vi.fn()
+    let finish!: () => void
+    const held = new Promise<void>((resolve) => { finish = resolve })
+    const emptyMailbox = vi.fn(() => held.then(answer))
+    const client = { mailboxSizes, largestMessages: vi.fn(async () => []), emptyMailbox } as unknown as JmapClient
+    render(StorageView, { props: { client, trashMailboxId: 'mb-trash', preview: null, usedBytes: 0, quotaBytes: 0, notices, guard, onMove: vi.fn(async () => true), onEmptied } })
+    await fireEvent.click(await screen.findByRole('button', { name: 'Empty Trash' }))
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete for good' }))
+    guard.invalidate()
+    finish()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(emptyMailbox).toHaveBeenCalledTimes(1)
+    expect([notices.notice, notices.error]).toEqual([null, ''])
+    expect(onEmptied).not.toHaveBeenCalled()
+    expect(mailboxSizes).toHaveBeenCalledTimes(1)
+  })
+
   it('loads storage again when emptying Trash fails part way', async () => {
     const mailboxSizes = vi.fn(async () => ({ sizes: { inbox: 0, sent: 0, drafts: 0, archive: 0, trash: 9000 }, partial: false }))
     const notices = new NoticeCenter()
