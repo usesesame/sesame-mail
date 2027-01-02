@@ -277,6 +277,7 @@ const KEYWORD_PATTERN = /^\$?[A-Za-z0-9_]{1,64}$/
 const MAX_CHANGE_IDS = 10_000
 const MAX_STATE_LENGTH = 256
 const MOVE_ATTEMPTS = 10
+const MAY_HAVE_MOVED = 'Some mail may have moved. Check the folder.'
 export const PUSH_PING_SECONDS = 30
 
 export const META_PROPERTIES = [
@@ -350,13 +351,14 @@ function readPlaces(payload: Record<string, unknown> | undefined, asked: string[
   const state = cleanState(payload?.state)
   const places = new Map<string, EmailPlace>()
   const list = Array.isArray(payload?.list) ? (payload.list as JmapEmailRecord[]) : []
-  const missing = new Set(Array.isArray(payload?.notFound) ? payload.notFound : [])
+  const notFound: unknown[] = Array.isArray(payload?.notFound) ? payload.notFound : []
+  const unanswered = new Set<unknown>(asked)
+  if (!state || ![...list.map((item) => item?.id), ...notFound].every((id) => unanswered.delete(id)) || unanswered.size) throw new Error('JMAP response is malformed.')
   for (const item of list) {
     const mailboxIds = trueKeys(item?.mailboxIds)
     if (!mailboxIds.length || !mailboxIds.every(isSafePathToken)) throw new Error('JMAP response is malformed.')
     places.set(item.id, { mailboxIds, keywords: trueKeys(item.keywords) })
   }
-  if (!state || places.size + missing.size !== asked.length || !asked.every((id) => places.has(id) || missing.has(id))) throw new Error('JMAP response is malformed.')
   return { state, places }
 }
 
@@ -797,6 +799,7 @@ export function newGroupKeyword(): string {
 export class JmapClient {
   private readonly baseUrl: URL
   private readonly fetchImpl: typeof fetch
+  private readonly fetchWhile: (wanted: () => boolean) => typeof fetch
   private session: JmapSession | null = null
   private discovery: Promise<JmapSession> | null = null
   private readonly copies = new SentCopies({
@@ -821,7 +824,16 @@ export class JmapClient {
     this.baseUrl = assertSafeEndpoint(baseUrl)
     const signed = typeof credentials === 'string' ? fixedToken(credentials) : credentials
     const plain: typeof fetch = fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
-    this.fetchImpl = (input, init) => signed.send(plain, String(input), init ?? {})
+    this.fetchWhile = (wanted) => (input, init) =>
+      signed.send(
+        async (url, signedInit) => {
+          if (!wanted()) throw new Error('Mail is not connected.')
+          return plain(url, signedInit)
+        },
+        String(input),
+        init ?? {},
+      )
+    this.fetchImpl = this.fetchWhile(() => true)
   }
 
   get accountId(): string | null {
@@ -1018,9 +1030,8 @@ export class JmapClient {
     return responses
   }
 
-  private async callUnchecked(methodCalls: unknown[][], using: readonly string[] = MAIL_USING, optionalTag?: string): Promise<Array<[string, Record<string, unknown>, string]>> {
+  private async callUnchecked(methodCalls: unknown[][], using: readonly string[] = MAIL_USING, optionalTag?: string, fetcher = this.fetchImpl): Promise<Array<[string, Record<string, unknown>, string]>> {
     const session = await this.discover()
-    const fetcher = this.fetchImpl
     const response = await fetcher(session.apiUrl, {
       method: 'POST',
       headers: {
@@ -1304,15 +1315,11 @@ export class JmapClient {
     const updated: string[] = []
     const failed: string[] = []
     for (let start = 0; start < clean.length; start += size) {
-      try {
-        const result = await this.changeUnmoved(session.accountId, clean.slice(start, start + size), plan, stillWanted)
-        updated.push(...result.updated)
-        failed.push(...result.failed)
-      } catch (err) {
-        if (!updated.length || !stillWanted()) throw err
-        failed.push(...clean.slice(start))
-        break
-      }
+      const result = await this.changeUnmoved(session.accountId, clean.slice(start, start + size), plan, stillWanted).catch((err: unknown) => {
+        throw updated.length ? new Error(MAY_HAVE_MOVED, { cause: err }) : err
+      })
+      updated.push(...result.updated)
+      failed.push(...result.failed)
     }
     return { updated, failed }
   }
@@ -1323,10 +1330,8 @@ export class JmapClient {
     plan: (id: string, now: EmailPlace) => EmailPatch | null,
     stillWanted: () => boolean,
   ): Promise<{ updated: string[]; failed: string[] }> {
-    const ask = async (method: string, args: Record<string, unknown>) => {
-      if (!stillWanted()) throw new Error('Mail is not connected.')
-      return (await this.callUnchecked([[method, { accountId, ...args }, 'c0']]))[0]?.[1]
-    }
+    const ask = async (method: string, args: Record<string, unknown>) =>
+      (await this.callUnchecked([[method, { accountId, ...args }, 'c0']], MAIL_USING, undefined, this.fetchWhile(stillWanted)))[0]?.[1]
     let planned: string[] = []
     for (let attempt = 0; attempt < MOVE_ATTEMPTS; attempt += 1) {
       const { state, places } = readPlaces(await ask('Email/get', { ids, properties: ['id', 'mailboxIds', 'keywords'] }), ids)
@@ -1338,10 +1343,14 @@ export class JmapClient {
       planned = [...patches.keys()]
       if (!planned.length) break
       try {
-        const done = (await ask('Email/set', { ifInState: state, update: Object.fromEntries(emailUpdates(patches)) }))?.updated ?? {}
+        const answer = await ask('Email/set', { ifInState: state, update: Object.fromEntries(emailUpdates(patches)) })
+        const done = answer?.updated ?? {}
+        const refused = answer?.notUpdated ?? {}
+        if (!planned.every((id) => Object.hasOwn(done, id) || Object.hasOwn(refused, id))) throw new Error('JMAP response is malformed.')
         return { updated: planned.filter((id) => Object.hasOwn(done, id)), failed: planned.filter((id) => !Object.hasOwn(done, id)) }
       } catch (err) {
-        if (!(err instanceof JmapMethodError && err.type === 'stateMismatch')) throw err
+        if (!(err instanceof JmapMethodError) || err.type === 'serverPartialFail') throw new Error(MAY_HAVE_MOVED, { cause: err })
+        if (err.type !== 'stateMismatch') throw err
       }
     }
     return { updated: [], failed: planned }
