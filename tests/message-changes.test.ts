@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { MailActions } from '../src/lib/actions'
-import type { JmapClient } from '../src/lib/jmap'
+import type { EmailPlace, JmapClient } from '../src/lib/jmap'
 import { MailStore } from '../src/lib/mailStore'
 import { MessageChanges } from '../src/lib/messageChanges'
 import { NoticeCenter } from '../src/lib/notices.svelte'
@@ -43,8 +43,10 @@ function setUp(folder: string | null = 'in') {
     return value
   }
   const client = {
-    emailPlaces: vi.fn((ids: string[]) => answer(new Map(ids.map((id) => [id, { mailboxIds: elsewhere.get(id) ?? store.get(id)?.mailboxIds ?? [], keywords: [] }])))),
-    patchEmails: vi.fn((patches: Map<string, unknown>) => answer({ updated: [...patches.keys()], failed: [] as string[] })),
+    changePlaces: vi.fn((ids: string[], plan: (id: string, now: EmailPlace) => unknown) => {
+      const updated = ids.filter((id) => plan(id, { mailboxIds: elsewhere.get(id) ?? store.get(id)?.mailboxIds ?? [], keywords: [] }))
+      return answer({ updated, failed: [] as string[] })
+    }),
     moveToMailbox: vi.fn(() => answer(undefined)),
   }
   const guard = new SessionGuard()
@@ -157,7 +159,7 @@ describe('changing messages', () => {
       if (arrived) store.upsert([mail('m-1', putIn)])
       ready('ar')
       await moving
-      expect([...(client.patchEmails.mock.lastCall?.[0].keys() ?? [])]).toEqual([])
+      expect(await client.changePlaces.mock.results[0].value).toEqual({ updated: [], failed: [] })
       expect(after.left).not.toHaveBeenCalled()
       expect(show).not.toHaveBeenCalled()
       expect(showError).not.toHaveBeenCalled()
@@ -171,7 +173,7 @@ describe('changing messages', () => {
     guard.invalidate()
     ready(made)
     await moving
-    expect(client.patchEmails).not.toHaveBeenCalled()
+    expect(client.changePlaces).not.toHaveBeenCalled()
     expect(boxes('m-1')).toEqual(['in'])
     expect(show).not.toHaveBeenCalled()
     expect(showError).not.toHaveBeenCalled()
@@ -188,7 +190,7 @@ describe('changing messages', () => {
     expect(trash.after.askDeleteForever).not.toHaveBeenCalled()
     trash.changes.remove(['m-3'])
     expect(trash.after.askDeleteForever).toHaveBeenCalledWith(['m-3'])
-    expect(trash.client.patchEmails).not.toHaveBeenCalled()
+    expect(trash.client.changePlaces).not.toHaveBeenCalled()
     const inbox = setUp('in')
     inbox.changes.remove(['m-3'])
     expect(inbox.after.askDeleteForever).not.toHaveBeenCalled()
@@ -223,7 +225,7 @@ describe('changing messages', () => {
     const { changes, client, showError } = setUp()
     await changes.move(['m-1'], 'gone')
     expect(await changes.moveStored('m-1', 'gone')).toBe(false)
-    expect(client.patchEmails).not.toHaveBeenCalled()
+    expect(client.changePlaces).not.toHaveBeenCalled()
     expect(client.moveToMailbox).not.toHaveBeenCalled()
     expect(showError.mock.calls).toEqual([['Destination mailbox is unavailable.'], ['Destination mailbox is unavailable.']])
   })
