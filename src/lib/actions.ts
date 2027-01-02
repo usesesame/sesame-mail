@@ -128,31 +128,37 @@ export class MailActions {
   private async change(messages: MailMessage[], target: string, plan: (now: MailMessage, seen: MailMessage) => Placing | null): Promise<MoveResult> {
     const client = this.messageClient()
     const seen = new Map(messages.map((message) => [message.id, message]))
-    const plans = new Map<string, { now: MailMessage; placing: Placing; storedIn: string[] | undefined }>()
+    const plans = new Map<string, { now: MailMessage; placing: Placing }>()
     const planOne = (id: string, place: EmailPlace | null): Placing | null => {
       const before = seen.get(id)
       const now = before && { ...before, ...place }
       const placing = now ? plan(now, before) : null
-      if (now && placing) plans.set(id, { now, placing, storedIn: this.deps.store.getBase(id)?.mailboxIds })
+      if (now && placing) plans.set(id, { now, placing })
       return placing
     }
-    const ids = [...seen.keys()]
-    const { updated, failed } = client
-      ? await client.changePlaces(ids, planOne, () => this.deps.client() === client)
-      : { updated: ids.filter((id) => planOne(id, null)), failed: [] }
-    const result: MoveResult = { moved: updated, failed, target, previous: new Map(), previousKeywords: new Map() }
-    let syncedMeanwhile = false
-    for (const id of updated) {
-      const { now, placing, storedIn } = plans.get(id)!
-      if (this.deps.store.getBase(id)?.mailboxIds === storedIn) this.deps.store.placeLocal([id], () => placing.mailboxIds, placing.keywords)
-      else syncedMeanwhile = true
-      result.previous.set(id, [...(now.mailboxIds ?? [])])
-      if (placing.keywords) {
-        const had = new Set(now.keywords ?? [])
-        result.previousKeywords.set(id, Object.fromEntries(Object.keys(placing.keywords).map((keyword) => [keyword, had.has(keyword)])))
+    const result: MoveResult = { moved: [], failed: [], target, previous: new Map(), previousKeywords: new Map() }
+    const signedIn = () => this.deps.client() === client
+    const show = (moved: string[]) => {
+      if (!signedIn()) return
+      result.moved.push(...moved)
+      for (const id of moved) {
+        const { now, placing } = plans.get(id)!
+        this.deps.store.placeLocal([id], () => placing.mailboxIds, placing.keywords)
+        result.previous.set(id, [...(now.mailboxIds ?? [])])
+        if (placing.keywords) {
+          const had = new Set(now.keywords ?? [])
+          result.previousKeywords.set(id, Object.fromEntries(Object.keys(placing.keywords).map((keyword) => [keyword, had.has(keyword)])))
+        }
       }
     }
-    if (client && (syncedMeanwhile || updated.length + failed.length < ids.length)) void this.deps.refresh().catch(() => undefined)
+    const ids = [...seen.keys()]
+    if (!client) {
+      show(ids.filter((id) => planOne(id, null)))
+      return result
+    }
+    const { failed, retried } = await client.changePlaces(ids, planOne, show, signedIn)
+    result.failed = failed
+    if (retried || result.moved.length + failed.length < ids.length) void this.deps.refresh().catch(() => undefined)
     return result
   }
 
@@ -166,9 +172,11 @@ export class MailActions {
   }
 
   undoMove(result: MoveResult): Promise<MoveResult> {
-    return this.change(this.messages(result.moved), '', (now, before) => {
+    const { trash } = this.deps.store.ids
+    return this.change(this.messages(result.moved), '', (now) => {
       const mailboxIds = result.previous.get(now.id)
-      if (!mailboxIds?.length || !this.unmoved(now, before, [result.target], result.target)) return null
+      const binned = result.target !== trash && now.mailboxIds?.includes(trash)
+      if (!mailboxIds?.length || binned || !now.mailboxIds?.includes(result.target)) return null
       return { mailboxIds, keywords: result.previousKeywords.get(now.id) }
     })
   }
