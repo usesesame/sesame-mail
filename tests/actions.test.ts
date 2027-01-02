@@ -409,13 +409,45 @@ describe('mail actions', () => {
     expect(store.folders.some((folder) => folder.id === projects)).toBe(false)
   })
 
+  it.each([
+    ['in Inbox', { in: true }],
+    ['in Trash and another folder', { tr: true, in: true }],
+  ])('keeps a message that another device put %s after the question to delete it forever', async (_, boxes) => {
+    for (const when of ['before', 'between']) {
+      const { model, actions, store } = await setup((m) => {
+        for (const id of ['e1', 'e2']) m.deliver({ id, mailbox: 'tr', minutes: 1 })
+      })
+      const seen = actions.messages(['e1', 'e2'])
+      const rescue = () => model.update('e1', (email) => { email.mailboxIds = { ...boxes } as Record<string, boolean> })
+      if (when === 'before') rescue()
+      else model.hook = (method) => {
+        if (method !== 'Email/set') return
+        model.hook = null
+        rescue()
+      }
+      expect(await actions.destroyForever(seen)).toEqual({ destroyed: ['e2'], failed: [] })
+      expect(model.emails.get('e1')?.mailboxIds).toEqual(boxes)
+      expect(model.emails.has('e2')).toBe(false)
+      await vi.waitFor(() => expect(store.get('e1')!.mailboxIds?.sort()).toEqual(Object.keys(boxes).sort()))
+    }
+  })
+
+  it('deletes nothing more when the person signs out', async () => {
+    const { model, connection, actions } = await setup((m) => m.deliver({ id: 'e1', mailbox: 'tr', minutes: 1 }))
+    model.hook = (method) => {
+      if (method === 'Email/get') connection.client = null
+    }
+    await expect(actions.destroyForever(actions.messages(['e1']))).rejects.toThrow('Mail is not connected.')
+    expect(model.emails.has('e1')).toBe(true)
+  })
+
   it('deletes forever only what the server destroyed', async () => {
     const { model, actions, store } = await setup((m) => {
       m.deliver({ id: 'e1', mailbox: 'tr', minutes: 1 })
       m.deliver({ id: 'e2', mailbox: 'tr', minutes: 2 })
     })
     model.failKeywordIds.add('e2')
-    expect(await actions.destroyForever(['e1', 'e2'])).toEqual({ destroyed: ['e1'], failed: ['e2'] })
+    expect(await actions.destroyForever(actions.messages(['e1', 'e2']))).toEqual({ destroyed: ['e1'], failed: ['e2'] })
     expect(store.has('e1')).toBe(false)
     expect(store.has('e2')).toBe(true)
   })
@@ -428,6 +460,7 @@ describe('mail actions without a server', () => {
       { id: 'in', name: 'Inbox', role: 'inbox', parentId: null, sortOrder: 0, totalEmails: 0, unreadEmails: 0 },
       { id: 'ar', name: 'Archive', role: 'archive', parentId: null, sortOrder: 0, totalEmails: 0, unreadEmails: 0 },
       { id: 'ju', name: 'Junk', role: 'junk', parentId: null, sortOrder: 0, totalEmails: 0, unreadEmails: 0 },
+      { id: 'tr', name: 'Trash', role: 'trash', parentId: null, sortOrder: 0, totalEmails: 0, unreadEmails: 0 },
     ])
     store.upsert([
       {
@@ -459,7 +492,9 @@ describe('mail actions without a server', () => {
     expect(store.get('d1')!.mailboxIds).toEqual(['in'])
     await actions.junk(['d1'], true)
     expect(store.get('d1')!.keywords).toContain('$junk')
-    expect((await actions.destroyForever(['d1'])).destroyed).toEqual(['d1'])
+    expect((await actions.destroyForever(actions.messages(['d1']))).destroyed).toEqual([])
+    await actions.move(actions.messages(['d1']), 'tr', 'ju')
+    expect((await actions.destroyForever(actions.messages(['d1']))).destroyed).toEqual(['d1'])
     expect(store.get('d1')).toBeUndefined()
     await expect(actions.createFolder('Bills')).rejects.toThrow('Sign in to use this.')
   })

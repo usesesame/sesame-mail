@@ -100,6 +100,18 @@ describe('the small windows in Mail', () => {
     expect(dialogs.shown).toBeNull()
   })
 
+  it('deletes the messages as they were when it asked, and says so when none were left in Trash', async () => {
+    const { dialogs, actions, show, answer } = setUp()
+    dialogs.askDeleteForever(['m-1'])
+    expect(dialogs.shown).toMatchObject({ count: 1 })
+    actions.messages.mockReturnValue([])
+    actions.destroyForever.mockResolvedValueOnce({ destroyed: [], failed: [] })
+    answer()
+    await dialogs.deleteForever()
+    expect(actions.destroyForever).toHaveBeenCalledWith([message])
+    expect(show).toHaveBeenCalledWith('Nothing was deleted. This mail was changed on another device.')
+  })
+
   it('offers to block everyone at a domain only when it is not your own', () => {
     const { dialogs } = setUp()
     dialogs.askBlock(message, [])
@@ -124,7 +136,7 @@ describe('the small windows in Mail', () => {
     actions.destroyForever.mockRejectedValueOnce(new Error('Mail is offline.'))
     dialogs.askDeleteForever(['m-1'])
     await dialogs.deleteForever()
-    expect(dialogs.shown).toMatchObject({ kind: 'forever', ids: ['m-1'], busy: false })
+    expect(dialogs.shown).toMatchObject({ kind: 'forever', count: 1, busy: false })
     expect(after.deleted).not.toHaveBeenCalled()
     expect(show).not.toHaveBeenCalledWith('Deleted forever.')
   })

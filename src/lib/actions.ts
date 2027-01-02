@@ -149,11 +149,11 @@ export class MailActions {
       return placing
     }
     const ids = [...seen.keys()]
-    const { updated, failed } = client
+    const { changed, failed } = client
       ? await client.changePlaces(ids, planOne, () => this.deps.client() === client)
-      : { updated: ids.filter((id) => planOne(id, null)), failed: [] }
-    const result: MoveResult = { moved: updated, failed, target, written: new Map(), previous: new Map(), previousKeywords: new Map() }
-    for (const id of updated) {
+      : { changed: ids.filter((id) => planOne(id, null)), failed: [] }
+    const result: MoveResult = { moved: changed, failed, target, written: new Map(), previous: new Map(), previousKeywords: new Map() }
+    for (const id of changed) {
       const { now, placing } = plans.get(id)!
       this.deps.store.placeLocal([id], () => placing.mailboxIds, placing.keywords)
       result.written.set(id, placing)
@@ -163,7 +163,7 @@ export class MailActions {
         result.previousKeywords.set(id, Object.fromEntries(Object.keys(placing.keywords).map((keyword) => [keyword, had.has(keyword)])))
       }
     }
-    if (client && updated.length < ids.length) void this.deps.refresh().catch(() => undefined)
+    if (client && changed.length < ids.length) void this.deps.refresh().catch(() => undefined)
     return result
   }
 
@@ -195,11 +195,18 @@ export class MailActions {
     })
   }
 
-  async destroyForever(ids: string[]): Promise<{ destroyed: string[]; failed: string[] }> {
+  async destroyForever(messages: MailMessage[]): Promise<{ destroyed: string[]; failed: string[] }> {
     const client = this.messageClient()
-    const result = client ? await client.destroyEmailsBatched(ids) : { destroyed: this.messages(ids).map((message) => message.id), failed: [] }
-    this.deps.store.removeLocal(result.destroyed)
-    return result
+    const { trash } = this.deps.store.ids
+    const seen = new Map(messages.map((message) => [message.id, message.mailboxIds ?? []]))
+    const onlyAsSeen = (id: string, now: string[]) => now.includes(trash) && now.every((box) => seen.get(id)?.includes(box))
+    const ids = [...seen.keys()]
+    const { changed, failed } = client
+      ? await client.changePlaces(ids, (id, now) => (onlyAsSeen(id, now.mailboxIds) ? 'destroy' : null), () => this.deps.client() === client)
+      : { changed: ids.filter((id) => onlyAsSeen(id, seen.get(id) ?? [])), failed: [] }
+    this.deps.store.removeLocal(changed)
+    if (client && changed.length < ids.length) void this.deps.refresh().catch(() => undefined)
+    return { destroyed: changed, failed }
   }
 
   async roleFolder(role: 'archive' | 'snoozed'): Promise<string> {

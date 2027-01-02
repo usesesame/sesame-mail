@@ -44,8 +44,8 @@ function setUp(folder: string | null = 'in') {
   }
   const client = {
     changePlaces: vi.fn((ids: string[], plan: (id: string, now: EmailPlace) => unknown) => {
-      const updated = ids.filter((id) => plan(id, { mailboxIds: elsewhere.get(id) ?? store.get(id)?.mailboxIds ?? [], keywords: [] }))
-      return answer({ updated, failed: [] as string[] })
+      const changed = ids.filter((id) => plan(id, { mailboxIds: elsewhere.get(id) ?? store.get(id)?.mailboxIds ?? [], keywords: [] }))
+      return answer({ changed, failed: [] as string[] })
     }),
     moveToMailbox: vi.fn(() => answer(undefined)),
   }
@@ -170,7 +170,7 @@ describe('changing messages', () => {
       if (arrived) store.upsert([mail('m-1', putIn)])
       ready('ar')
       await moving
-      expect(await client.changePlaces.mock.results[0].value).toEqual({ updated: [], failed: [] })
+      expect(await client.changePlaces.mock.results[0].value).toEqual({ changed: [], failed: [] })
       expect(after.left).not.toHaveBeenCalled()
       expect(show).not.toHaveBeenCalled()
       expect(showError).not.toHaveBeenCalled()

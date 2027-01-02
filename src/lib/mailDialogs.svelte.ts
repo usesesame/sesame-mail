@@ -17,7 +17,7 @@ interface Work {
 export type MailDialog =
   | ({ kind: 'folder'; mode: 'create' | 'rename'; folderId: string; name: string } & Work)
   | ({ kind: 'deleteFolder'; folderId: string; name: string; messages: number } & Work)
-  | { kind: 'forever'; ids: string[]; busy: boolean }
+  | { kind: 'forever'; count: number; busy: boolean; destroy: () => ReturnType<MailActions['destroyForever']> }
   | ({ kind: 'block'; email: string; domain: string; choice: 'address' | 'domain'; ids: string[]; foreign: string | null; blocked: string[]; checked: boolean } & Work)
   | ({ kind: 'snooze'; at: string; snooze: (until: Date) => Promise<MoveResult> } & Work)
   | { kind: 'move'; move: (folderId: string) => void }
@@ -114,22 +114,25 @@ export class MailDialogs {
   }
 
   askDeleteForever(ids: string[]): void {
-    this.shown = { kind: 'forever', ids, busy: false }
+    const { actions } = this.deps
+    const seen = actions.messages(ids)
+    this.shown = { kind: 'forever', count: seen.length, busy: false, destroy: () => actions.destroyForever(seen) }
   }
 
   async deleteForever(): Promise<void> {
     const current = this.shown
     if (current?.kind !== 'forever') return
-    const { actions, guard, notices } = this.deps
+    const { guard, notices } = this.deps
     const openId = this.deps.openMessage()
     current.busy = true
     const gen = guard.snapshot()
     try {
-      const result = await actions.destroyForever(current.ids)
+      const result = await current.destroy()
       if (!guard.isCurrent(gen)) return
       this.shown = null
       this.deps.deleted(result.destroyed, openId)
       if (result.failed.length) notices.showError(`${plural(result.failed.length, 'message', 'messages')} could not be deleted.`)
+      else if (!result.destroyed.length) notices.show('Nothing was deleted. This mail was changed on another device.')
       else notices.show(result.destroyed.length === 1 ? 'Deleted forever.' : `${result.destroyed.length} messages deleted forever.`)
     } catch (err) {
       if (!guard.isCurrent(gen)) return

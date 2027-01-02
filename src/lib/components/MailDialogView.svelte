@@ -56,7 +56,7 @@
   </Dialog>
 {:else if shown?.kind === 'forever'}
   <Dialog title="Delete forever" onclose={close}>
-    <p class="dialog-text">Delete {plural(shown.ids.length, 'message', 'messages')} forever? This cannot be undone.</p>
+    <p class="dialog-text">Delete {plural(shown.count, 'message', 'messages')} forever? This cannot be undone.</p>
     <div class="modal-actions">
       <button type="button" class="secondary-button" onclick={close}>Cancel</button>
       <button type="button" class="danger-button" disabled={shown.busy} onclick={() => void dialogs.deleteForever()}>Delete forever</button>

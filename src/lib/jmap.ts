@@ -1295,34 +1295,34 @@ export class JmapClient {
 
   async changePlaces(
     ids: string[],
-    plan: (id: string, now: EmailPlace) => EmailPatch | null,
+    plan: (id: string, now: EmailPlace) => EmailPatch | 'destroy' | null,
     stillWanted: () => boolean,
-  ): Promise<{ updated: string[]; failed: string[] }> {
+  ): Promise<{ changed: string[]; failed: string[] }> {
     const session = await this.discover()
     const clean = [...new Set(ids.filter((id) => isSafePathToken(id)))]
     const size = Math.min(session.maxObjectsInGet, session.maxObjectsInSet)
-    const updated: string[] = []
+    const changed: string[] = []
     const failed: string[] = []
     for (let start = 0; start < clean.length; start += size) {
       try {
         const result = await this.changeUnmoved(session.accountId, clean.slice(start, start + size), plan, stillWanted)
-        updated.push(...result.updated)
+        changed.push(...result.changed)
         failed.push(...result.failed)
       } catch (err) {
-        if (!updated.length || !stillWanted()) throw err
+        if (!changed.length || !stillWanted()) throw err
         failed.push(...clean.slice(start))
         break
       }
     }
-    return { updated, failed }
+    return { changed, failed }
   }
 
   private async changeUnmoved(
     accountId: string,
     ids: string[],
-    plan: (id: string, now: EmailPlace) => EmailPatch | null,
+    plan: (id: string, now: EmailPlace) => EmailPatch | 'destroy' | null,
     stillWanted: () => boolean,
-  ): Promise<{ updated: string[]; failed: string[] }> {
+  ): Promise<{ changed: string[]; failed: string[] }> {
     const ask = async (method: string, args: Record<string, unknown>) => {
       if (!stillWanted()) throw new Error('Mail is not connected.')
       return (await this.callUnchecked([[method, { accountId, ...args }, 'c0']]))[0]?.[1]
@@ -1331,20 +1331,23 @@ export class JmapClient {
     for (let attempt = 0; attempt < MOVE_ATTEMPTS; attempt += 1) {
       const { state, places } = readPlaces(await ask('Email/get', { ids, properties: ['id', 'mailboxIds', 'keywords'] }), ids)
       const patches = new Map<string, EmailPatch>()
+      const destroy: string[] = []
       for (const [id, place] of places) {
-        const patch = plan(id, place)
-        if (patch) patches.set(id, patch)
+        const change = plan(id, place)
+        if (change === 'destroy') destroy.push(id)
+        else if (change) patches.set(id, change)
       }
-      planned = [...patches.keys()]
+      planned = [...patches.keys(), ...destroy]
       if (!planned.length) break
       try {
-        const done = (await ask('Email/set', { ifInState: state, update: Object.fromEntries(emailUpdates(patches)) }))?.updated ?? {}
-        return { updated: planned.filter((id) => Object.hasOwn(done, id)), failed: planned.filter((id) => !Object.hasOwn(done, id)) }
+        const answer = await ask('Email/set', { ifInState: state, update: Object.fromEntries(emailUpdates(patches)), destroy })
+        const done = new Set([...Object.keys(answer?.updated ?? {}), ...(Array.isArray(answer?.destroyed) ? answer.destroyed : [])])
+        return { changed: planned.filter((id) => done.has(id)), failed: planned.filter((id) => !done.has(id)) }
       } catch (err) {
         if (!(err instanceof JmapMethodError && err.type === 'stateMismatch')) throw err
       }
     }
-    return { updated: [], failed: planned }
+    return { changed: [], failed: planned }
   }
 
   async patchEmails(patches: Map<string, EmailPatch>): Promise<{ updated: string[]; failed: string[] }> {
@@ -1359,20 +1362,6 @@ export class JmapClient {
       for (const [id] of chunk) (Object.hasOwn(done, id) ? updated : failed).push(id)
     }
     return { updated, failed }
-  }
-
-  async destroyEmailsBatched(ids: string[]): Promise<{ destroyed: string[]; failed: string[] }> {
-    const session = await this.discover()
-    const clean = [...new Set(ids.filter((id) => isSafePathToken(id)))]
-    const destroyed: string[] = []
-    const failed: string[] = []
-    for (let start = 0; start < clean.length; start += session.maxObjectsInSet) {
-      const chunk = clean.slice(start, start + session.maxObjectsInSet)
-      const responses = await this.callUnchecked([['Email/set', { accountId: session.accountId, destroy: chunk }, 'd0']])
-      const done = new Set((responses[0]?.[1]?.destroyed as unknown[] | undefined)?.filter((id): id is string => typeof id === 'string') ?? [])
-      for (const id of chunk) (done.has(id) ? destroyed : failed).push(id)
-    }
-    return { destroyed, failed }
   }
 
   async createMailbox(input: { name: string; parentId?: string | null; role?: 'archive' | 'snoozed' }): Promise<string> {
