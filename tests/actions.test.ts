@@ -226,6 +226,17 @@ describe('mail actions', () => {
     expect(model.emails.get('e1')!.keywords).toEqual({ [later]: true })
   })
 
+  it('does not ask again at once when the server refuses to end a snooze', async () => {
+    const { model, actions } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const until = new Date(Date.now() + 60_000)
+    await actions.snooze(['e1'], until, 'in')
+    model.failKeywordIds.add('e1')
+    const before = model.methods.length
+    expect(await actions.wakeDue(until.getTime() + 1)).toEqual([])
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(model.methods.slice(before)).toEqual(['Email/get', 'Email/set'])
+  })
+
   it('leaves a message alone that moved while the Snoozed folder was being made', async () => {
     const { model, actions } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
     const bills = await actions.createFolder('Bills')
