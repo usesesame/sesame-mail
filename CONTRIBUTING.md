@@ -19,6 +19,15 @@ requests. Tests use invented people at `example.test` addresses.
 If a secret reaches a branch, replace it. Amending the commit does not make it
 private again.
 
+## Where things are
+
+- `src/App.svelte` is the main screen, and `src/lib/components/` holds the
+  smaller ones.
+- `src/lib/` holds the rest, such as encryption, sync, search and sending.
+- `design/` holds the shared Sesame colours, type and fonts.
+- `scripts/` checks the build settings and writes the security headers.
+- `tests/` runs against a made-up mail server.
+
 ## Run the tests
 
 Install Node.js 26.13.1 and run `npm ci` first. Then run the checks near your
