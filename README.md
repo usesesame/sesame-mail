@@ -1,114 +1,102 @@
-# Sesame Mail
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.png">
+    <img src="docs/hero-light.png" alt="The Sesame logo and the words Letters, not postcards. Below them Sesame Mail on a computer and on a phone, with sample mail">
+  </picture>
+</h1>
 
-This is the web app for Sesame Mail. It encrypts and decrypts mail in the
-browser with OpenPGP. When people with a Sesame key write to each other, the
-mail server gets the message already encrypted.
+<p align="center">
+  <b>Ordinary email is a postcard. The servers that carry it can read it.</b><br>
+  Write to someone else with a Sesame key, and your browser can seal the letter<br>
+  before it leaves your computer.
+</p>
 
-Mail is still being built and is not open to everyone yet. Nobody independent
-has reviewed it, so don't rely on it for mail you can't afford to lose or
-expose.
+<p align="center">
+  <a href="#try-it-in-two-commands"><b>Try it</b></a>
+  &nbsp;·&nbsp;
+  <a href="#what-the-server-can-still-see">What the server sees</a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/usesesame/sesame-desktop">Sesame for your passwords</a>
+  &nbsp;·&nbsp;
+  <a href="https://usesesame.app">Website</a>
+</p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screens-dark.png">
-  <img src="docs/screens-light.png" alt="An open encrypted message in Sesame Mail on a computer, and the inbox on a phone, with sample mail">
-</picture>
+Sesame Mail is still being built, and it is open to people with an invitation for
+now. Don't rely on it yet for mail you can't afford to lose or expose. You can try
+it with sample mail today.
 
-## Try it
+## A calm place for your mail
 
-You need Node.js 26.13.1. This starts Mail with sample messages, and needs no
-account or server.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/compose-dark.png">
+        <img src="docs/compose-light.png" alt="A new message marked End-to-end encrypted">
+      </picture>
+      <br><b>Look for the label</b><br>
+      It says whether your message is end-to-end encrypted before you send it. If
+      someone's key has changed, Mail stops and asks you first.
+    </td>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/parcels-dark.png">
+        <img src="docs/parcels-light.png" alt="The Packages view with a parcel that arrives today">
+      </picture>
+      <br><b>Where is my parcel?</b><br>
+      Packages, receipts, sign-in codes and newsletters each get a view of their
+      own. Nothing is moved, so each message stays
+      in its folder too.
+    </td>
+  </tr>
+</table>
+
+- **Sealed needs everyone's key.** Mail seals a message when your key is unlocked and
+  it can check and use the key of everyone you write to. If one is missing or can't
+  be checked, the message can go out as ordinary email, so look at the label first.
+- **Changed your mind?** Undo a send, send it later, or snooze a message until
+  you have time for it.
+- **Hand out an alias, not your address.** When a shop gets annoying, turn that
+  alias off.
+- **Search stays with you.** Mail searches on your own device. It finds the text of a
+  sealed message once you have opened it.
+- **Pictures wait for you.** Remote images can tell the sender that you opened a
+  message, so Mail asks first.
+
+## Try it in two commands
+
+You need Node.js 26.13.1. No account, no server, just sample mail.
 
 ```sh
 npm ci
 npm run dev -- --mode demo
 ```
 
-Then open `http://127.0.0.1:4177`.
-
-## What it does
-
-- Encrypts a message in the browser when every recipient has a Sesame key and
-  yours is unlocked, and warns you if someone's key has changed.
-- Tells you before you send when a message won't be end-to-end encrypted.
-- Groups mail into conversations, with folders, stars, snooze, undo send and
-  send later.
-- Searches the whole mailbox on your device, with terms such as `from:`,
-  `in:` and `has:attachment`. The text of an encrypted message can be found once
-  you have opened it.
-- Finds sign-in codes, newsletters, packages and receipts on your device and
-  gives each its own view.
-- Gives you aliases, filters, an automatic reply and passwords for other mail
-  apps.
-- Waits for your yes before it loads remote images.
+Then open `http://127.0.0.1:4177` and click around. Is a `VITE_SESAME_` setting for a
+real server set in your terminal or an `.env` file? Remove it first, or this can
+start a real sign-in.
 
 ## What the server can still see
 
-- Who sends and receives each message, and when.
-- The subject of most mail. Encrypted mail sent from Sesame hides it.
-- The text of mail from outside while it arrives, unless the sender encrypted
-  it. The server normally stores it encrypted with your key.
-- The text of mail you send to people without a Sesame key, while it goes out.
+An envelope still has an address on it. The server can see:
+
+- who writes to whom, and when
+- the subject of most mail, though sealed mail from Sesame hides it
+- mail from outside while it arrives, unless the sender sealed it. It is normally
+  stored encrypted with your key
+- mail you send to people without a Sesame key, while it goes out
 
 The [privacy policy](https://usesesame.app/privacy) has the full list.
 
-## Run it with real mail
+## Find your way
 
-Mail needs two servers, and has none of its own:
-
-- [sesame-server](https://github.com/usesesame/sesame-server) handles sign-in,
-  addresses, keys and settings. Its
-  [deployment guide](https://github.com/usesesame/sesame-server/blob/main/DEPLOYMENT.md)
-  explains how to turn Mail on.
-- [sesame-mail-engine](https://github.com/usesesame/sesame-mail-engine) stores,
-  receives and sends the mail. Mail talks to it over JMAP.
-
-Tell the build where they are. It stops if a required setting is missing.
-
-| Setting | What it is |
+| You want to | Go to |
 | --- | --- |
-| `VITE_SESAME_OIDC_ISSUER` | Address of the server that signs people in |
-| `VITE_SESAME_ACCOUNT_API_URL` | Address of the account API |
-| `VITE_SESAME_ACCOUNT_ORIGIN` | Address of the account website |
-| `VITE_SESAME_JMAP_URL` | Address of the mail engine |
-| `VITE_SESAME_MAIL_DOMAIN` | Domain of the mail addresses |
-| `VITE_SESAME_MAIL_HOSTNAME` | Host name the mail engine uses for itself |
-| `VITE_SESAME_OIDC_CLIENT_ID` | Optional, `sesame-mail` when empty |
+| Run it with real mail | [Self-hosting](SELF-HOSTING.md) |
+| Report a security problem | [Security](SECURITY.md) |
+| Fix or improve something | [Contributing](CONTRIBUTING.md) |
+| See the servers behind it | [Accounts](https://github.com/usesesame/sesame-server) and [mail engine](https://github.com/usesesame/sesame-mail-engine) |
 
-These values end up in the public JavaScript, so never put a secret in them.
-Pass each one to Docker with `--build-arg`:
-
-```sh
-docker build -t sesame-mail \
-  --build-arg VITE_SESAME_OIDC_ISSUER=https://api.example.com \
-  --build-arg VITE_SESAME_ACCOUNT_API_URL=https://api.example.com \
-  --build-arg VITE_SESAME_ACCOUNT_ORIGIN=https://account.example.com \
-  --build-arg VITE_SESAME_JMAP_URL=https://engine.example.com \
-  --build-arg VITE_SESAME_MAIL_DOMAIN=example.com \
-  --build-arg VITE_SESAME_MAIL_HOSTNAME=mx.example.com .
-```
-
-The image serves the app on port 8080 without root and sets its security
-headers. Put a proxy with HTTPS in front of it.
-
-## Project structure
-
-- `src/App.svelte` is the main screen, and `src/lib/components/` holds the
-  smaller ones.
-- `src/lib/` holds the rest, such as encryption, sync, search and sending.
-- `design/` holds the shared Sesame colours, type and fonts.
-- `scripts/` checks the build settings and writes the security headers.
-- `tests/` runs against a made-up mail server.
-
-[CONTRIBUTING.md](CONTRIBUTING.md) explains the tests and the rules for changes.
-
-## Licence and security
-
-Sesame Mail is licensed under the
-[GNU Affero General Public License v3.0 or later](LICENSE). The fonts in
-`design/fonts` keep their own Open Font License. A modified build can't present
-itself as official Sesame, and the
-[trademark policy](https://github.com/usesesame/sesame-desktop/blob/main/TRADEMARKS.md)
-says what it must rename.
-
-Report security problems through [SECURITY.md](SECURITY.md), not a public issue.
-Use made-up mail in examples, screenshots and bug reports.
+Sesame Mail is free software under the [AGPL 3.0 or later](LICENSE). The fonts in
+`design/fonts` keep their own Open Font License. If you share your own version,
+[give it its own name](https://github.com/usesesame/sesame-desktop/blob/main/TRADEMARKS.md).
