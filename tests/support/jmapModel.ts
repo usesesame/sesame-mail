@@ -204,6 +204,7 @@ export class JmapModel {
         return [name, { accountId: 'b', state: `s${this.emailState}`, list, notFound: ids.filter((id) => !this.emails.has(id)) }]
       }
       case 'Email/set': {
+        if (args.ifInState !== undefined && args.ifInState !== `s${this.emailState}`) return ['error', { type: 'stateMismatch' }]
         const update = (args.update ?? {}) as Record<string, Record<string, unknown>>
         const updated: Record<string, null> = {}
         const notUpdated: Record<string, unknown> = {}
