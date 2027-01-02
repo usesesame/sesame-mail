@@ -248,7 +248,7 @@ describe('mail actions', () => {
   it('does not ask again at once when the server refuses to end a snooze', async () => {
     const { model, actions } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
     const until = new Date(Date.now() + 60_000)
-    await actions.snooze(['e1'], until, 'in')
+    await actions.snooze(actions.messages(['e1']), until, 'in')
     model.failKeywordIds.add('e1')
     const before = model.methods.length
     expect(await actions.wakeDue(until.getTime() + 1)).toEqual([])
