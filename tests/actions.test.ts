@@ -212,9 +212,56 @@ describe('mail actions', () => {
     expect((await actions.move(actions.messages(['e1']), archive, 'in')).moved).toEqual(['e1'])
     expect(model.emails.get('e1')!.mailboxIds).toEqual({ [archive]: true })
     arriving = Infinity
+    const before = model.methods.length
     const stuck = await actions.move(actions.messages(['e1']), 'in', archive)
     expect([stuck.moved, stuck.failed]).toEqual([[], ['e1']])
+    expect(model.methods.slice(before).filter((method) => method === 'Email/set')).toHaveLength(10)
     expect(model.emails.get('e1')!.mailboxIds).toEqual({ [archive]: true })
+    expect(store.get('e1')!.mailboxIds).toEqual([archive])
+  })
+
+  it('keeps a message where another device put it back while a large move tries again', async () => {
+    const { model, actions, store, sync } = await setup((m) => {
+      m.maxObjectsInSet = 1
+      for (const id of ['e1', 'e2']) m.deliver({ id, minutes: 1 })
+    })
+    const bills = await actions.createFolder('Bills')
+    model.hook = async (method) => {
+      if (method !== 'Email/set' || !model.emails.get('e1')!.mailboxIds.tr) return
+      model.hook = null
+      model.update('e1', (email) => { email.mailboxIds = { [bills]: true } })
+      await sync.delta()
+    }
+    const result = await actions.move(actions.messages(['e1', 'e2']), store.ids.trash, 'in')
+    expect(model.hook).toBeNull()
+    expect(result.moved).toEqual(['e1', 'e2'])
+    expect(store.get('e1')!.mailboxIds).toEqual([bills])
+    expect(store.get('e2')!.mailboxIds).toEqual([store.ids.trash])
+    expect((await actions.undoMove(result)).moved).toEqual(['e2'])
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ [bills]: true })
+  })
+
+  it('looks again after a move when a sync came in between', async () => {
+    const { model, actions, store } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const archive = await actions.roleFolder('archive')
+    const before = store.get('e1')!
+    model.hook = (method) => {
+      if (method !== 'Email/set') return
+      model.hook = null
+      store.upsert([{ ...before, mailboxIds: ['in'] }])
+    }
+    expect((await actions.move(actions.messages(['e1']), archive, 'in')).moved).toEqual(['e1'])
+    await vi.waitFor(() => expect(store.get('e1')!.mailboxIds).toEqual([archive]))
+  })
+
+  it('shows the move at once when only the text of the message loaded in between', async () => {
+    const { model, actions, store } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const archive = await actions.roleFolder('archive')
+    model.hook = (method) => {
+      if (method === 'Email/set') store.addBodies([{ ...store.get('e1')!, textBody: 'Fictional text', bodyLoaded: true }])
+    }
+    await actions.move(actions.messages(['e1']), archive, 'in')
+    expect(store.get('e1')!.textBody).toBe('Fictional text')
     expect(store.get('e1')!.mailboxIds).toEqual([archive])
   })
 

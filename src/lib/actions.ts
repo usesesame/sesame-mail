@@ -140,12 +140,12 @@ export class MailActions {
   private async change(messages: MailMessage[], target: string, plan: (now: MailMessage, seen: MailMessage) => Placing | null): Promise<MoveResult> {
     const client = this.messageClient()
     const seen = new Map(messages.map((message) => [message.id, message]))
-    const plans = new Map<string, { now: MailMessage; placing: Placing }>()
+    const plans = new Map<string, { now: MailMessage; placing: Placing; storedIn: string[] | undefined }>()
     const planOne = (id: string, place: EmailPlace | null): Placing | null => {
       const before = seen.get(id)
       const now = before && { ...before, ...place }
       const placing = now ? plan(now, before) : null
-      if (now && placing) plans.set(id, { now, placing })
+      if (now && placing) plans.set(id, { now, placing, storedIn: this.deps.store.getBase(id)?.mailboxIds })
       return placing
     }
     const ids = [...seen.keys()]
@@ -153,9 +153,11 @@ export class MailActions {
       ? await client.changePlaces(ids, planOne, () => this.deps.client() === client)
       : { changed: ids.filter((id) => planOne(id, null)), failed: [] }
     const result: MoveResult = { moved: changed, failed, target, written: new Map(), previous: new Map(), previousKeywords: new Map() }
+    let syncedMeanwhile = false
     for (const id of changed) {
-      const { now, placing } = plans.get(id)!
-      this.deps.store.placeLocal([id], () => placing.mailboxIds, placing.keywords)
+      const { now, placing, storedIn } = plans.get(id)!
+      if (this.deps.store.getBase(id)?.mailboxIds === storedIn) this.deps.store.placeLocal([id], () => placing.mailboxIds, placing.keywords)
+      else syncedMeanwhile = true
       result.written.set(id, placing)
       result.previous.set(id, [...(now.mailboxIds ?? [])])
       if (placing.keywords) {
@@ -163,7 +165,7 @@ export class MailActions {
         result.previousKeywords.set(id, Object.fromEntries(Object.keys(placing.keywords).map((keyword) => [keyword, had.has(keyword)])))
       }
     }
-    if (client && changed.length + failed.length < ids.length) void this.deps.refresh().catch(() => undefined)
+    if (client && (syncedMeanwhile || changed.length + failed.length < ids.length)) void this.deps.refresh().catch(() => undefined)
     return result
   }
 
