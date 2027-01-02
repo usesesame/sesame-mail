@@ -130,6 +130,7 @@ export class MailDialogs {
       this.shown = null
       this.deps.deleted(result.destroyed, openId)
       if (result.failed.length) notices.showError(`${plural(result.failed.length, 'message', 'messages')} could not be deleted.`)
+      else if (result.kept.length) notices.show(result.kept.length === 1 ? '1 message is in another folder and was kept.' : `${result.kept.length} messages are in another folder and were kept.`)
       else notices.show(result.destroyed.length === 1 ? 'Deleted forever.' : `${result.destroyed.length} messages deleted forever.`)
     } catch (err) {
       if (!guard.isCurrent(gen)) return

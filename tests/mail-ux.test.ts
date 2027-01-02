@@ -631,30 +631,23 @@ describe('drafts', () => {
 
 describe('storage', () => {
   it('empties only messages that are in Trash alone', async () => {
-    let round = 0
+    const boxes: Record<string, Record<string, boolean>> = {
+      a: { 'mb-trash': true },
+      b: { 'mb-trash': true, 'mb-in': true },
+      c: { 'mb-trash': true, 'mb-arch': false },
+      '../d': { 'mb-trash': true },
+    }
     const { client, calls } = fakeEngine({
       api: (batch) => {
-        if (batch[0][0] === 'Email/set') return [['Email/set', { destroyed: (batch[0][1].destroy as string[]) ?? [] }, 'x0']]
-        round += 1
-        const list =
-          round === 1
-            ? [
-                { id: 'a', mailboxIds: { 'mb-trash': true } },
-                { id: 'b', mailboxIds: { 'mb-trash': true, 'mb-in': true } },
-                { id: 'c', mailboxIds: { 'mb-trash': true, 'mb-arch': false } },
-                { id: '../d', mailboxIds: { 'mb-trash': true } },
-                { mailboxIds: { 'mb-trash': true } },
-              ]
-            : [{ id: 'b', mailboxIds: { 'mb-trash': true, 'mb-in': true } }]
-        return [
-          ['Email/query', { ids: list.map((item) => item.id) }, 'q0'],
-          ['Email/get', { list }, 'g0'],
-        ]
+        const [name, args] = batch[0]
+        if (name === 'Email/set') return [[name, { destroyed: args.destroy }, 'd0']]
+        if (name === 'Email/query') return [[name, { ids: args.position ? [] : Object.keys(boxes) }, 'q0']]
+        return [[name, { state: 's1', list: (args.ids as string[]).map((id) => ({ id, mailboxIds: boxes[id] })), notFound: [] }, 'g0']]
       },
     })
-    expect((await client.emptyMailbox('mb-trash')).deleted).toBe(2)
-    const destroys = calls.filter((batch) => batch[0][0] === 'Email/set').map((batch) => batch[0][1].destroy)
-    expect(destroys).toEqual([['a', 'c']])
+    expect(await client.emptyMailbox('mb-trash')).toEqual({ deleted: 2, kept: 2 })
+    const destroys = calls.filter((batch) => batch[0][0] === 'Email/set').map((batch) => [batch[0][1].destroy, batch[0][1].ifInState])
+    expect(destroys).toEqual([[['a', 'c'], 's1']])
     await expect(client.emptyMailbox(' ')).rejects.toThrow('Trash folder is unavailable.')
   })
 
@@ -1101,35 +1094,22 @@ describe('review fixes', () => {
       { id: 'gone-1', mailboxIds: { 'mb-trash': true } },
       { id: 'gone-2', mailboxIds: { 'mb-trash': true } },
     ]
-    const { client } = fakeEngine({
+    const answers = (destroy: (ids: string[]) => string[] | null) => fakeEngine({
       api: (batch) => {
-        if (batch[0][0] === 'Email/set') {
-          const ids = batch[0][1].destroy as string[]
-          store = store.filter((item) => !ids.includes(item.id))
-          return [['Email/set', { destroyed: ids }, 'x0']]
-        }
-        const query = batch[0][1] as { position?: number; limit: number }
-        const list = store.slice(query.position ?? 0, (query.position ?? 0) + query.limit)
-        return [
-          ['Email/query', { ids: list.map((item) => item.id) }, 'q0'],
-          ['Email/get', { list }, 'g0'],
-        ]
+        const [name, args] = batch[0]
+        if (name === 'Email/set') return [[name, { destroyed: destroy(args.destroy as string[]) }, 'd0']]
+        const from = Number(args.position ?? 0)
+        if (name === 'Email/query') return [[name, { ids: store.slice(from, from + Number(args.limit)).map((item) => item.id) }, 'q0']]
+        return [[name, { state: 's1', list: store.filter((item) => (args.ids as string[]).includes(item.id)), notFound: [] }, 'g0']]
       },
-    })
-    expect((await client.emptyMailbox('mb-trash')).deleted).toBe(2)
+    }).client
+    expect(await answers(() => null).emptyMailbox('mb-trash')).toEqual({ deleted: 0, kept: 502 })
+    const emptied = await answers((ids) => {
+      store = store.filter((item) => !ids.includes(item.id))
+      return ids
+    }).emptyMailbox('mb-trash')
+    expect(emptied).toEqual({ deleted: 2, kept: 500 })
     expect(store).toHaveLength(500)
-
-    const refusing = fakeEngine({
-      api: (batch) => {
-        if (batch[0][0] === 'Email/set') return [['Email/set', { destroyed: null }, 'x0']]
-        const list = [{ id: 'stuck', mailboxIds: { 'mb-trash': true } }]
-        return [
-          ['Email/query', { ids: ['stuck'] }, 'q0'],
-          ['Email/get', { list }, 'g0'],
-        ]
-      },
-    })
-    expect(await refusing.client.emptyMailbox('mb-trash', 2)).toEqual({ deleted: 0, kept: 2 })
   })
 
   it('loads storage again after Trash is emptied', async () => {

@@ -22,7 +22,7 @@ function setUp() {
   const show = vi.spyOn(notices, 'show')
   const server = { blockSender: later(undefined), getServerSettings: later({ foreignScript: null, blocked: [] as Array<{ address: string }> }) }
   const actions = {
-    destroyForever: later({ destroyed: ['m-1'], failed: [] }),
+    destroyForever: later({ destroyed: ['m-1'], kept: [] as string[], failed: [] }),
     snooze: later(moved),
     createFolder: later('f-2'),
     renameFolder: later(undefined),
@@ -111,5 +111,18 @@ describe('the small windows in Mail', () => {
     expect(dialogs.shown).toMatchObject({ kind: 'forever', ids: ['m-1'], busy: false })
     expect(after.deleted).not.toHaveBeenCalled()
     expect(show).not.toHaveBeenCalledWith('Deleted forever.')
+  })
+
+  it.each([
+    [['m-1'], [], '1 message is in another folder and was kept.'],
+    [['m-1', 'm-2'], ['m-3'], '2 messages are in another folder and were kept.'],
+  ])('says when mail was kept instead of deleted', async (kept, destroyed, words) => {
+    const { dialogs, actions, after, show } = setUp()
+    actions.destroyForever.mockResolvedValueOnce({ destroyed, kept, failed: [] })
+    dialogs.askDeleteForever([...kept, ...destroyed])
+    await dialogs.deleteForever()
+    expect(dialogs.shown).toBeNull()
+    expect(after.deleted).toHaveBeenCalledWith(destroyed, expect.anything())
+    expect(show.mock.calls.map(([said]) => said)).toEqual([words])
   })
 })

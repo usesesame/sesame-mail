@@ -1,4 +1,4 @@
-import type { EmailPatch, JmapClient } from './jmap'
+import type { EmailPatch, JmapClient, TrashDeletion } from './jmap'
 import type { MailStore } from './mailStore'
 import { dueToWake, folderNameProblem, junkChange, nextWakeTime, wakeKeyword, wakeKeywords } from './organise'
 import type { MailMessage } from './types'
@@ -187,10 +187,11 @@ export class MailActions {
     })
   }
 
-  async destroyForever(ids: string[]): Promise<{ destroyed: string[]; failed: string[] }> {
+  async destroyForever(ids: string[]): Promise<TrashDeletion> {
     const client = this.messageClient()
-    const result = client ? await client.destroyEmailsBatched(ids) : { destroyed: this.messages(ids).map((message) => message.id), failed: [] }
+    const result = client ? await client.deleteFromTrash(ids, this.deps.store.ids.trash) : { destroyed: this.messages(ids).map((message) => message.id), kept: [], failed: [] }
     this.deps.store.removeLocal(result.destroyed)
+    if (result.kept.length) void this.deps.refresh().catch(() => undefined)
     return result
   }
 
