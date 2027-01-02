@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.svelte'
 import { ListChoice } from '../src/lib/listChoice.svelte'
-import { ACCOUNT_API, ADDRESS, FakeServer, endLiveSession, json, startLiveSession } from './support/liveServer'
+import { ACCOUNT_API, ADDRESS, FakeServer, JMAP, endLiveSession, json, startLiveSession } from './support/liveServer'
 
 vi.mock('../src/lib/navigate', () => ({ navigateTo: () => undefined }))
 
@@ -924,6 +924,56 @@ describe('message actions', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Delete for good' }))
     await waitFor(() => expect(stored('old')).toBeUndefined())
     expect(boxesOf('big')).toEqual(['mb-in', 'mb-work'])
+  })
+
+  it('moves a large message from Storage on the second try when another device had moved it', async () => {
+    server.mailboxes!.push({ id: 'mb-work', name: 'Work' })
+    const big = mail('big', 'mb-sent', 2, { size: 24_800_000 })
+    server.messages = [mail('m1', 'mb-in', 1), big]
+    await signIn('m1')
+    await fireEvent.click(document.querySelector('.storage-meter') as HTMLElement)
+    const move = await screen.findByRole('button', { name: 'Move Subject big to Trash' })
+    big.mailboxIds = { 'mb-work': true }
+    await fireEvent.click(move)
+    await screen.findAllByText('1 message had changed and was left alone.')
+    expect(boxesOf('big')).toEqual(['mb-work'])
+    await waitFor(() => expect(document.querySelector('.storage-row')?.textContent).toContain('Archive'))
+    await fireEvent.click(screen.getByRole('button', { name: 'Move Subject big to Trash' }))
+    await waitFor(() => expect(boxesOf('big')).toEqual(['mb-trash']))
+  })
+
+  it.each(['Email/query', 'Email/get'])('deletes nothing when another tab signs out while Empty Trash waits for %s', async (during) => {
+    server.messages = [mail('m1', 'mb-in', 1), mail('old', 'mb-trash', 1)]
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    let emptying = false
+    let waiting = false
+    server.route(`POST ${JMAP}/jmap/api`, async (_url, _init, body) => {
+      const [[method, args]] = (body as { methodCalls: Array<[string, { ids?: string[]; filter?: { inMailbox?: string } }]> }).methodCalls
+      if (emptying && method === during && (args.filter?.inMailbox === 'mb-trash' || args.ids?.includes('old'))) {
+        waiting = true
+        await held
+      }
+      return server.handleJmap(body)
+    })
+    const other = new BroadcastChannel('sesame-mail')
+    try {
+      await signIn('m1')
+      await fireEvent.click(document.querySelector('.storage-meter') as HTMLElement)
+      await fireEvent.click(await screen.findByRole('button', { name: 'Empty Trash' }))
+      emptying = true
+      await fireEvent.click(screen.getByRole('button', { name: 'Delete for good' }))
+      await waitFor(() => expect(waiting).toBe(true))
+      other.postMessage('signed-out')
+      await screen.findByText("You're signed out.")
+      server.messages.push(mail('late', 'mb-trash', 2))
+      release()
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(server.messages.map((item) => item.id)).toEqual(['m1', 'old', 'late'])
+      expect(screen.queryByRole('alert')).toBeNull()
+    } finally {
+      other.close()
+    }
   })
 
   it('leaves Junk, Snoozed, Sent and Drafts out of Move to, since those need their own action', async () => {

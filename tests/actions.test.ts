@@ -574,13 +574,13 @@ describe('mail actions', () => {
 
   const deletions = [
     ['Delete forever', (actions: MailActions, _: JmapClient, ids = ['e1', 'e2']) => actions.destroyForever(ids)],
-    ['Empty Trash', (_: MailActions, client: JmapClient) => client.emptyMailbox('tr')],
+    ['Empty Trash', (_: MailActions, client: JmapClient, __?: string[], signedIn = () => true) => client.emptyMailbox('tr', signedIn)],
   ] as const
   const inTrash = (model: JmapModel) => {
     for (const id of ['e1', 'e2']) model.deliver({ id, mailbox: 'tr', minutes: 1 })
   }
 
-  describe.each(deletions)('%s', (_, run) => {
+  describe.each(deletions)('%s', (name, run) => {
     it.each([
       ['took out of Trash', { in: true }],
       ['also put in another folder', { in: true, tr: true }],
@@ -642,6 +642,31 @@ describe('mail actions', () => {
       connection.client = client
       await expect(run(actions, client)).rejects.toThrow('JMAP response is malformed.')
       expect(model.methods).not.toContain('Email/set')
+    })
+
+    it.each([
+      ...(name === 'Empty Trash' ? [['Email/query', 0] as const] : []),
+      ['Email/get', 0],
+      ['Email/set', 1],
+    ] as const)('deletes nothing more when the person signs out during %s', async (during, deleted) => {
+      const ids = ['e1', 'e2', 'e3']
+      for (const refused of during === 'Email/set' ? [false, true] : [false]) {
+        const { model, client, connection, actions } = await setup((m) => {
+          m.maxObjectsInSet = 1
+          for (const id of ids) m.deliver({ id, mailbox: 'tr', minutes: 1 })
+        })
+        const before = model.methods.length
+        model.hook = (method) => {
+          if (method !== during) return
+          model.hook = null
+          connection.client = null
+          if (refused) model.deliver({ id: 'late', mailbox: 'tr' })
+        }
+        const deleting = run(actions, client, ids, () => connection.client === client)
+        await expect(deleting).rejects.toThrow('Mail is not connected.')
+        expect(model.methods.slice(before).at(-1)).toBe(during)
+        expect(ids.filter((id) => !model.emails.has(id))).toHaveLength(refused ? 0 : deleted)
+      }
     })
 
     it('looks again before each part of a large deletion', async () => {

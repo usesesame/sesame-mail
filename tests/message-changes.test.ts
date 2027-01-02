@@ -182,6 +182,14 @@ describe('changing messages', () => {
     expect(boxes('m-1')).toEqual(['bi'])
   })
 
+  it('names both the message that had changed and the one that was refused in Undo', async () => {
+    const { changes, client, showError, undo } = setUp()
+    await changes.move(['m-1', 'm-2'], 'ar')
+    client.moveAsSeen.mockResolvedValueOnce({ updated: [], failed: ['m-1'], left: ['m-2'] })
+    undo()
+    await vi.waitFor(() => expect(showError.mock.calls).toEqual([['1 message could not be moved back. 1 message had changed and was left alone.']]))
+  })
+
   it.each(['ar', 'gone'])('moves nothing and says nothing after sign out while the folder %s is being made', async (made) => {
     const { changes, client, guard, show, showError, boxes } = setUp()
     let ready!: (id: string) => void

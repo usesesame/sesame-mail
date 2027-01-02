@@ -1317,11 +1317,15 @@ export class JmapClient {
     return total
   }
 
-  private async movePartAsSeen(accountId: string, ids: string[], moves: Map<string, EmailMove>, wanted: () => boolean): Promise<EmailMoves> {
-    const ask = async (method: string, args: Record<string, unknown>) => {
+  private asking(accountId: string, wanted: () => boolean) {
+    return async (method: string, args: Record<string, unknown>): Promise<Record<string, unknown> | undefined> => {
       if (!wanted()) throw new Error('Mail is not connected.')
       return (await this.callUnchecked([[method, { accountId, ...args }, 'm0']]))[0]?.[1]
     }
+  }
+
+  private async movePartAsSeen(accountId: string, ids: string[], moves: Map<string, EmailMove>, wanted: () => boolean): Promise<EmailMoves> {
+    const ask = this.asking(accountId, wanted)
     for (let attempt = 1; ; attempt += 1) {
       const { state, list, folders } = readFolders(await ask('Email/get', { ids, properties: ['id', 'mailboxIds', 'keywords'] }), ids)
       const places = new Map(list.map(({ id, keywords }) => [id, placeKey({ mailboxIds: folders.get(id)!, keywords: trueKeys(keywords) })]))
@@ -1360,13 +1364,13 @@ export class JmapClient {
     return { updated, failed }
   }
 
-  async deleteFromTrash(ids: string[], trashId: string): Promise<TrashDeletion> {
+  async deleteFromTrash(ids: string[], trashId: string, wanted: () => boolean): Promise<TrashDeletion> {
     const session = await this.discover()
     const clean = [...new Set(ids.filter((id) => isSafePathToken(id)))]
     const size = Math.min(session.maxObjectsInGet, session.maxObjectsInSet)
     const total: TrashDeletion = { destroyed: [], kept: [], failed: [] }
     for (let start = 0; start < clean.length; start += size) {
-      const part = await this.deletePartFromTrash(session.accountId, clean.slice(start, start + size), trashId)
+      const part = await this.deletePartFromTrash(session.accountId, clean.slice(start, start + size), trashId, wanted)
       total.destroyed.push(...part.destroyed)
       total.kept.push(...part.kept)
       total.failed.push(...part.failed)
@@ -1374,17 +1378,17 @@ export class JmapClient {
     return total
   }
 
-  private async deletePartFromTrash(accountId: string, ids: string[], trashId: string): Promise<TrashDeletion> {
+  private async deletePartFromTrash(accountId: string, ids: string[], trashId: string, wanted: () => boolean): Promise<TrashDeletion> {
+    const ask = this.asking(accountId, wanted)
     for (let attempt = 1; ; attempt += 1) {
-      const looked = (await this.callUnchecked([['Email/get', { accountId, ids, properties: ['id', 'mailboxIds'] }, 'g0']]))[0]?.[1]
-      const { state, folders, gone } = readFolders(looked, ids)
+      const { state, folders, gone } = readFolders(await ask('Email/get', { ids, properties: ['id', 'mailboxIds'] }), ids)
       const inTrashOnly = (id: string) => folders.get(id)?.every((box) => box === trashId) ?? false
       const onlyInTrash = [...folders.keys()].filter(inTrashOnly)
       const kept = [...folders.keys()].filter((id) => !inTrashOnly(id))
       let deleted: unknown[] = []
       if (onlyInTrash.length) {
         try {
-          const answer = (await this.callUnchecked([['Email/set', { accountId, ifInState: state, destroy: onlyInTrash }, 'd0']]))[0]?.[1]
+          const answer = await ask('Email/set', { ifInState: state, destroy: onlyInTrash })
           if (Array.isArray(answer?.destroyed)) deleted = answer.destroyed
         } catch (err) {
           if (!(err instanceof JmapMethodError && err.type === 'stateMismatch')) throw err
@@ -2232,7 +2236,7 @@ export class JmapClient {
       .sort((a, b) => b.size - a.size)
   }
 
-  async emptyMailbox(mailboxId: string, maxRounds = 20): Promise<{ deleted: number; kept: number }> {
+  async emptyMailbox(mailboxId: string, wanted: () => boolean, maxRounds = 20): Promise<{ deleted: number; kept: number }> {
     if (!mailboxId.trim()) throw new Error('Trash folder is unavailable.')
     const session = await this.discover()
     let deleted = 0
@@ -2241,7 +2245,7 @@ export class JmapClient {
       const responses = await this.call([['Email/query', { accountId: session.accountId, filter: { inMailbox: mailboxId }, position: kept, limit: 500 }, 'q0']])
       const ids = responses[0]?.[1]?.ids
       if (!Array.isArray(ids) || !ids.length) break
-      const { destroyed } = await this.deleteFromTrash(ids, mailboxId)
+      const { destroyed } = await this.deleteFromTrash(ids, mailboxId, wanted)
       deleted += destroyed.length
       kept += ids.length - destroyed.length
     }
