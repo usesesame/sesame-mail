@@ -17,7 +17,7 @@ async function setup(prepare?: (model: JmapModel) => void) {
   while (await sync.backfillStep()) {
     /* empty */
   }
-  const connection = { client }
+  const connection: { client: JmapClient | null } = { client }
   const actions = new MailActions({
     store,
     client: () => connection.client,
@@ -26,6 +26,8 @@ async function setup(prepare?: (model: JmapModel) => void) {
   })
   return { model, client, connection, store, sync, actions }
 }
+
+const MAY_HAVE_MOVED = 'Some mail may have moved. Check the folder.'
 
 describe('mail actions', () => {
   it('stars and unstars on the server and restores the row when the save fails', async () => {
@@ -55,7 +57,7 @@ describe('mail actions', () => {
     model.hook = (method) => {
       if (method === 'Email/set') sets += 1
     }
-    const result = await actions.move(['e0', 'e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'e7'], archive, 'in')
+    const result = await actions.move(actions.messages(['e0', 'e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'e7']), archive, 'in')
     expect(sets).toBe(3)
     expect(result.failed).toEqual(['e5'])
     expect(result.moved).toHaveLength(7)
@@ -73,7 +75,7 @@ describe('mail actions', () => {
     model.hook = (method) => {
       if (method === 'Email/set' && !model.emails.has('late')) model.deliver({ id: 'late', minutes: 3 })
     }
-    await actions.move(['e1'], archive, 'in')
+    await actions.move(actions.messages(['e1']), archive, 'in')
     expect(model.emails.get('late')!.mailboxIds).toEqual({ in: true })
     expect(model.emails.get('e2')!.mailboxIds).toEqual({ in: true })
     expect(store.inFolder(store.get('e1')!, archive)).toBe(true)
@@ -86,7 +88,7 @@ describe('mail actions', () => {
     })
     const projects = await actions.createFolder('Projects')
     const archive = await actions.roleFolder('archive')
-    const result = await actions.move(['e1', 'e2'], archive, 'in')
+    const result = await actions.move(actions.messages(['e1', 'e2']), archive, 'in')
     model.update('e2', (email) => {
       email.mailboxIds = { [projects]: true }
     })
@@ -98,15 +100,339 @@ describe('mail actions', () => {
     expect(store.inFolder(store.get('e1')!, 'in')).toBe(true)
   })
 
+  it.each(['Bills', 'Trash'])('leaves a message that another device just moved to %s and moves the others', async (name) => {
+    const { model, actions, store } = await setup((m) => {
+      for (const id of ['e1', 'e2', 'e3', 'e4', 'gone']) m.deliver({ id, minutes: 1 })
+    })
+    const archive = await actions.roleFolder('archive')
+    const other = name === 'Trash' ? store.ids.trash : await actions.createFolder(name)
+    model.update('e2', (email) => { email.mailboxIds = { [other]: true } })
+    model.update('e4', (email) => { email.mailboxIds = { [other]: true } })
+    model.destroy('gone')
+    const fromInbox = await actions.move(actions.messages(['e1', 'e2', 'gone']), archive, 'in')
+    const fromSearch = await actions.move(actions.messages(['e3', 'e4']), archive)
+    expect([fromInbox.moved, fromInbox.failed, fromSearch.moved, fromSearch.failed]).toEqual([['e1'], [], ['e3'], []])
+    for (const id of ['e1', 'e3']) expect(model.emails.get(id)!.mailboxIds).toEqual({ [archive]: true })
+    for (const id of ['e2', 'e4']) expect(model.emails.get(id)!.mailboxIds).toEqual({ [other]: true })
+    await vi.waitFor(() => expect(store.get('e4')!.mailboxIds).toEqual([other]))
+    expect(store.has('gone')).toBe(false)
+  })
+
+  it('leaves a message alone that just got another folder, and keeps that folder on the next try', async () => {
+    const { model, actions, store } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const archive = await actions.roleFolder('archive')
+    const bills = await actions.createFolder('Bills')
+    model.update('e1', (email) => { email.mailboxIds = { in: true, [bills]: true } })
+    expect((await actions.move(actions.messages(['e1']), archive, 'in')).left).toEqual(['e1'])
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ in: true, [bills]: true })
+    await vi.waitFor(() => expect(store.get('e1')!.mailboxIds).toHaveLength(2))
+    expect((await actions.move(actions.messages(['e1']), archive, 'in')).moved).toEqual(['e1'])
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ [archive]: true, [bills]: true })
+  })
+
+  it.each([
+    ['Archive', 'Trash'],
+    ['Trash', 'Bills'],
+    ['Snoozed', 'Trash'],
+    ['Snoozed', 'Bills'],
+    ['waking', 'Trash'],
+    ['Undo', 'Bills'],
+  ])('leaves a message where another device put it between the look up and the change, for %s against %s', async (ask, name) => {
+    const { model, actions, store } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const archive = await actions.roleFolder('archive')
+    await actions.roleFolder('snoozed')
+    const other = name === 'Trash' ? store.ids.trash : await actions.createFolder(name)
+    const until = new Date(Date.now() + 60_000)
+    if (ask === 'waking') await actions.snooze(actions.messages(['e1']), until, 'in')
+    const undoable = ask === 'Undo' ? await actions.move(actions.messages(['e1']), archive, 'in') : null
+    model.hook = (method) => {
+      if (method !== 'Email/set') return
+      model.hook = null
+      model.update('e1', (email) => { email.mailboxIds = { [other]: true } })
+    }
+    if (undoable) await actions.undoMove(undoable)
+    else if (ask === 'Snoozed') await actions.snooze(actions.messages(['e1']), until, 'in')
+    else if (ask === 'waking') await actions.wakeDue(until.getTime() + 1)
+    else await actions.move(actions.messages(['e1']), ask === 'Trash' ? store.ids.trash : archive, 'in')
+    expect(model.hook).toBeNull()
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ [other]: true })
+  })
+
+  it('leaves a message alone that another device also put in Trash', async () => {
+    const { model, actions, store } = await setup((m) => {
+      for (const id of ['kept', 'binned', 'woken', 'undone']) m.deliver({ id, minutes: 1 })
+    })
+    const archive = await actions.roleFolder('archive')
+    const until = new Date(Date.now() + 60_000)
+    await actions.snooze(actions.messages(['woken']), until, 'in')
+    const undoable = await actions.move(actions.messages(['undone']), archive, 'in')
+    const [kept, binned] = [actions.messages(['kept']), actions.messages(['binned'])]
+    for (const id of model.emails.keys()) model.update(id, (email) => { email.mailboxIds.tr = true })
+    expect(await actions.wakeDue(until.getTime() + 1)).toEqual([])
+    expect((await actions.move(kept, archive, 'in')).left).toEqual(['kept'])
+    expect((await actions.move(binned, store.ids.trash, 'in')).left).toEqual(['binned'])
+    expect((await actions.undoMove(undoable)).left).toEqual(['undone'])
+    expect(model.emails.get('kept')!.mailboxIds).toEqual({ in: true, tr: true })
+    expect(model.emails.get('undone')!.mailboxIds).toEqual({ [archive]: true, tr: true })
+    expect(model.emails.get('binned')!.mailboxIds).toEqual({ in: true, tr: true })
+    expect(model.emails.get('woken')!.mailboxIds).toEqual({ [store.ids.snoozed]: true, tr: true })
+  })
+
+  it('takes a message out of Trash', async () => {
+    const { model, actions, store } = await setup((m) => m.deliver({ id: 'e1', mailbox: 'tr', minutes: 1 }))
+    expect((await actions.move(actions.messages(['e1']), 'in', store.ids.trash)).moved).toEqual(['e1'])
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ in: true })
+  })
+
+  it('moves mail while new mail keeps arriving, and says so when it never gets through', async () => {
+    const { model, actions, store } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const archive = await actions.roleFolder('archive')
+    let arriving = 5
+    model.hook = (method) => {
+      if (method === 'Email/set' && arriving-- > 0) model.deliver()
+    }
+    expect((await actions.move(actions.messages(['e1']), archive, 'in')).moved).toEqual(['e1'])
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ [archive]: true })
+    arriving = Infinity
+    const before = model.methods.length
+    const stuck = await actions.move(actions.messages(['e1']), 'in', archive)
+    expect([stuck.moved, stuck.failed]).toEqual([[], ['e1']])
+    expect(model.methods.slice(before).filter((method) => method === 'Email/set')).toHaveLength(10)
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ [archive]: true })
+    expect(store.get('e1')!.mailboxIds).toEqual([archive])
+  })
+
+  it.each(['Archive', 'Inbox'])('shows a message in %s where another device put it back before a large move was answered', async (from) => {
+    const { model, actions, store, sync } = await setup((m) => {
+      m.maxObjectsInSet = 1
+      for (const id of ['e1', 'e2']) m.deliver({ id, minutes: 1 })
+    })
+    const archive = await actions.roleFolder('archive')
+    const box = from === 'Archive' ? archive : 'in'
+    if (from === 'Archive') await actions.move(actions.messages(['e1', 'e2']), archive, 'in')
+    model.hook = async (method) => {
+      if (method !== 'Email/set' || !model.emails.get('e1')!.mailboxIds.tr) return
+      model.hook = null
+      model.update('e1', (email) => { email.mailboxIds = { [box]: true } })
+      await sync.delta()
+    }
+    const result = await actions.move(actions.messages(['e1', 'e2']), store.ids.trash, box)
+    expect(model.hook).toBeNull()
+    expect(result.moved).toEqual(['e1', 'e2'])
+    await vi.waitFor(() => expect(store.get('e2')!.mailboxIds).toEqual([store.ids.trash]))
+    expect(store.get('e1')!.mailboxIds).toEqual([box])
+    const back = await actions.undoMove(result)
+    expect([back.moved, back.left]).toEqual([['e2'], ['e1']])
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ [box]: true })
+  })
+
+  it('looks again after a move when a sync came in between', async () => {
+    const { model, actions, store } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const archive = await actions.roleFolder('archive')
+    const before = store.get('e1')!
+    model.hook = (method) => {
+      if (method !== 'Email/set') return
+      model.hook = null
+      store.upsert([{ ...before, mailboxIds: ['in'] }])
+    }
+    expect((await actions.move(actions.messages(['e1']), archive, 'in')).moved).toEqual(['e1'])
+    await vi.waitFor(() => expect(store.get('e1')!.mailboxIds).toEqual([archive]))
+  })
+
+  it('leaves the mail of the next account alone when a move finishes after sign out', async () => {
+    const { model, connection, actions, store } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const archive = await actions.roleFolder('archive')
+    connection.client = new JmapClient('https://mail.example.test', 'fictional-token', async (url, init) => {
+      const response = await model.fetch(url, init)
+      if (String(init?.body).includes('"Email/set"')) {
+        connection.client = new JmapClient('https://mail.example.test', 'other-token', model.fetch)
+        const [next] = actions.messages(['e1'])
+        store.clear()
+        store.upsert([{ ...next, mailboxIds: ['in'] }])
+      }
+      return response
+    })
+    await actions.move(actions.messages(['e1']), archive, 'in')
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ [archive]: true })
+    expect(store.get('e1')!.mailboxIds).toEqual(['in'])
+  })
+
+  it('undoes nothing that another device has changed since', async () => {
+    const { model, actions, store } = await setup((m) => {
+      for (const id of ['filed', 'later']) m.deliver({ id, minutes: 1 })
+    })
+    const archive = await actions.roleFolder('archive')
+    const bills = await actions.createFolder('Bills')
+    const later = wakeKeyword(new Date(Date.now() + 3_600_000))
+    const filed = await actions.move(actions.messages(['filed']), archive, 'in')
+    const snoozed = await actions.snooze(actions.messages(['later']), new Date(Date.now() + 60_000), 'in')
+    model.update('filed', (email) => { email.mailboxIds[bills] = true })
+    model.update('later', (email) => { email.keywords = { [later]: true } })
+    for (const result of [filed, snoozed]) expect((await actions.undoMove(result)).moved).toEqual([])
+    expect(model.emails.get('filed')!.mailboxIds).toEqual({ [archive]: true, [bills]: true })
+    expect(model.emails.get('later')!).toMatchObject({ mailboxIds: { [store.ids.snoozed]: true }, keywords: { [later]: true } })
+  })
+
+  it('leaves a snooze that it can not end to the timer', async () => {
+    const { model, actions, store } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const until = new Date(Date.now() + 60_000)
+    await actions.snooze(actions.messages(['e1']), until, 'in')
+    model.update('e1', (email) => { email.mailboxIds.tr = true })
+    const before = model.methods.length
+    expect(await actions.wakeDue(until.getTime() + 1)).toEqual([])
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(model.methods.slice(before)).toEqual(['Email/get'])
+    expect(store.get('e1')!.mailboxIds).toEqual([store.ids.snoozed])
+  })
+
+  it('leaves a message in Trash on Undo, unless the move put it there', async () => {
+    const { model, actions, store, sync } = await setup((m) => {
+      for (const id of ['archived', 'binned']) m.deliver({ id, minutes: 1 })
+    })
+    const archive = await actions.roleFolder('archive')
+    const archived = await actions.move(actions.messages(['archived']), archive, 'in')
+    const binned = await actions.move(actions.messages(['binned']), store.ids.trash, 'in')
+    model.update('archived', (email) => { email.mailboxIds.tr = true })
+    await sync.delta()
+    expect((await actions.undoMove(archived)).moved).toEqual([])
+    expect((await actions.undoMove(binned)).moved).toEqual(['binned'])
+    expect(model.emails.get('archived')!.mailboxIds).toEqual({ [archive]: true, tr: true })
+    expect(model.emails.get('binned')!.mailboxIds).toEqual({ in: true })
+  })
+
+  it('leaves mail alone in Undo, spam, Snooze and waking when another device just moved it', async () => {
+    const { model, actions } = await setup((m) => {
+      for (const id of ['undone', 'spam', 'later', 'woken']) m.deliver({ id, minutes: 1 })
+    })
+    const archive = await actions.roleFolder('archive')
+    const until = new Date(Date.now() + 60_000)
+    const moved = await actions.move(actions.messages(['undone']), archive, 'in')
+    await actions.snooze(actions.messages(['woken']), until, 'in')
+    for (const id of model.emails.keys()) model.update(id, (email) => { email.mailboxIds = { tr: true } })
+    expect((await actions.undoMove(moved)).moved).toEqual([])
+    expect((await actions.junk(actions.messages(['spam']), true)).moved).toEqual([])
+    expect((await actions.snooze(actions.messages(['later']), until, 'in')).moved).toEqual([])
+    expect(await actions.wakeDue(until.getTime() + 1)).toEqual([])
+    for (const email of model.emails.values()) expect(email.mailboxIds).toEqual({ tr: true })
+  })
+
+  it('keeps a message snoozed when another device just gave it a later time', async () => {
+    const { model, actions, store } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const until = new Date(Date.now() + 60_000)
+    const later = wakeKeyword(new Date(Date.now() + 3_600_000))
+    await actions.snooze(actions.messages(['e1']), until, 'in')
+    model.update('e1', (email) => { email.keywords = { [later]: true } })
+    expect(await actions.wakeDue(until.getTime() + 1)).toEqual([])
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ [store.ids.snoozed]: true })
+    expect(model.emails.get('e1')!.keywords).toEqual({ [later]: true })
+  })
+
+  it('does not ask again at once when the server refuses to end a snooze', async () => {
+    const { model, actions } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const until = new Date(Date.now() + 60_000)
+    await actions.snooze(actions.messages(['e1']), until, 'in')
+    model.failKeywordIds.add('e1')
+    const before = model.methods.length
+    expect(await actions.wakeDue(until.getTime() + 1)).toEqual([])
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(model.methods.slice(before)).toEqual(['Email/get', 'Email/set'])
+  })
+
+  it('leaves a message alone that moved while the Snoozed folder was being made', async () => {
+    const { model, actions } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const bills = await actions.createFolder('Bills')
+    model.hook = (method) => {
+      if (method === 'Mailbox/set') model.update('e1', (email) => { email.mailboxIds = { [bills]: true } })
+    }
+    expect((await actions.snooze(actions.messages(['e1']), new Date(Date.now() + 60_000), 'in')).moved).toEqual([])
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ [bills]: true })
+  })
+
+  it.each([
+    ['no mail', { state: 's1' }],
+    ['no state', { list: [{ id: 'e1', mailboxIds: { in: true }, keywords: {} }], notFound: [] }],
+    ['a message missing', { state: 's1', list: [], notFound: [] }],
+    ['the same message twice', { state: 's1', list: [{ id: 'e1', mailboxIds: { in: true, bills: true }, keywords: {} }, { id: 'e1', mailboxIds: { in: true }, keywords: {} }], notFound: [] }],
+    ['a message that is both there and missing', { state: 's1', list: [{ id: 'e1', mailboxIds: { in: true }, keywords: {} }], notFound: ['e1'] }],
+    ['a message nobody asked for', { state: 's1', list: [{ id: 'e1', mailboxIds: { in: true }, keywords: {} }, { id: 'e2', mailboxIds: { in: true }, keywords: {} }], notFound: [] }],
+    ['a message without folders', { state: 's1', list: [{ id: 'e1', mailboxIds: {}, keywords: {} }], notFound: [] }],
+    ['a broken folder', { state: 's1', list: [{ id: 'e1', mailboxIds: { in: true, bills: 'yes' }, keywords: {} }], notFound: [] }],
+    ['an unsafe folder', { state: 's1', list: [{ id: 'e1', mailboxIds: { in: true, '../x': true }, keywords: {} }], notFound: [] }],
+    ['broken keywords', { state: 's1', list: [{ id: 'e1', mailboxIds: { in: true }, keywords: null }], notFound: [] }],
+  ])('moves nothing when the look up answers with %s', async (_, answer) => {
+    const { model, connection, actions } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const archive = await actions.roleFolder('archive')
+    connection.client = new JmapClient('https://mail.example.test', 'fictional-token', async (url, init) =>
+      String(init?.body).includes('"Email/get"')
+        ? new Response(JSON.stringify({ methodResponses: [['Email/get', answer, 'c0']] }), { headers: { 'Content-Type': 'application/json' } })
+        : model.fetch(url, init),
+    )
+    await expect(actions.move(actions.messages(['e1']), archive, 'in')).rejects.toThrow(/malformed/)
+    expect(model.methods).not.toContain('Email/set')
+  })
+
+  it.each([['Email/get', 0], ['Email/set', 1]])('asks nothing more when the person signs out during %s', async (during, sets) => {
+    const ids = ['e1', 'e2', 'e3', 'e4', 'e5']
+    const { model, connection, actions } = await setup((m) => {
+      m.maxObjectsInSet = 2
+      for (const id of ids) m.deliver({ id, minutes: 1 })
+    })
+    const archive = await actions.roleFolder('archive')
+    const before = model.methods.length
+    model.hook = (method) => {
+      if (method === during) connection.client = new JmapClient('https://mail.example.test', 'other-token', model.fetch)
+    }
+    await expect(actions.move(actions.messages(ids), archive, 'in')).rejects.toThrow(MAY_HAVE_MOVED)
+    expect(model.methods.slice(before)).toEqual(['Email/get', 'Email/set'].slice(0, sets + 1))
+    expect([...model.emails.values()].filter((email) => email.mailboxIds[archive])).toHaveLength(sets * 2)
+  })
+
+  it('asks only once when the server refuses a move', async () => {
+    const { model, connection, actions, store } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const archive = await actions.roleFolder('archive')
+    let sets = 0
+    connection.client = new JmapClient('https://mail.example.test', 'fictional-token', async (url, init) => {
+      if (!String(init?.body).includes('"Email/set"')) return model.fetch(url, init)
+      sets += 1
+      return Response.json({ methodResponses: [['error', { type: 'forbidden' }, 'c0']] })
+    })
+    await expect(actions.move(actions.messages(['e1']), archive, 'in')).rejects.toThrow()
+    expect(sets).toBe(1)
+    expect(store.get('e1')!.mailboxIds).toEqual(['in'])
+  })
+
+  const lost = () => { throw new TypeError('Failed to fetch') }
+  it.each([
+    ['the answer to a move is lost', 'Email/set', 1, lost, 2],
+    ['the answer to the second part is lost', 'Email/set', 2, lost, 4],
+    ['the second look up fails', 'Email/get', 2, lost, 2],
+    ['the server only did part of it', 'Email/set', 1, () => ['error', { type: 'serverPartialFail' }, 'c0'], 2],
+    ['the answer leaves messages out', 'Email/set', 1, () => ['Email/set', { updated: { e1: null } }, 'c0'], 2],
+  ])('says that mail may have moved when %s', async (_, during, nth, answer, moved) => {
+    const { model, connection, actions } = await setup((m) => {
+      m.maxObjectsInSet = 2
+      for (const id of ['e1', 'e2', 'e3', 'e4']) m.deliver({ id, minutes: 1 })
+    })
+    const archive = await actions.roleFolder('archive')
+    let asked = 0
+    connection.client = new JmapClient('https://mail.example.test', 'fictional-token', async (url, init) => {
+      const response = await model.fetch(url, init)
+      if (!String(init?.body).includes(`"${during}"`) || (asked += 1) !== nth) return response
+      return Response.json({ methodResponses: [answer()] })
+    })
+    await expect(actions.move(actions.messages(['e1', 'e2', 'e3', 'e4']), archive, 'in')).rejects.toThrow(MAY_HAVE_MOVED)
+    expect([...model.emails.values()].filter((email) => email.mailboxIds[archive])).toHaveLength(moved)
+  })
+
   it('reports spam and not spam with the right folder and keywords', async () => {
     const { model, actions, store } = await setup((m) => {
       m.deliver({ id: 'e1', minutes: 1, keywords: { $notjunk: true } })
     })
-    await actions.junk(['e1'], true)
+    await actions.junk(actions.messages(['e1']), true)
     expect(model.emails.get('e1')!.mailboxIds).toEqual({ ju: true })
     expect(model.emails.get('e1')!.keywords).toEqual({ $junk: true })
     expect(store.get('e1')!.mailbox).toBe('junk')
-    await actions.junk(['e1'], false)
+    await actions.junk(actions.messages(['e1']), false)
     expect(model.emails.get('e1')!.mailboxIds).toEqual({ in: true })
     expect(model.emails.get('e1')!.keywords).toEqual({ $notjunk: true })
     expect(store.get('e1')!.keywords).toEqual(['$notjunk'])
@@ -117,16 +443,53 @@ describe('mail actions', () => {
       m.deliver({ id: 'e1', minutes: 1, keywords: { $seen: true, $notjunk: true } })
       m.deliver({ id: 'e2', minutes: 2, keywords: { $seen: true } })
     })
-    const reported = await actions.junk(['e1'], true)
+    const reported = await actions.junk(actions.messages(['e1']), true)
     await actions.undoMove(reported)
     expect(model.emails.get('e1')!.mailboxIds).toEqual({ in: true })
     expect(model.emails.get('e1')!.keywords).toEqual({ $seen: true, $notjunk: true })
     expect([...(store.get('e1')!.keywords ?? [])].sort()).toEqual(['$notjunk', '$seen'])
-    const snoozed = await actions.snooze(['e2'], new Date(Date.now() + 60_000), 'in')
+    const snoozed = await actions.snooze(actions.messages(['e2']), new Date(Date.now() + 60_000), 'in')
     await actions.undoMove(snoozed)
     expect(model.emails.get('e2')!.mailboxIds).toEqual({ in: true })
     expect(model.emails.get('e2')!.keywords).toEqual({ $seen: true })
     expect(store.get('e2')!.keywords).toEqual(['$seen'])
+  })
+
+  it('gives snoozed mail one new time, and Undo brings the old time back', async () => {
+    const { model, actions, store } = await setup((m) => m.deliver({ id: 'e1', minutes: 1, keywords: { $seen: true } }))
+    const [first, second] = [60_000, 120_000].map((wait) => new Date(Date.now() + wait))
+    await actions.snooze(actions.messages(['e1']), first, 'in')
+    const again = await actions.snooze(actions.messages(['e1']), second, store.ids.snoozed)
+    expect(model.emails.get('e1')!.keywords).toEqual({ $seen: true, [wakeKeyword(second)]: true })
+    expect((await actions.undoMove(again)).moved).toEqual(['e1'])
+    expect(model.emails.get('e1')!.keywords).toEqual({ $seen: true, [wakeKeyword(first)]: true })
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ [store.ids.snoozed]: true })
+  })
+
+  it('moves and wakes snoozed mail that has more than 64 marks', async () => {
+    const until = new Date(Date.now() + 60_000)
+    const marks = Object.fromEntries(Array.from({ length: 70 }, (_, i) => [`label_${i}`, true]))
+    const keywords = { ...marks, [wakeKeyword(until)]: true }
+    const { model, actions, store } = await setup((m) => {
+      const snoozed = m.addMailbox('Snoozed', 'snoozed')
+      for (const id of ['e1', 'e2']) m.deliver({ id, minutes: 1, mailbox: snoozed, keywords })
+    })
+    const archive = await actions.roleFolder('archive')
+    expect((await actions.move(actions.messages(['e1']), archive, store.ids.snoozed)).moved).toEqual(['e1'])
+    expect(await actions.wakeDue(until.getTime() + 1)).toEqual(['e2'])
+    expect(model.emails.get('e2')!.mailboxIds).toEqual({ in: true })
+    expect(model.emails.get('e2')!.keywords).toEqual(marks)
+  })
+
+  it.each([
+    ['no folder', { mailboxIds: [] }],
+    ['a folder with an unsafe name', { mailboxIds: ['tr', '../in'] }],
+    ['an unsafe mark', { mailboxIds: ['tr'], keywords: { 'a/b': true } }],
+  ])('never sends a move with %s', async (_, move) => {
+    const { model, client } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const moves = new Map([['e1', { seen: { mailboxIds: ['in'], keywords: [] }, ...move }]])
+    await expect(client.moveAsSeen(moves, () => true)).rejects.toThrow('This change cannot be saved.')
+    expect(model.methods).not.toContain('Email/set')
   })
 
   it('snoozes into Snoozed and wakes into Inbox only after the time, ignoring malformed times', async () => {
@@ -135,7 +498,7 @@ describe('mail actions', () => {
       m.deliver({ id: 'e2', minutes: 2 })
     })
     const until = new Date(Date.now() + 60_000)
-    await actions.snooze(['e1'], until, 'in')
+    await actions.snooze(actions.messages(['e1']), until, 'in')
     const snoozed = store.ids.snoozed
     expect(snoozed).toBeTruthy()
     expect(model.emails.get('e1')!.mailboxIds).toEqual({ [snoozed]: true })
@@ -150,7 +513,7 @@ describe('mail actions', () => {
     expect(model.emails.get('e1')!.mailboxIds).toEqual({ in: true })
     expect(model.emails.get('e1')!.keywords).toEqual({})
     expect(model.emails.get('e2')!.mailboxIds).toEqual({ [snoozed]: true })
-    await expect(actions.snooze(['e2'], new Date(Date.now() - 1000), snoozed)).rejects.toThrow(/future/)
+    await expect(actions.snooze(actions.messages(['e2']), new Date(Date.now() - 1000), snoozed)).rejects.toThrow(/future/)
   })
 
   it('snoozes mail from another folder out of custom folders but keeps its Sent and Archive copies', async () => {
@@ -162,7 +525,7 @@ describe('mail actions', () => {
       m.deliver({ id: 'e3', minutes: 3, mailbox: 'se' })
     })
     const until = new Date(Date.now() + 60_000)
-    await actions.snooze(['e1', 'e2', 'e3'], until, 'in')
+    await actions.snooze(actions.messages(['e1', 'e2', 'e3']), until, 'in')
     const snoozed = store.ids.snoozed
     expect(model.emails.get('e2')!.mailboxIds).toEqual({ [snoozed]: true })
     expect(model.emails.get('e3')!.mailboxIds).toEqual({ se: true, [snoozed]: true })
@@ -353,12 +716,12 @@ describe('mail actions without a server', () => {
     const { store, actions } = localSetup(true)
     expect(await actions.setKeyword(['d1'], '$seen', true)).toEqual([])
     expect(store.get('d1')!.unread).toBe(false)
-    const moved = await actions.move(['d1'], 'ar', 'in')
+    const moved = await actions.move(actions.messages(['d1']), 'ar', 'in')
     expect(moved.moved).toEqual(['d1'])
     expect(store.get('d1')!.mailboxIds).toEqual(['ar'])
     await actions.undoMove(moved)
     expect(store.get('d1')!.mailboxIds).toEqual(['in'])
-    await actions.junk(['d1'], true)
+    await actions.junk(actions.messages(['d1']), true)
     expect(store.get('d1')!.keywords).toContain('$junk')
     expect((await actions.destroyForever(['d1'])).destroyed).toEqual(['d1'])
     expect(store.get('d1')).toBeUndefined()
@@ -367,7 +730,7 @@ describe('mail actions without a server', () => {
 
   it('refuses every change when a signed in client is missing', async () => {
     const { store, actions } = localSetup(false)
-    await expect(actions.move(['d1'], 'ar', 'in')).rejects.toThrow('Mail is not connected.')
+    await expect(actions.move(actions.messages(['d1']), 'ar', 'in')).rejects.toThrow('Mail is not connected.')
     await expect(actions.setKeyword(['d1'], '$seen', true)).rejects.toThrow('Mail is not connected.')
     expect(store.get('d1')!.unread).toBe(true)
   })

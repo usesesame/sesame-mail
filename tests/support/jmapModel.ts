@@ -213,6 +213,10 @@ export class JmapModel {
             notUpdated[id] = { type: 'notFound' }
             continue
           }
+          if (Object.values(patch).includes(false)) {
+            notUpdated[id] = { type: 'invalidProperties' }
+            continue
+          }
           this.update(id, (email) => {
             for (const [path, value] of Object.entries(patch)) {
               if (path === 'mailboxIds') email.mailboxIds = { ...(value as Record<string, boolean>) }

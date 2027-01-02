@@ -61,7 +61,7 @@ describe('mail store', () => {
     expect(store.get('a')!.mailbox).toBe('junk')
     expect(store.get('b')!.mailbox).toBe('folder')
     expect(store.ids.archive).toBe('')
-    store.moveLocal('b', 'in')
+    store.placeLocal(['b'], () => ['in'])
     expect(store.get('b')!.mailbox).toBe('inbox')
     expect(store.inFolder(store.get('b')!, 'pr')).toBe(false)
   })
@@ -91,10 +91,10 @@ describe('mail store', () => {
 
   it('keeps folder counts right after a local move until the server counts arrive', () => {
     const store = countedStore()
-    store.moveLocal('a', 'tr')
+    store.placeLocal(['a'], () => ['tr'])
     expect([store.totalCount('in'), store.unreadCount('in')]).toEqual([1, 0])
     expect([store.totalCount('tr'), store.unreadCount('tr')]).toEqual([2, 1])
-    store.moveLocal('a', 'tr')
+    store.placeLocal(['a'], () => ['tr'])
     expect([store.totalCount('tr'), store.unreadCount('tr')]).toEqual([2, 1])
   })
 
@@ -164,7 +164,7 @@ describe('mail store', () => {
 
   it('drops corrections that unchanged server counts already hold', () => {
     const store = countedStore()
-    store.moveLocal('a', 'tr')
+    store.placeLocal(['a'], () => ['tr'])
     const mark = store.countMark()
     store.removeLocal(['b'])
     store.acceptCounts(mark)

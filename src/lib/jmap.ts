@@ -6,6 +6,7 @@ import { OlderMail, type OlderMailResult, type OlderMailRun } from './olderMail'
 import { COPY_PENDING_KEYWORD, SENT_COPY_KEYWORD, SentCopies, type CopyRecord, type FinishRequest, type Reclaimed } from './sentCopies'
 import { fixedToken, type Credentials } from './liveTokens'
 import { assertSafeEndpoint } from './oidc'
+import { wakeKeywords } from './organise'
 import { HEADER_PROPERTIES, readHeaderInfo } from './mailHeaders'
 import type { FolderRole, MailAddress, MailMessage, MailboxRole, SystemRole } from './types'
 import { LOCKED_PREVIEW } from './types'
@@ -101,10 +102,25 @@ export interface OutgoingAttachment {
 }
 
 export interface EmailPatch {
-  mailboxIds?: string[]
-  addMailboxes?: string[]
-  removeMailboxes?: string[]
+  addMailboxes: string[]
+  removeMailboxes: string[]
+}
+
+export interface EmailPlace {
+  mailboxIds: string[]
+  keywords: string[]
+}
+
+export interface EmailMove {
+  seen: EmailPlace
+  mailboxIds: string[]
   keywords?: Record<string, boolean>
+}
+
+export interface EmailMoves {
+  updated: string[]
+  failed: string[]
+  left: string[]
 }
 
 export interface OutgoingMessage {
@@ -127,6 +143,8 @@ export interface StorageMessage {
   receivedAt: string
   size: number
   mailbox: MailboxRole
+  mailboxIds?: string[]
+  keywords?: string[]
 }
 
 export type SubmissionCancelResult = 'canceled' | 'canceled-in-sent' | 'already-sent'
@@ -277,7 +295,8 @@ const SAFE_BLOB_ID_PATTERN = /^[A-Za-z0-9._-]{1,256}$/
 const KEYWORD_PATTERN = /^\$?[A-Za-z0-9_]{1,64}$/
 const MAX_CHANGE_IDS = 10_000
 const MAX_STATE_LENGTH = 256
-const DELETE_ATTEMPTS = 10
+const MAY_HAVE_MOVED = 'Some mail may have moved. Check the folder.'
+const CHANGE_ATTEMPTS = 10
 export const PUSH_PING_SECONDS = 30
 
 export const META_PROPERTIES = [
@@ -309,21 +328,22 @@ function cleanState(value: unknown): string {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_STATE_LENGTH && !hasUnsafeTextChars(value) ? value : ''
 }
 
-function readTrash(payload: Record<string, unknown> | undefined, asked: string[], trashId: string): { state: string; onlyInTrash: string[]; kept: string[]; gone: string[] } {
+function trueKeys(value: unknown): string[] {
+  const usable = value !== null && typeof value === 'object' && !Array.isArray(value) && Object.values(value).every((on) => on === true)
+  if (!usable) throw new Error('JMAP response is malformed.')
+  return Object.keys(value)
+}
+
+function readFolders(payload: Record<string, unknown> | undefined, asked: string[]): { state: string; list: JmapEmailRecord[]; folders: Map<string, string[]>; gone: string[] } {
   const state = cleanState(payload?.state)
   const { list, notFound: gone = [] } = (payload ?? {}) as { list?: JmapEmailRecord[]; notFound?: string[] }
   if (!state || !Array.isArray(list) || !Array.isArray(gone)) throw new Error('JMAP response is malformed.')
   const unanswered = new Set<unknown>(asked)
   const answeredOnce = [...list.map((item) => item?.id), ...gone].every((id) => unanswered.delete(id)) && !unanswered.size
   if (!answeredOnce) throw new Error('JMAP response is malformed.')
-  const onlyInTrash: string[] = []
-  const kept: string[] = []
-  for (const { id, mailboxIds } of list) {
-    const boxes = Object.entries(mailboxIds ?? {})
-    if (!boxes.length || Array.isArray(mailboxIds) || !boxes.every(([box, on]) => isSafePathToken(box) && on === true)) throw new Error('JMAP response is malformed.')
-    ;(boxes.length === 1 && boxes[0][0] === trashId ? onlyInTrash : kept).push(id)
-  }
-  return { state, onlyInTrash, kept, gone }
+  const folders = new Map(list.map(({ id, mailboxIds }) => [id, trueKeys(mailboxIds)]))
+  for (const boxes of folders.values()) if (!boxes.length || !boxes.every(isSafePathToken)) throw new Error('JMAP response is malformed.')
+  return { state, list, folders, gone }
 }
 
 function cleanRecords(value: unknown): JmapEmailRecord[] {
@@ -336,6 +356,16 @@ function cleanRecords(value: unknown): JmapEmailRecord[] {
 const MAX_PGP_BLOB_BYTES = MAX_ENCRYPTED_MESSAGE_BYTES + 1024 * 1024
 const MAX_PGP_ATTACHMENT_BYTES = 2 * 1024 * 1024
 const MAX_BODY_STRUCTURE_NODES = 256
+
+function placeKey(place: EmailPlace): string {
+  return [...new Set(place.mailboxIds), ...new Set(wakeKeywords(place.keywords))].sort().join(' ')
+}
+
+function moveUpdate(move: EmailMove): Record<string, unknown> {
+  const keywords = Object.entries(move.keywords ?? {})
+  if (!move.mailboxIds.length || !move.mailboxIds.every(isSafePathToken) || !keywords.every(([keyword]) => KEYWORD_PATTERN.test(keyword))) throw new Error('This change cannot be saved.')
+  return { mailboxIds: Object.fromEntries(move.mailboxIds.map((box) => [box, true])), ...Object.fromEntries(keywords.map(([keyword, on]) => [`keywords/${keyword}`, on || null])) }
+}
 
 function isSafePathToken(value: string): boolean {
   return SAFE_BLOB_ID_PATTERN.test(value) && value !== '.' && value !== '..' && !value.includes('..')
@@ -1076,6 +1106,7 @@ export class JmapClient {
     const mailbox = placeOf(mailboxIds, placeById)
     const fromList = mapAddresses(item.from)
     const isDraft = Boolean(item.keywords?.$draft)
+    const marks = Object.keys(item.keywords ?? {}).filter((key) => item.keywords?.[key] === true)
     const serverPreview = typeof item.preview === 'string' ? item.preview : ''
     let textBody = ''
     let rawHtml: string | undefined
@@ -1110,7 +1141,7 @@ export class JmapClient {
       bodyLoaded: withBody,
       unread: !item.keywords?.$seen,
       draft: isDraft,
-      keywords: Object.keys(item.keywords ?? {}).filter((key) => item.keywords?.[key] === true).slice(0, 64),
+      keywords: [...marks.slice(0, 64), ...wakeKeywords(marks.slice(64))],
       from: fromList[0] ?? { name: 'Unknown sender', email: 'unknown@invalid' },
       to: mapAddresses(item.to),
       cc: mapAddresses(item.cc),
@@ -1270,25 +1301,54 @@ export class JmapClient {
     return { updated, failed }
   }
 
+  async moveAsSeen(moves: Map<string, EmailMove>, wanted: () => boolean): Promise<EmailMoves> {
+    const session = await this.discover()
+    const ids = [...moves.keys()].filter(isSafePathToken)
+    const size = Math.min(session.maxObjectsInGet, session.maxObjectsInSet)
+    const total: EmailMoves = { updated: [], failed: [], left: [] }
+    for (let start = 0; start < ids.length; start += size) {
+      const part = await this.movePartAsSeen(session.accountId, ids.slice(start, start + size), moves, wanted).catch((err: unknown) => {
+        throw total.updated.length ? new Error(MAY_HAVE_MOVED, { cause: err }) : err
+      })
+      total.updated.push(...part.updated)
+      total.failed.push(...part.failed)
+      total.left.push(...part.left)
+    }
+    return total
+  }
+
+  private async movePartAsSeen(accountId: string, ids: string[], moves: Map<string, EmailMove>, wanted: () => boolean): Promise<EmailMoves> {
+    const ask = async (method: string, args: Record<string, unknown>) => {
+      if (!wanted()) throw new Error('Mail is not connected.')
+      return (await this.callUnchecked([[method, { accountId, ...args }, 'm0']]))[0]?.[1]
+    }
+    for (let attempt = 1; ; attempt += 1) {
+      const { state, list, folders } = readFolders(await ask('Email/get', { ids, properties: ['id', 'mailboxIds', 'keywords'] }), ids)
+      const places = new Map(list.map(({ id, keywords }) => [id, placeKey({ mailboxIds: folders.get(id)!, keywords: trueKeys(keywords) })]))
+      const asSeen = ids.filter((id) => places.get(id) === placeKey(moves.get(id)!.seen))
+      const left = ids.filter((id) => !asSeen.includes(id))
+      if (!asSeen.length) return { updated: [], failed: [], left }
+      const update = Object.fromEntries(asSeen.map((id) => [id, moveUpdate(moves.get(id)!)]))
+      try {
+        const answer = await ask('Email/set', { ifInState: state, update })
+        const updated = asSeen.filter((id) => Object.hasOwn(answer?.updated ?? {}, id))
+        const failed = asSeen.filter((id) => !updated.includes(id))
+        if (!failed.every((id) => Object.hasOwn(answer?.notUpdated ?? {}, id))) throw new Error('JMAP response is malformed.')
+        return { updated, failed, left }
+      } catch (err) {
+        if (!(err instanceof JmapMethodError) || err.type === 'serverPartialFail') throw new Error(MAY_HAVE_MOVED, { cause: err })
+        if (err.type !== 'stateMismatch') throw err
+        if (attempt === CHANGE_ATTEMPTS) return { updated: [], failed: asSeen, left }
+      }
+    }
+  }
+
   async patchEmails(patches: Map<string, EmailPatch>): Promise<{ updated: string[]; failed: string[] }> {
     const session = await this.discover()
-    const entries: Array<[string, Record<string, unknown>]> = []
-    for (const [id, patch] of patches) {
-      if (!isSafePathToken(id)) continue
-      const update: Record<string, unknown> = {}
-      if (patch.mailboxIds) {
-        const boxes = patch.mailboxIds.filter((box) => isSafePathToken(box))
-        if (!boxes.length) continue
-        update.mailboxIds = Object.fromEntries(boxes.map((box) => [box, true]))
-      }
-      for (const box of patch.removeMailboxes ?? []) if (isSafePathToken(box)) update[`mailboxIds/${box}`] = null
-      for (const box of patch.addMailboxes ?? []) if (isSafePathToken(box)) update[`mailboxIds/${box}`] = true
-      for (const [keyword, on] of Object.entries(patch.keywords ?? {})) {
-        if (!KEYWORD_PATTERN.test(keyword)) throw new Error('This change cannot be saved.')
-        update[`keywords/${keyword}`] = on ? true : null
-      }
-      if (Object.keys(update).length) entries.push([id, update])
-    }
+    const entries = [...patches].filter(([id, { addMailboxes, removeMailboxes }]) => [id, ...addMailboxes, ...removeMailboxes].every(isSafePathToken)).map(([id, patch]) => [
+      id,
+      Object.fromEntries([...patch.removeMailboxes.map((box) => [`mailboxIds/${box}`, null]), ...patch.addMailboxes.map((box) => [`mailboxIds/${box}`, true])]),
+    ] as const)
     const updated: string[] = []
     const failed: string[] = []
     for (let start = 0; start < entries.length; start += session.maxObjectsInSet) {
@@ -1317,7 +1377,10 @@ export class JmapClient {
   private async deletePartFromTrash(accountId: string, ids: string[], trashId: string): Promise<TrashDeletion> {
     for (let attempt = 1; ; attempt += 1) {
       const looked = (await this.callUnchecked([['Email/get', { accountId, ids, properties: ['id', 'mailboxIds'] }, 'g0']]))[0]?.[1]
-      const { state, onlyInTrash, kept, gone } = readTrash(looked, ids, trashId)
+      const { state, folders, gone } = readFolders(looked, ids)
+      const inTrashOnly = (id: string) => folders.get(id)?.every((box) => box === trashId) ?? false
+      const onlyInTrash = [...folders.keys()].filter(inTrashOnly)
+      const kept = [...folders.keys()].filter((id) => !inTrashOnly(id))
       let deleted: unknown[] = []
       if (onlyInTrash.length) {
         try {
@@ -1325,7 +1388,7 @@ export class JmapClient {
           if (Array.isArray(answer?.destroyed)) deleted = answer.destroyed
         } catch (err) {
           if (!(err instanceof JmapMethodError && err.type === 'stateMismatch')) throw err
-          if (attempt < DELETE_ATTEMPTS) continue
+          if (attempt < CHANGE_ATTEMPTS) continue
         }
       }
       const destroyed = ids.filter((id) => gone.includes(id) || deleted.includes(id))
@@ -1383,27 +1446,6 @@ export class JmapClient {
     const thread = list.find((item) => item?.id === threadId)
     const ids = Array.isArray(thread?.emailIds) ? thread.emailIds : []
     return ids.filter((id): id is string => typeof id === 'string' && isSafePathToken(id)).slice(0, session.maxObjectsInGet)
-  }
-
-  async moveToMailbox(messageId: string, targetMailboxId: string): Promise<void> {
-    if (!messageId.trim() || !targetMailboxId.trim()) {
-      throw new Error('Message ID and target mailbox ID are required.')
-    }
-    const session = await this.discover()
-    await this.call([
-      [
-        'Email/set',
-        {
-          accountId: session.accountId,
-          update: {
-            [messageId]: {
-              mailboxIds: { [targetMailboxId]: true },
-            },
-          },
-        },
-        'u0',
-      ],
-    ])
   }
 
   async getIdentities(): Promise<MailIdentity[]> {
@@ -2165,7 +2207,7 @@ export class JmapClient {
         {
           accountId: session.accountId,
           '#ids': { resultOf: 'q0', name: 'Email/query', path: '/ids' },
-          properties: ['id', 'subject', 'from', 'receivedAt', 'size', 'mailboxIds'],
+          properties: ['id', 'subject', 'from', 'receivedAt', 'size', 'mailboxIds', 'keywords'],
         },
         'g0',
       ],
@@ -2174,7 +2216,7 @@ export class JmapClient {
     return list
       .filter((item) => typeof item.id === 'string' && isSafeSize(item.size))
       .map((item) => {
-        const boxId = Object.keys(item.mailboxIds ?? {})[0]
+        const mailboxIds = Object.keys(item.mailboxIds ?? {})
         const sender = mapAddresses(item.from)[0]
         return {
           id: item.id,
@@ -2182,7 +2224,9 @@ export class JmapClient {
           from: sender?.name ?? 'Unknown sender',
           receivedAt: item.receivedAt ?? '',
           size: item.size as number,
-          mailbox: (boxId && roles.get(boxId)) || 'archive',
+          mailbox: roles.get(mailboxIds[0]) || 'archive',
+          mailboxIds,
+          keywords: Object.keys(item.keywords ?? {}),
         }
       })
       .sort((a, b) => b.size - a.size)

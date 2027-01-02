@@ -559,6 +559,7 @@ describe('mail filter', () => {
     await fireEvent.click(row('seen')!)
     await fireEvent.click(within(pane()).getByRole('button', { name: 'Move to trash' }))
     await waitFor(() => expect(boxesOf('seen')).toEqual(['mb-trash']))
+    await waitFor(() => expect(document.activeElement === row('new1')).toBe(true))
     await filterBy(/Unread/)
     await fireEvent.click(await screen.findByRole('button', { name: 'Undo' }))
     await waitFor(() => expect(boxesOf('seen')).toEqual(['mb-in']))
@@ -902,6 +903,27 @@ describe('message actions', () => {
     await waitFor(() => expect(boxesOf('big')).toEqual(['mb-trash']))
     await fireEvent.click(await screen.findByRole('button', { name: 'Undo' }))
     await waitFor(() => expect(boxesOf('big')).toEqual(['mb-sent']))
+  })
+
+  it.each([true, false])('keeps every folder of a large message after Undo in Storage and Empty Trash, loaded before it changed: %s', async (loaded) => {
+    server.mailboxes!.push({ id: 'mb-work', name: 'Work' })
+    const big = mail('big', 'mb-sent', 2, { size: 24_800_000 })
+    server.messages = [mail('m1', 'mb-in', 1), mail('old', 'mb-trash', 1), big]
+    await signIn('m1')
+    if (loaded) {
+      await fireEvent.click(within(nav()).getByRole('button', { name: /^Sent/ }))
+      await waitFor(() => expect(row('big')).toBeTruthy())
+    }
+    big.mailboxIds = { 'mb-in': true, 'mb-work': true }
+    await fireEvent.click(document.querySelector('.storage-meter') as HTMLElement)
+    await fireEvent.click(await screen.findByRole('button', { name: 'Move Subject big to Trash' }))
+    await waitFor(() => expect(boxesOf('big')).toEqual(['mb-trash']))
+    await fireEvent.click(await screen.findByRole('button', { name: 'Undo' }))
+    await waitFor(() => expect(boxesOf('big')).toEqual(['mb-in', 'mb-work']))
+    await fireEvent.click(screen.getByRole('button', { name: 'Empty Trash' }))
+    await fireEvent.click(screen.getByRole('button', { name: 'Delete for good' }))
+    await waitFor(() => expect(stored('old')).toBeUndefined())
+    expect(boxesOf('big')).toEqual(['mb-in', 'mb-work'])
   })
 
   it('leaves Junk, Snoozed, Sent and Drafts out of Move to, since those need their own action', async () => {

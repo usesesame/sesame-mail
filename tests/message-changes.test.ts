@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { MailActions } from '../src/lib/actions'
-import type { JmapClient } from '../src/lib/jmap'
+import type { EmailMove, JmapClient } from '../src/lib/jmap'
 import { MailStore } from '../src/lib/mailStore'
 import { MessageChanges } from '../src/lib/messageChanges'
 import { NoticeCenter } from '../src/lib/notices.svelte'
@@ -12,6 +12,7 @@ const MAILBOXES = [
   { id: 'ar', name: 'Archive', role: 'archive' },
   { id: 'tr', name: 'Trash', role: 'trash' },
   { id: 'ju', name: 'Junk', role: 'junk' },
+  { id: 'bi', name: 'Bills', role: null },
 ]
 
 function mail(id: string, box = 'in'): MailMessage {
@@ -31,6 +32,7 @@ function mail(id: string, box = 'in'): MailMessage {
 }
 
 function setUp(folder: string | null = 'in') {
+  const elsewhere = new Map<string, string[]>()
   const state = { folder, answered: Promise.resolve() as Promise<void>, refused: false }
   const store = new MailStore({ localCounts: true })
   store.setMailboxes(MAILBOXES)
@@ -41,8 +43,11 @@ function setUp(folder: string | null = 'in') {
     return value
   }
   const client = {
-    patchEmails: vi.fn((patches: Map<string, unknown>) => answer({ updated: [...patches.keys()], failed: [] as string[] })),
-    moveToMailbox: vi.fn(() => answer(undefined)),
+    moveAsSeen: vi.fn(async (moves: Map<string, EmailMove>) => {
+      const as = (id: string) => [...(elsewhere.get(id) ?? store.get(id)?.mailboxIds ?? [])].sort().join() === [...moves.get(id)!.seen.mailboxIds].sort().join()
+      const ids = [...moves.keys()]
+      return answer({ updated: ids.filter(as), failed: [] as string[], left: ids.filter((id) => !as(id)) })
+    }),
   }
   const guard = new SessionGuard()
   const notices = new NoticeCenter()
@@ -51,10 +56,10 @@ function setUp(folder: string | null = 'in') {
   const markKeyword = vi.fn((ids: string[]) => answer(ids))
   const actions = new MailActions({ store, client: () => client as unknown as JmapClient, markKeyword, refresh: async () => undefined })
   const after = { askDeleteForever: vi.fn(), left: vi.fn(), settled: vi.fn() }
-  const changes = new MessageChanges({ client: () => client as unknown as JmapClient, folder: () => state.folder, openMessage: () => 'm-1', store, actions, notices, guard, ...after })
+  const changes = new MessageChanges({ folder: () => state.folder, openMessage: () => 'm-1', store, actions, notices, guard, ...after })
   const boxes = (id: string) => store.get(id)?.mailboxIds
   const undo = () => show.mock.lastCall?.[1]?.action?.run()
-  return { changes, state, store, client, guard, show, showError, after, boxes, undo }
+  return { changes, elsewhere, state, store, client, guard, show, showError, after, boxes, undo }
 }
 
 type Parts = ReturnType<typeof setUp>
@@ -63,7 +68,7 @@ const requests: Array<[string, (parts: Parts) => Promise<unknown>]> = [
   ['a move', ({ changes }) => changes.move(['m-1'], 'ar')],
   ['a spam report', ({ changes }) => changes.reportJunk(['m-1'], true)],
   ['a star', ({ changes }) => changes.setFlag(['m-1'], '$flagged', true)],
-  ['a move from Storage', ({ changes }) => changes.moveStored('m-1', 'tr', 'in')],
+  ['a move from Storage', ({ changes, store }) => changes.moveStored(store.get('m-1')!, 'tr')],
 ]
 
 describe('changing messages', () => {
@@ -105,7 +110,7 @@ describe('changing messages', () => {
 
   it.each([
     ['from a folder', (parts: Parts) => parts.changes.move(['m-1'], 'tr'), 'Moved to Trash'],
-    ['from Storage', (parts: Parts) => parts.changes.moveStored('m-1', 'tr', 'in'), 'Moved to Trash'],
+    ['from Storage', (parts: Parts) => parts.changes.moveStored(parts.store.get('m-1')!, 'tr'), 'Moved to Trash'],
   ])('puts a message moved %s back with Undo', async (_, ask, title) => {
     const parts = setUp()
     await ask(parts)
@@ -130,6 +135,66 @@ describe('changing messages', () => {
     expect(parts.showError).not.toHaveBeenCalled()
   })
 
+  it('takes a message out of the folder that was open at the click when another one opens before Archive is ready', async () => {
+    const { changes, state, store, boxes } = setUp()
+    store.upsert([{ ...mail('m-1'), mailboxIds: ['in', 'bi'] }])
+    let ready!: (id: string) => void
+    const moving = changes.move(['m-1'], () => new Promise<string>((resolve) => { ready = resolve }))
+    state.folder = 'bi'
+    ready('ar')
+    await moving
+    expect(boxes('m-1')?.sort()).toEqual(['ar', 'bi'])
+  })
+
+  it.each([
+    ['a search that is cleared', null, 'in', 'bi'],
+    ['Inbox before Sent opens', 'in', 'se', 'tr'],
+  ])('leaves a message where another device put it after Archive in %s', async (_, clickedIn, openNow, putIn) => {
+    for (const arrived of [false, true]) {
+      const { changes, client, elsewhere, state, store, show, showError, after } = setUp(clickedIn)
+      let ready!: (id: string) => void
+      const moving = changes.move(['m-1'], () => new Promise<string>((resolve) => { ready = resolve }))
+      state.folder = openNow
+      elsewhere.set('m-1', [putIn])
+      if (arrived) store.upsert([mail('m-1', putIn)])
+      ready('ar')
+      await moving
+      expect(await client.moveAsSeen.mock.results[0].value).toEqual({ updated: [], failed: [], left: ['m-1'] })
+      expect(after.left).not.toHaveBeenCalled()
+      expect(show.mock.calls).toEqual([['1 message had changed and was left alone.']])
+      expect(showError).not.toHaveBeenCalled()
+    }
+  })
+
+  it.each(['a move', 'a spam report', 'Undo', 'a move from Storage'])('says in one line that %s left mail alone that had changed', async (what) => {
+    const { changes, elsewhere, store, show, boxes, undo } = setUp(null)
+    const chosen = [changes.choose(['m-1', 'm-2']), changes.chooseJunk(['m-1', 'm-2'], true)] as const
+    const stored = store.get('m-1')!
+    if (what === 'Undo') await changes.move(['m-1', 'm-2'], 'ar')
+    elsewhere.set('m-1', ['bi'])
+    store.upsert([mail('m-1', 'bi')])
+    if (what === 'a move') await chosen[0]('ar')
+    else if (what === 'a spam report') await chosen[1]()
+    else if (what === 'Undo') undo()
+    else expect(await changes.moveStored(stored, 'tr')).toBe(false)
+    const said = { 'a move': 'Archived. ', 'a spam report': 'Reported as spam. ', Undo: 'Moved back. ', 'a move from Storage': '' }[what]
+    await vi.waitFor(() => expect(show.mock.lastCall?.[0]).toBe(`${said}1 message had changed and was left alone.`))
+    expect(boxes('m-1')).toEqual(['bi'])
+  })
+
+  it.each(['ar', 'gone'])('moves nothing and says nothing after sign out while the folder %s is being made', async (made) => {
+    const { changes, client, guard, show, showError, boxes } = setUp()
+    let ready!: (id: string) => void
+    const moving = changes.move(['m-1'], () => new Promise<string>((resolve) => { ready = resolve }))
+    guard.invalidate()
+    ready(made)
+    await moving
+    expect(client.moveAsSeen).not.toHaveBeenCalled()
+    expect(boxes('m-1')).toEqual(['in'])
+    expect(show).not.toHaveBeenCalled()
+    expect(showError).not.toHaveBeenCalled()
+  })
+
   it('asks before it deletes, and only when everything is in Trash', () => {
     const search = setUp(null)
     search.changes.remove(['m-1', 'm-3'])
@@ -141,7 +206,7 @@ describe('changing messages', () => {
     expect(trash.after.askDeleteForever).not.toHaveBeenCalled()
     trash.changes.remove(['m-3'])
     expect(trash.after.askDeleteForever).toHaveBeenCalledWith(['m-3'])
-    expect(trash.client.patchEmails).not.toHaveBeenCalled()
+    expect(trash.client.moveAsSeen).not.toHaveBeenCalled()
     const inbox = setUp('in')
     inbox.changes.remove(['m-3'])
     expect(inbox.after.askDeleteForever).not.toHaveBeenCalled()
@@ -173,11 +238,10 @@ describe('changing messages', () => {
   })
 
   it('moves nothing to a folder that is gone', async () => {
-    const { changes, client, showError } = setUp()
+    const { changes, client, store, showError } = setUp()
     await changes.move(['m-1'], 'gone')
-    expect(await changes.moveStored('m-1', 'gone')).toBe(false)
-    expect(client.patchEmails).not.toHaveBeenCalled()
-    expect(client.moveToMailbox).not.toHaveBeenCalled()
+    expect(await changes.moveStored(store.get('m-1')!, 'gone')).toBe(false)
+    expect(client.moveAsSeen).not.toHaveBeenCalled()
     expect(showError.mock.calls).toEqual([['Destination mailbox is unavailable.'], ['Destination mailbox is unavailable.']])
   })
 })

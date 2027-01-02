@@ -11,7 +11,7 @@ import type { MailFolder, MailMessage } from '../src/lib/types'
 
 const message = { id: 'm-1', from: { name: 'Pine Cinema', email: 'news@pine-cinema.test' } } as MailMessage
 const folder = { id: 'f-1', name: 'Travel', role: 'folder' } as MailFolder
-const moved = { moved: ['m-1'], failed: [], target: 'f-1', previous: new Map(), previousKeywords: new Map() }
+const moved = { moved: ['m-1'], failed: [], left: [], undo: new Map() }
 
 function setUp() {
   let answer!: () => void
@@ -23,13 +23,16 @@ function setUp() {
   const server = { blockSender: later(undefined), getServerSettings: later({ foreignScript: null, blocked: [] as Array<{ address: string }> }) }
   const actions = {
     destroyForever: later({ destroyed: ['m-1'], kept: [] as string[], failed: [] as string[] }),
+    messages: vi.fn(() => [message]),
     snooze: later(moved),
     createFolder: later('f-2'),
     renameFolder: later(undefined),
     deleteFolder: later(undefined),
     folderDeletePlan: () => ({ subfolders: false, messages: 0 }),
   }
-  const after = { folderCreated: vi.fn(), folderDeleted: vi.fn(), deleted: vi.fn(), snoozed: vi.fn(), move: vi.fn(), reportSpam: vi.fn(async () => undefined) }
+  const after = { folderCreated: vi.fn(), folderDeleted: vi.fn(), deleted: vi.fn(), snoozed: vi.fn(), reportSpam: vi.fn(async () => undefined) }
+  const chooseToMove = vi.fn(() => vi.fn())
+  const chooseSpam = vi.fn(() => after.reportSpam)
   const dialogs = new MailDialogs({
     api: () => ({ oneClickUnsubscribe: later(undefined) }) as unknown as MailAccountApi,
     client: () => server as unknown as JmapClient,
@@ -39,9 +42,11 @@ function setUp() {
     drafts: {} as DraftManager,
     notices,
     guard,
+    chooseToMove,
+    chooseSpam,
     ...after,
   })
-  return { dialogs, guard, notices, show, actions, server, after, answer }
+  return { chooseToMove, chooseSpam, dialogs, guard, notices, show, actions, server, after, answer }
 }
 
 type Parts = ReturnType<typeof setUp>
@@ -70,6 +75,22 @@ describe('the small windows in Mail', () => {
     expect(parts.dialogs.shown).toBeNull()
     const ran = Object.entries(parts.after).flatMap(([name, next]) => next.mock.calls.map(() => name))
     expect([...ran, ...parts.show.mock.calls.map(([text]) => text)]).toEqual(expected)
+  })
+
+  it('snoozes, moves and reports the messages as they were when the window opened', async () => {
+    const { dialogs, actions, chooseToMove, chooseSpam, answer } = setUp()
+    answer()
+    dialogs.askSnooze(['m-1'], 'inbox')
+    actions.messages.mockReturnValue([])
+    const until = new Date('2026-12-09T08:00:00Z')
+    await dialogs.snoozeUntil(until)
+    expect(actions.snooze).toHaveBeenCalledWith([message], until, 'inbox')
+    dialogs.askMove(['m-1'])
+    expect(chooseToMove).toHaveBeenCalledWith(['m-1'])
+    dialogs.moveTo('f-1')
+    expect(chooseToMove.mock.results[0].value).toHaveBeenCalledWith('f-1')
+    dialogs.askBlock(message, ['m-1'])
+    expect(chooseSpam).toHaveBeenCalledWith(['m-1'])
   })
 
   it.each(requests)('changes nothing when the answer to %s comes after sign out', async (_, ask) => {
