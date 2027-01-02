@@ -241,28 +241,47 @@ describe('mail actions', () => {
     expect(model.emails.get('e1')!.mailboxIds).toEqual({ [bills]: true })
   })
 
-  it('looks again after a move when a sync came in between', async () => {
-    const { model, actions, store } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+  it('shows what else changed after a move that had to try again', async () => {
+    const { model, actions, store } = await setup((m) => {
+      for (const id of ['e1', 'e2']) m.deliver({ id, minutes: 1 })
+    })
     const archive = await actions.roleFolder('archive')
-    const before = store.get('e1')!
     model.hook = (method) => {
       if (method !== 'Email/set') return
       model.hook = null
-      store.upsert([{ ...before, mailboxIds: ['in'] }])
+      model.update('e2', (email) => { email.mailboxIds = { tr: true } })
     }
     expect((await actions.move(actions.messages(['e1']), archive, 'in')).moved).toEqual(['e1'])
-    await vi.waitFor(() => expect(store.get('e1')!.mailboxIds).toEqual([archive]))
+    expect(store.get('e1')!.mailboxIds).toEqual([archive])
+    await vi.waitFor(() => expect(store.get('e2')!.mailboxIds).toEqual(['tr']))
   })
 
-  it('shows the move at once when only the text of the message loaded in between', async () => {
-    const { model, actions, store } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+  it('leaves the mail of the next account alone when a move finishes after sign out', async () => {
+    const { model, connection, actions, store } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
     const archive = await actions.roleFolder('archive')
-    model.hook = (method) => {
-      if (method === 'Email/set') store.addBodies([{ ...store.get('e1')!, textBody: 'Fictional text', bodyLoaded: true }])
-    }
+    connection.client = new JmapClient('https://mail.example.test', 'fictional-token', async (url, init) => {
+      const response = await model.fetch(url, init)
+      if (String(init?.body).includes('"Email/set"')) connection.client = new JmapClient('https://mail.example.test', 'other-token', model.fetch)
+      return response
+    })
     await actions.move(actions.messages(['e1']), archive, 'in')
-    expect(store.get('e1')!.textBody).toBe('Fictional text')
-    expect(store.get('e1')!.mailboxIds).toEqual([archive])
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ [archive]: true })
+    expect(store.get('e1')!.mailboxIds).toEqual(['in'])
+  })
+
+  it('leaves a message in Trash on Undo, unless the move put it there', async () => {
+    const { model, actions, store, sync } = await setup((m) => {
+      for (const id of ['archived', 'binned']) m.deliver({ id, minutes: 1 })
+    })
+    const archive = await actions.roleFolder('archive')
+    const archived = await actions.move(actions.messages(['archived']), archive, 'in')
+    const binned = await actions.move(actions.messages(['binned']), store.ids.trash, 'in')
+    model.update('archived', (email) => { email.mailboxIds.tr = true })
+    await sync.delta()
+    expect((await actions.undoMove(archived)).moved).toEqual([])
+    expect((await actions.undoMove(binned)).moved).toEqual(['binned'])
+    expect(model.emails.get('archived')!.mailboxIds).toEqual({ [archive]: true, tr: true })
+    expect(model.emails.get('binned')!.mailboxIds).toEqual({ in: true })
   })
 
   it('leaves mail alone in Undo, spam, Snooze and waking when another device just moved it', async () => {
@@ -377,6 +396,20 @@ describe('mail actions', () => {
     await expect(actions.move(actions.messages(ids), archive, 'in')).rejects.toThrow(MAY_HAVE_MOVED)
     expect(model.methods.slice(before)).toEqual(['Email/get', 'Email/set', 'Email/get'])
     expect([...model.emails.values()].filter((email) => email.mailboxIds.in)).toHaveLength(1)
+  })
+
+  it('asks only once when the server refuses a move', async () => {
+    const { model, connection, actions, store } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const archive = await actions.roleFolder('archive')
+    let sets = 0
+    connection.client = new JmapClient('https://mail.example.test', 'fictional-token', async (url, init) => {
+      if (!String(init?.body).includes('"Email/set"')) return model.fetch(url, init)
+      sets += 1
+      return Response.json({ methodResponses: [['error', { type: 'forbidden' }, 'c0']] })
+    })
+    await expect(actions.move(actions.messages(['e1']), archive, 'in')).rejects.toThrow()
+    expect(sets).toBe(1)
+    expect(store.get('e1')!.mailboxIds).toEqual(['in'])
   })
 
   const lost = () => { throw new TypeError('Failed to fetch') }
@@ -508,9 +541,121 @@ describe('mail actions', () => {
       m.deliver({ id: 'e2', mailbox: 'tr', minutes: 2 })
     })
     model.failKeywordIds.add('e2')
-    expect(await actions.destroyForever(['e1', 'e2'])).toEqual({ destroyed: ['e1'], failed: ['e2'] })
+    expect(await actions.destroyForever(['e1', 'e2'])).toEqual({ destroyed: ['e1'], kept: [], failed: ['e2'] })
     expect(store.has('e1')).toBe(false)
     expect(store.has('e2')).toBe(true)
+  })
+
+  const deletions = [
+    ['Delete forever', (actions: MailActions, _: JmapClient, ids = ['e1', 'e2']) => actions.destroyForever(ids)],
+    ['Empty Trash', (_: MailActions, client: JmapClient) => client.emptyMailbox('tr')],
+  ] as const
+  const inTrash = (model: JmapModel) => {
+    for (const id of ['e1', 'e2']) model.deliver({ id, mailbox: 'tr', minutes: 1 })
+  }
+
+  describe.each(deletions)('%s', (_, run) => {
+    it.each([
+      ['took out of Trash', { in: true }],
+      ['also put in another folder', { in: true, tr: true }],
+    ])('keeps mail that another device just %s', async (_, boxes) => {
+      for (const when of ['Email/query', 'Email/get', 'Email/set']) {
+        const { model, client, actions } = await setup(inTrash)
+        const rescue = () => model.update('e1', (email) => { email.mailboxIds = { ...boxes } as Record<string, boolean> })
+        if (when === 'Email/query') rescue()
+        else model.hook = (method) => {
+          if (method !== when) return
+          model.hook = null
+          rescue()
+        }
+        await run(actions, client)
+        expect(model.hook).toBeNull()
+        expect(model.emails.get('e1')?.mailboxIds).toEqual(boxes)
+        expect(model.emails.has('e2')).toBe(false)
+      }
+    })
+
+    it('deletes while new mail keeps arriving, and keeps everything when it never gets through', async () => {
+      const { model, client, actions } = await setup(inTrash)
+      let arriving = Infinity
+      let tries = 0
+      model.hook = (method) => {
+        if (method !== 'Email/set') return
+        tries += 1
+        if (arriving-- > 0) model.deliver({ id: `new${tries}` })
+      }
+      await run(actions, client)
+      expect(tries).toBe(10)
+      expect(model.emails.has('e1') && model.emails.has('e2')).toBe(true)
+      arriving = 9
+      await run(actions, client)
+      expect(model.emails.has('e1') || model.emails.has('e2')).toBe(false)
+    })
+
+    const inside = (id: string, mailboxIds: unknown = { tr: true }) => ({ id, mailboxIds })
+    it.each([
+      ['no state', { list: [inside('e1'), inside('e2')], notFound: [] }],
+      ['no list', { state: 's', notFound: ['e1', 'e2'] }],
+      ['no messages', { state: 's', list: [], notFound: [] }],
+      ['one message missing', { state: 's', list: [inside('e1')], notFound: [] }],
+      ['one message without folders', { state: 's', list: [inside('e1'), { id: 'e2' }], notFound: [] }],
+      ['one message with no folder turned on', { state: 's', list: [inside('e1'), inside('e2', { tr: false })], notFound: [] }],
+      ['one message with a list of folders', { state: 's', list: [inside('e1'), inside('e2', [true])], notFound: [] }],
+      ['one message with an unnamed folder', { state: 's', list: [inside('e1'), inside('e2', { '': true })], notFound: [] }],
+      ['one message with an unclear folder', { state: 's', list: [inside('e1'), inside('e2', { tr: 'yes' })], notFound: [] }],
+      ['an unreadable list of missing messages', { state: 's', list: [inside('e1'), inside('e2')], notFound: '' }],
+      ['one message in two places, Trash last', { state: 's', list: [inside('e1'), inside('e2', { in: true }), inside('e2')], notFound: [] }],
+      ['one message in two places, Trash first', { state: 's', list: [inside('e1'), inside('e2'), inside('e2', { in: true })], notFound: [] }],
+      ['one message both found and gone', { state: 's', list: [inside('e1'), inside('e2')], notFound: ['e2'] }],
+      ['a message nobody asked for', { state: 's', list: [inside('e1'), inside('e2'), inside('e3')], notFound: [] }],
+    ])('deletes nothing when the look up answers with %s', async (_, answer) => {
+      const { model, connection, actions } = await setup(inTrash)
+      const client = new JmapClient('https://mail.example.test', 'fictional-token', async (url, init) =>
+        String(init?.body).includes('"Email/get"') ? Response.json({ methodResponses: [['Email/get', answer, 'g0']] }) : model.fetch(url, init),
+      )
+      connection.client = client
+      await expect(run(actions, client)).rejects.toThrow('JMAP response is malformed.')
+      expect(model.methods).not.toContain('Email/set')
+    })
+
+    it('looks again before each part of a large deletion', async () => {
+      const ids = ['e1', 'e2', 'e3']
+      const { model, client, actions } = await setup((m) => {
+        m.maxObjectsInSet = 1
+        for (const id of ids) m.deliver({ id, mailbox: 'tr', minutes: 1 })
+      })
+      const asked: unknown[] = []
+      model.hook = (method, args) => {
+        if (method === 'Email/get') asked.push(args.ids)
+        if (method === 'Email/set' && asked.length === 1) model.update('e3', (email) => { email.mailboxIds = { in: true } })
+      }
+      await run(actions, client, ids)
+      expect(asked.every((part) => (part as string[]).length === 1)).toBe(true)
+      expect([...model.emails.keys()]).toEqual(['e3'])
+      expect(model.emails.get('e3')!.mailboxIds).toEqual({ in: true })
+    })
+  })
+
+  it('shows kept mail where it is now and takes away what is already gone', async () => {
+    const { model, actions, store } = await setup(inTrash)
+    model.update('e1', (email) => { email.mailboxIds = { in: true } })
+    model.destroy('e2')
+    expect(await actions.destroyForever(['e1', 'e2'])).toEqual({ destroyed: ['e2'], kept: ['e1'], failed: [] })
+    expect(store.has('e2')).toBe(false)
+    await vi.waitFor(() => expect(store.get('e1')!.mailboxIds).toEqual(['in']))
+  })
+
+  it('finishes when you try again after the answer was lost', async () => {
+    const { model, connection, client, actions, store } = await setup(inTrash)
+    connection.client = new JmapClient('https://mail.example.test', 'fictional-token', async (url, init) => {
+      const response = await model.fetch(url, init)
+      if (String(init?.body).includes('"Email/set"')) throw new TypeError('Failed to fetch')
+      return response
+    })
+    await expect(actions.destroyForever(['e1', 'e2'])).rejects.toThrow('Failed to fetch')
+    connection.client = client
+    expect((await actions.destroyForever(['e1', 'e2'])).destroyed).toEqual(['e1', 'e2'])
+    expect(store.has('e1') || store.has('e2')).toBe(false)
   })
 })
 

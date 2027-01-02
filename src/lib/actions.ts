@@ -1,4 +1,4 @@
-import type { EmailPatch, EmailPlace, JmapClient } from './jmap'
+import type { EmailPatch, EmailPlace, JmapClient, TrashDeletion } from './jmap'
 import type { MailStore } from './mailStore'
 import { dueToWake, folderNameProblem, junkChange, nextWakeTime, wakeKeyword, wakeKeywords } from './organise'
 import type { MailMessage } from './types'
@@ -140,32 +140,38 @@ export class MailActions {
   private async change(messages: MailMessage[], target: string, plan: (now: MailMessage, seen: MailMessage) => Placing | null): Promise<MoveResult> {
     const client = this.messageClient()
     const seen = new Map(messages.map((message) => [message.id, message]))
-    const plans = new Map<string, { now: MailMessage; placing: Placing; storedIn: string[] | undefined }>()
+    const plans = new Map<string, { now: MailMessage; placing: Placing }>()
     const planOne = (id: string, place: EmailPlace | null): Placing | null => {
       const before = seen.get(id)
       const now = before && { ...before, ...place }
       const placing = now ? plan(now, before) : null
-      if (now && placing) plans.set(id, { now, placing, storedIn: this.deps.store.getBase(id)?.mailboxIds })
+      if (now && placing) plans.set(id, { now, placing })
       return placing
     }
-    const ids = [...seen.keys()]
-    const { updated, failed } = client
-      ? await client.changePlaces(ids, planOne, () => this.deps.client() === client)
-      : { updated: ids.filter((id) => planOne(id, null)), failed: [] }
-    const result: MoveResult = { moved: updated, failed, target, written: new Map(), previous: new Map(), previousKeywords: new Map() }
-    let syncedMeanwhile = false
-    for (const id of updated) {
-      const { now, placing, storedIn } = plans.get(id)!
-      if (this.deps.store.getBase(id)?.mailboxIds === storedIn) this.deps.store.placeLocal([id], () => placing.mailboxIds, placing.keywords)
-      else syncedMeanwhile = true
-      result.written.set(id, placing)
-      result.previous.set(id, [...(now.mailboxIds ?? [])])
-      if (placing.keywords) {
-        const had = new Set(now.keywords ?? [])
-        result.previousKeywords.set(id, Object.fromEntries(Object.keys(placing.keywords).map((keyword) => [keyword, had.has(keyword)])))
+    const result: MoveResult = { moved: [], failed: [], target, written: new Map(), previous: new Map(), previousKeywords: new Map() }
+    const signedIn = () => this.deps.client() === client
+    const show = (moved: string[]) => {
+      if (!signedIn()) return
+      result.moved.push(...moved)
+      for (const id of moved) {
+        const { now, placing } = plans.get(id)!
+        this.deps.store.placeLocal([id], () => placing.mailboxIds, placing.keywords)
+        result.written.set(id, placing)
+        result.previous.set(id, [...(now.mailboxIds ?? [])])
+        if (placing.keywords) {
+          const had = new Set(now.keywords ?? [])
+          result.previousKeywords.set(id, Object.fromEntries(Object.keys(placing.keywords).map((keyword) => [keyword, had.has(keyword)])))
+        }
       }
     }
-    if (client && (syncedMeanwhile || updated.length + failed.length < ids.length)) void this.deps.refresh().catch(() => undefined)
+    const ids = [...seen.keys()]
+    if (!client) {
+      show(ids.filter((id) => planOne(id, null)))
+      return result
+    }
+    const { failed, retried } = await client.changePlaces(ids, planOne, show, signedIn)
+    result.failed = failed
+    if (retried || result.moved.length + failed.length < ids.length) void this.deps.refresh().catch(() => undefined)
     return result
   }
 
@@ -197,10 +203,11 @@ export class MailActions {
     })
   }
 
-  async destroyForever(ids: string[]): Promise<{ destroyed: string[]; failed: string[] }> {
+  async destroyForever(ids: string[]): Promise<TrashDeletion> {
     const client = this.messageClient()
-    const result = client ? await client.destroyEmailsBatched(ids) : { destroyed: this.messages(ids).map((message) => message.id), failed: [] }
+    const result = client ? await client.deleteFromTrash(ids, this.deps.store.ids.trash) : { destroyed: this.messages(ids).map((message) => message.id), kept: [], failed: [] }
     this.deps.store.removeLocal(result.destroyed)
+    if (result.kept.length) void this.deps.refresh().catch(() => undefined)
     return result
   }
 

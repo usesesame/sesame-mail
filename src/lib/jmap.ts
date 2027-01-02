@@ -48,6 +48,12 @@ export function isAuthFailure(err: unknown): boolean {
   return err instanceof JmapHttpError && (err.status === 401 || err.status === 403)
 }
 
+export interface TrashDeletion {
+  destroyed: string[]
+  kept: string[]
+  failed: string[]
+}
+
 export interface ChangesResult {
   oldState: string
   newState: string
@@ -276,8 +282,8 @@ const SAFE_BLOB_ID_PATTERN = /^[A-Za-z0-9._-]{1,256}$/
 const KEYWORD_PATTERN = /^\$?[A-Za-z0-9_]{1,64}$/
 const MAX_CHANGE_IDS = 10_000
 const MAX_STATE_LENGTH = 256
-const MOVE_ATTEMPTS = 10
 const MAY_HAVE_MOVED = 'Some mail may have moved. Check the folder.'
+const CHANGE_ATTEMPTS = 10
 export const PUSH_PING_SECONDS = 30
 
 export const META_PROPERTIES = [
@@ -309,6 +315,24 @@ function cleanState(value: unknown): string {
   return typeof value === 'string' && value.length > 0 && value.length <= MAX_STATE_LENGTH && !hasUnsafeTextChars(value) ? value : ''
 }
 
+function trueKeys(value: unknown): string[] {
+  const usable = value !== null && typeof value === 'object' && !Array.isArray(value) && Object.values(value).every((on) => on === true)
+  if (!usable) throw new Error('JMAP response is malformed.')
+  return Object.keys(value)
+}
+
+function readFolders(payload: Record<string, unknown> | undefined, asked: string[]): { state: string; list: JmapEmailRecord[]; folders: Map<string, string[]>; gone: string[] } {
+  const state = cleanState(payload?.state)
+  const { list, notFound: gone = [] } = (payload ?? {}) as { list?: JmapEmailRecord[]; notFound?: string[] }
+  if (!state || !Array.isArray(list) || !Array.isArray(gone)) throw new Error('JMAP response is malformed.')
+  const unanswered = new Set<unknown>(asked)
+  const answeredOnce = [...list.map((item) => item?.id), ...gone].every((id) => unanswered.delete(id)) && !unanswered.size
+  if (!answeredOnce) throw new Error('JMAP response is malformed.')
+  const folders = new Map(list.map(({ id, mailboxIds }) => [id, trueKeys(mailboxIds)]))
+  for (const boxes of folders.values()) if (!boxes.length || !boxes.every(isSafePathToken)) throw new Error('JMAP response is malformed.')
+  return { state, list, folders, gone }
+}
+
 function cleanRecords(value: unknown): JmapEmailRecord[] {
   if (!Array.isArray(value)) return []
   return value.filter((item): item is JmapEmailRecord => {
@@ -319,12 +343,6 @@ function cleanRecords(value: unknown): JmapEmailRecord[] {
 const MAX_PGP_BLOB_BYTES = MAX_ENCRYPTED_MESSAGE_BYTES + 1024 * 1024
 const MAX_PGP_ATTACHMENT_BYTES = 2 * 1024 * 1024
 const MAX_BODY_STRUCTURE_NODES = 256
-
-function trueKeys(value: unknown): string[] {
-  const usable = value !== null && typeof value === 'object' && !Array.isArray(value) && Object.values(value).every((on) => on === true)
-  if (!usable) throw new Error('JMAP response is malformed.')
-  return Object.keys(value)
-}
 
 function emailUpdates(patches: Map<string, EmailPatch>): Array<[string, Record<string, unknown>]> {
   const entries: Array<[string, Record<string, unknown>]> = []
@@ -345,21 +363,6 @@ function emailUpdates(patches: Map<string, EmailPatch>): Array<[string, Record<s
     if (Object.keys(update).length) entries.push([id, update])
   }
   return entries
-}
-
-function readPlaces(payload: Record<string, unknown> | undefined, asked: string[]): { state: string; places: Map<string, EmailPlace> } {
-  const state = cleanState(payload?.state)
-  const places = new Map<string, EmailPlace>()
-  const list = Array.isArray(payload?.list) ? (payload.list as JmapEmailRecord[]) : []
-  const notFound: unknown[] = Array.isArray(payload?.notFound) ? payload.notFound : []
-  const unanswered = new Set<unknown>(asked)
-  if (!state || ![...list.map((item) => item?.id), ...notFound].every((id) => unanswered.delete(id)) || unanswered.size) throw new Error('JMAP response is malformed.')
-  for (const item of list) {
-    const mailboxIds = trueKeys(item?.mailboxIds)
-    if (!mailboxIds.length || !mailboxIds.every(isSafePathToken)) throw new Error('JMAP response is malformed.')
-    places.set(item.id, { mailboxIds, keywords: trueKeys(item.keywords) })
-  }
-  return { state, places }
 }
 
 function isSafePathToken(value: string): boolean {
@@ -1307,21 +1310,25 @@ export class JmapClient {
   async changePlaces(
     ids: string[],
     plan: (id: string, now: EmailPlace) => EmailPatch | null,
+    show: (updated: string[]) => void,
     stillWanted: () => boolean,
-  ): Promise<{ updated: string[]; failed: string[] }> {
+  ): Promise<{ failed: string[]; retried: boolean }> {
     const session = await this.discover()
     const clean = [...new Set(ids.filter((id) => isSafePathToken(id)))]
     const size = Math.min(session.maxObjectsInGet, session.maxObjectsInSet)
-    const updated: string[] = []
     const failed: string[] = []
+    let begun = false
+    let retried = false
     for (let start = 0; start < clean.length; start += size) {
       const result = await this.changeUnmoved(session.accountId, clean.slice(start, start + size), plan, stillWanted).catch((err: unknown) => {
-        throw updated.length ? new Error(MAY_HAVE_MOVED, { cause: err }) : err
+        throw begun ? new Error(MAY_HAVE_MOVED, { cause: err }) : err
       })
-      updated.push(...result.updated)
+      show(result.updated)
       failed.push(...result.failed)
+      begun ||= result.updated.length > 0
+      retried ||= result.retried
     }
-    return { updated, failed }
+    return { failed, retried }
   }
 
   private async changeUnmoved(
@@ -1329,31 +1336,32 @@ export class JmapClient {
     ids: string[],
     plan: (id: string, now: EmailPlace) => EmailPatch | null,
     stillWanted: () => boolean,
-  ): Promise<{ updated: string[]; failed: string[] }> {
+  ): Promise<{ updated: string[]; failed: string[]; retried: boolean }> {
     const ask = async (method: string, args: Record<string, unknown>) =>
       (await this.callUnchecked([[method, { accountId, ...args }, 'c0']], MAIL_USING, undefined, this.fetchWhile(stillWanted)))[0]?.[1]
-    let planned: string[] = []
-    for (let attempt = 0; attempt < MOVE_ATTEMPTS; attempt += 1) {
-      const { state, places } = readPlaces(await ask('Email/get', { ids, properties: ['id', 'mailboxIds', 'keywords'] }), ids)
+    for (let attempt = 1; ; attempt += 1) {
+      const retried = attempt > 1
+      const { state, list, folders } = readFolders(await ask('Email/get', { ids, properties: ['id', 'mailboxIds', 'keywords'] }), ids)
+      const places = list.map(({ id, keywords }) => [id, { mailboxIds: folders.get(id) ?? [], keywords: trueKeys(keywords) }] as const)
       const patches = new Map<string, EmailPatch>()
       for (const [id, place] of places) {
         const patch = plan(id, place)
         if (patch) patches.set(id, patch)
       }
-      planned = [...patches.keys()]
-      if (!planned.length) break
+      const planned = [...patches.keys()]
+      if (!planned.length) return { updated: [], failed: [], retried }
       try {
         const answer = await ask('Email/set', { ifInState: state, update: Object.fromEntries(emailUpdates(patches)) })
         const done = answer?.updated ?? {}
         const refused = answer?.notUpdated ?? {}
         if (!planned.every((id) => Object.hasOwn(done, id) || Object.hasOwn(refused, id))) throw new Error('JMAP response is malformed.')
-        return { updated: planned.filter((id) => Object.hasOwn(done, id)), failed: planned.filter((id) => !Object.hasOwn(done, id)) }
+        return { updated: planned.filter((id) => Object.hasOwn(done, id)), failed: planned.filter((id) => !Object.hasOwn(done, id)), retried }
       } catch (err) {
         if (!(err instanceof JmapMethodError) || err.type === 'serverPartialFail') throw new Error(MAY_HAVE_MOVED, { cause: err })
         if (err.type !== 'stateMismatch') throw err
+        if (attempt === CHANGE_ATTEMPTS) return { updated: [], failed: planned, retried }
       }
     }
-    return { updated: [], failed: planned }
   }
 
   async patchEmails(patches: Map<string, EmailPatch>): Promise<{ updated: string[]; failed: string[] }> {
@@ -1370,18 +1378,40 @@ export class JmapClient {
     return { updated, failed }
   }
 
-  async destroyEmailsBatched(ids: string[]): Promise<{ destroyed: string[]; failed: string[] }> {
+  async deleteFromTrash(ids: string[], trashId: string): Promise<TrashDeletion> {
     const session = await this.discover()
     const clean = [...new Set(ids.filter((id) => isSafePathToken(id)))]
-    const destroyed: string[] = []
-    const failed: string[] = []
-    for (let start = 0; start < clean.length; start += session.maxObjectsInSet) {
-      const chunk = clean.slice(start, start + session.maxObjectsInSet)
-      const responses = await this.callUnchecked([['Email/set', { accountId: session.accountId, destroy: chunk }, 'd0']])
-      const done = new Set((responses[0]?.[1]?.destroyed as unknown[] | undefined)?.filter((id): id is string => typeof id === 'string') ?? [])
-      for (const id of chunk) (done.has(id) ? destroyed : failed).push(id)
+    const size = Math.min(session.maxObjectsInGet, session.maxObjectsInSet)
+    const total: TrashDeletion = { destroyed: [], kept: [], failed: [] }
+    for (let start = 0; start < clean.length; start += size) {
+      const part = await this.deletePartFromTrash(session.accountId, clean.slice(start, start + size), trashId)
+      total.destroyed.push(...part.destroyed)
+      total.kept.push(...part.kept)
+      total.failed.push(...part.failed)
     }
-    return { destroyed, failed }
+    return total
+  }
+
+  private async deletePartFromTrash(accountId: string, ids: string[], trashId: string): Promise<TrashDeletion> {
+    for (let attempt = 1; ; attempt += 1) {
+      const looked = (await this.callUnchecked([['Email/get', { accountId, ids, properties: ['id', 'mailboxIds'] }, 'g0']]))[0]?.[1]
+      const { state, folders, gone } = readFolders(looked, ids)
+      const inTrashOnly = (id: string) => folders.get(id)?.every((box) => box === trashId) ?? false
+      const onlyInTrash = [...folders.keys()].filter(inTrashOnly)
+      const kept = [...folders.keys()].filter((id) => !inTrashOnly(id))
+      let deleted: unknown[] = []
+      if (onlyInTrash.length) {
+        try {
+          const answer = (await this.callUnchecked([['Email/set', { accountId, ifInState: state, destroy: onlyInTrash }, 'd0']]))[0]?.[1]
+          if (Array.isArray(answer?.destroyed)) deleted = answer.destroyed
+        } catch (err) {
+          if (!(err instanceof JmapMethodError && err.type === 'stateMismatch')) throw err
+          if (attempt < CHANGE_ATTEMPTS) continue
+        }
+      }
+      const destroyed = ids.filter((id) => gone.includes(id) || deleted.includes(id))
+      return { destroyed, kept, failed: ids.filter((id) => !destroyed.includes(id) && !kept.includes(id)) }
+    }
   }
 
   async createMailbox(input: { name: string; parentId?: string | null; role?: 'archive' | 'snoozed' }): Promise<string> {
@@ -2242,34 +2272,16 @@ export class JmapClient {
   async emptyMailbox(mailboxId: string, maxRounds = 20): Promise<{ deleted: number; kept: number }> {
     if (!mailboxId.trim()) throw new Error('Trash folder is unavailable.')
     const session = await this.discover()
-    let destroyed = 0
+    let deleted = 0
     let kept = 0
     for (let round = 0; round < maxRounds; round += 1) {
-      const responses = await this.call([
-        ['Email/query', { accountId: session.accountId, filter: { inMailbox: mailboxId }, position: kept, limit: 500 }, 'q0'],
-        [
-          'Email/get',
-          { accountId: session.accountId, '#ids': { resultOf: 'q0', name: 'Email/query', path: '/ids' }, properties: ['id', 'mailboxIds'] },
-          'g0',
-        ],
-      ])
-      const list = (responses.find((r) => r[0] === 'Email/get')?.[1]?.list as JmapEmailRecord[] | undefined) ?? []
-      if (list.length === 0) break
-      const ids = list
-        .filter((item) => {
-          if (typeof item.id !== 'string' || !isSafePathToken(item.id)) return false
-          const boxes = Object.keys(item.mailboxIds ?? {}).filter((key) => item.mailboxIds?.[key])
-          return boxes.length === 1 && boxes[0] === mailboxId
-        })
-        .map((item) => item.id)
-      kept += list.length - ids.length
-      if (ids.length === 0) continue
-      const result = await this.call([['Email/set', { accountId: session.accountId, destroy: ids }, 'x0']])
-      const gone = result.find((r) => r[0] === 'Email/set')?.[1]?.destroyed
-      const goneCount = Array.isArray(gone) ? gone.length : 0
-      destroyed += goneCount
-      kept += ids.length - goneCount
+      const responses = await this.call([['Email/query', { accountId: session.accountId, filter: { inMailbox: mailboxId }, position: kept, limit: 500 }, 'q0']])
+      const ids = responses[0]?.[1]?.ids
+      if (!Array.isArray(ids) || !ids.length) break
+      const { destroyed } = await this.deleteFromTrash(ids, mailboxId)
+      deleted += destroyed.length
+      kept += ids.length - destroyed.length
     }
-    return { deleted: destroyed, kept }
+    return { deleted, kept }
   }
 }
