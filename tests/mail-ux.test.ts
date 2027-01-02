@@ -634,7 +634,7 @@ describe('storage', () => {
     const boxes: Record<string, Record<string, boolean>> = {
       a: { 'mb-trash': true },
       b: { 'mb-trash': true, 'mb-in': true },
-      c: { 'mb-trash': true, 'mb-arch': false },
+      c: { 'mb-trash': true },
       '../d': { 'mb-trash': true },
     }
     const { client, calls } = fakeEngine({
