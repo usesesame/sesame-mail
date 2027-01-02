@@ -160,7 +160,7 @@ export class MailActions {
 
   async destroyForever(ids: string[]): Promise<TrashDeletion> {
     const client = this.messageClient()
-    const result = client ? await client.deleteFromTrash(ids, this.deps.store.ids.trash) : { destroyed: this.messages(ids).map((message) => message.id), kept: [], failed: [] }
+    const result = client ? await client.deleteFromTrash(ids, this.deps.store.ids.trash, () => this.deps.client() === client) : { destroyed: this.messages(ids).map((message) => message.id), kept: [], failed: [] }
     this.deps.store.removeLocal(result.destroyed)
     if (result.kept.length) void this.deps.refresh().catch(() => undefined)
     return result

@@ -144,7 +144,7 @@ export class MessageChanges {
     try {
       const back = await actions.undoMove(result)
       if (!guard.isCurrent(gen)) return
-      if (back.failed.length) notices.showError(`${plural(back.failed.length, 'message', 'messages')} could not be moved back.`)
+      if (back.failed.length) notices.showError([`${plural(back.failed.length, 'message', 'messages')} could not be moved back.`, ...leftAlone(back)].join(' '))
       else notices.show([...(back.moved.length ? ['Moved back.'] : []), ...leftAlone(back)].join(' '))
     } catch (err) {
       if (guard.isCurrent(gen)) notices.showError(errorText(err, 'Unable to move messages back.'))

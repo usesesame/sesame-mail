@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { MailActions, WAKE_GRACE_MS, WAKE_RETRY_MS, WakeTimer, type WakeClock } from '../src/lib/actions'
 import { JmapClient } from '../src/lib/jmap'
+import { LiveTokens, RENEW_EARLY_MS } from '../src/lib/liveTokens'
 import { MailStore } from '../src/lib/mailStore'
 import { nextWakeTime, wakeKeyword } from '../src/lib/organise'
 import { MailSync } from '../src/lib/sync'
@@ -574,13 +575,13 @@ describe('mail actions', () => {
 
   const deletions = [
     ['Delete forever', (actions: MailActions, _: JmapClient, ids = ['e1', 'e2']) => actions.destroyForever(ids)],
-    ['Empty Trash', (_: MailActions, client: JmapClient) => client.emptyMailbox('tr')],
+    ['Empty Trash', (_: MailActions, client: JmapClient, __?: string[], signedIn = () => true) => client.emptyMailbox('tr', signedIn)],
   ] as const
   const inTrash = (model: JmapModel) => {
     for (const id of ['e1', 'e2']) model.deliver({ id, mailbox: 'tr', minutes: 1 })
   }
 
-  describe.each(deletions)('%s', (_, run) => {
+  describe.each(deletions)('%s', (name, run) => {
     it.each([
       ['took out of Trash', { in: true }],
       ['also put in another folder', { in: true, tr: true }],
@@ -642,6 +643,89 @@ describe('mail actions', () => {
       connection.client = client
       await expect(run(actions, client)).rejects.toThrow('JMAP response is malformed.')
       expect(model.methods).not.toContain('Email/set')
+    })
+
+    it.each([
+      ...(name === 'Empty Trash' ? [['Email/query', 0] as const] : []),
+      ['Email/get', 0],
+      ['Email/set', 1],
+    ] as const)('deletes nothing more when the person signs out during %s', async (during, deleted) => {
+      const ids = ['e1', 'e2', 'e3']
+      for (const refused of during === 'Email/set' ? [false, true] : [false]) {
+        const { model, client, connection, actions } = await setup((m) => {
+          m.maxObjectsInSet = 1
+          for (const id of ids) m.deliver({ id, mailbox: 'tr', minutes: 1 })
+        })
+        const before = model.methods.length
+        model.hook = (method) => {
+          if (method !== during) return
+          model.hook = null
+          connection.client = null
+          if (refused) model.deliver({ id: 'late', mailbox: 'tr' })
+        }
+        const deleting = run(actions, client, ids, () => connection.client === client)
+        await expect(deleting).rejects.toThrow('Mail is not connected.')
+        expect(model.methods.slice(before).at(-1)).toBe(during)
+        expect(ids.filter((id) => !model.emails.has(id))).toHaveLength(refused ? 0 : deleted)
+      }
+    })
+
+    it('asks nothing more when the person signs out during the last part', async () => {
+      const { model, client, connection, actions } = await setup(inTrash)
+      model.hook = (method) => {
+        if (method === 'Email/set') connection.client = null
+      }
+      await run(actions, client, ['e1', 'e2'], () => connection.client === client).catch(() => undefined)
+      expect(model.methods.at(-1)).toBe('Email/set')
+      expect(model.emails.size).toBe(0)
+    })
+
+    it('leaves both mailboxes alone when another person signs in while Mail looks', async () => {
+      const first = await setup(inTrash)
+      const second = await setup(inTrash)
+      const before = [...second.model.methods]
+      first.model.hook = (method) => {
+        if (method === 'Email/get') first.connection.client = second.client
+      }
+      const deleting = run(first.actions, first.client, ['e1', 'e2'], () => first.connection.client === first.client)
+      await expect(deleting).rejects.toThrow('Mail is not connected.')
+      expect(first.model.methods).not.toContain('Email/set')
+      expect(second.model.methods).toEqual(before)
+      for (const { model } of [first, second]) expect([...model.emails.keys()]).toEqual(['e1', 'e2'])
+      expect(first.store.has('e1') && first.store.has('e2')).toBe(true)
+    })
+
+    it.each([
+      null,
+      ...(name === 'Empty Trash' ? ['Email/query'] : []),
+      'Email/get',
+    ])('deletes nothing when the person signs out while Mail renews access after %s', async (after) => {
+      const { model, connection, actions } = await setup(inTrash)
+      let now = 0
+      let renewed!: () => void
+      const tokens = new LiveTokens(
+        { accessToken: 'access-a', refreshToken: 'refresh-a', expiresAt: RENEW_EARLY_MS * 2 },
+        () => new Promise((resolve) => { renewed = () => resolve({ accessToken: 'access-b', expiresAt: RENEW_EARLY_MS * 9 }) }),
+        () => now,
+      )
+      const client = new JmapClient('https://mail.example.test', tokens, model.fetch)
+      await client.discover()
+      connection.client = client
+      const runOut = () => { now = RENEW_EARLY_MS + 1 }
+      if (!after) runOut()
+      model.hook = (method) => {
+        if (method === after) runOut()
+      }
+      const before = model.methods.length
+      const deleting = run(actions, client, ['e1', 'e2'], () => connection.client === client)
+      const stopped = expect(deleting).rejects.toThrow('Mail is not connected.')
+      await vi.waitFor(() => expect(renewed).toBeTruthy())
+      connection.client = null
+      tokens.close()
+      renewed()
+      await stopped
+      expect(model.methods.slice(before).at(-1) ?? null).toBe(after)
+      expect([...model.emails.keys()]).toEqual(['e1', 'e2'])
     })
 
     it('looks again before each part of a large deletion', async () => {

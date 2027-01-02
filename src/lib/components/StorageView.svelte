@@ -85,8 +85,12 @@
   }
 
   async function moveToTrash(message: StorageMessage): Promise<void> {
+    const gen = guard.snapshot()
     const moved = await onMove(message, 'trash')
-    if (!moved) return
+    if (!moved) {
+      if (guard.isCurrent(gen)) void load()
+      return
+    }
     sizes = { ...sizes, [message.mailbox]: Math.max(0, sizes[message.mailbox] - message.size), trash: sizes.trash + message.size }
     largest = largest.map((item) => (item.id === message.id ? { ...item, mailbox: 'trash' } : item))
   }
@@ -97,7 +101,7 @@
     const gen = guard.snapshot()
     try {
       if (client) {
-        const { deleted: count, kept } = await client.emptyMailbox(trashMailboxId)
+        const { deleted: count, kept } = await client.emptyMailbox(trashMailboxId, () => guard.isCurrent(gen))
         if (!guard.isCurrent(gen)) return
         if (count === 0 && kept === 0) notices.show('Trash is empty.')
         else if (count === 0) notices.showError('No messages could be deleted from Trash.')
