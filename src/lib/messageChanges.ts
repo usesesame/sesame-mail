@@ -18,7 +18,7 @@ export interface MessageChangesDeps {
 }
 
 function leftAlone({ left }: MoveResult): string[] {
-  return left.length ? [`${plural(left.length, 'message', 'messages')} changed in the meantime and ${left.length === 1 ? 'was' : 'were'} left alone.`] : []
+  return left.length ? [`${plural(left.length, 'message', 'messages')} had changed and ${left.length === 1 ? 'was' : 'were'} left alone.`] : []
 }
 
 export class MessageChanges {

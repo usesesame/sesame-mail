@@ -161,7 +161,7 @@ describe('changing messages', () => {
       await moving
       expect(await client.moveAsSeen.mock.results[0].value).toEqual({ updated: [], failed: [], left: ['m-1'] })
       expect(after.left).not.toHaveBeenCalled()
-      expect(show.mock.calls).toEqual([['1 message changed in the meantime and was left alone.']])
+      expect(show.mock.calls).toEqual([['1 message had changed and was left alone.']])
       expect(showError).not.toHaveBeenCalled()
     }
   })
@@ -178,7 +178,7 @@ describe('changing messages', () => {
     else if (what === 'Undo') undo()
     else expect(await changes.moveStored(stored, 'tr')).toBe(false)
     const said = { 'a move': 'Archived. ', 'a spam report': 'Reported as spam. ', Undo: 'Moved back. ', 'a move from Storage': '' }[what]
-    await vi.waitFor(() => expect(show.mock.lastCall?.[0]).toBe(`${said}1 message changed in the meantime and was left alone.`))
+    await vi.waitFor(() => expect(show.mock.lastCall?.[0]).toBe(`${said}1 message had changed and was left alone.`))
     expect(boxes('m-1')).toEqual(['bi'])
   })
 
