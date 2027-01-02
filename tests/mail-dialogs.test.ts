@@ -22,7 +22,7 @@ function setUp() {
   const show = vi.spyOn(notices, 'show')
   const server = { blockSender: later(undefined), getServerSettings: later({ foreignScript: null, blocked: [] as Array<{ address: string }> }) }
   const actions = {
-    destroyForever: later({ destroyed: ['m-1'], kept: [] as string[], failed: [] }),
+    destroyForever: later({ destroyed: ['m-1'], kept: [] as string[], failed: [] as string[] }),
     snooze: later(moved),
     createFolder: later('f-2'),
     renameFolder: later(undefined),
@@ -41,7 +41,7 @@ function setUp() {
     guard,
     ...after,
   })
-  return { dialogs, guard, show, actions, server, after, answer }
+  return { dialogs, guard, notices, show, actions, server, after, answer }
 }
 
 type Parts = ReturnType<typeof setUp>
@@ -124,5 +124,13 @@ describe('the small windows in Mail', () => {
     expect(dialogs.shown).toBeNull()
     expect(after.deleted).toHaveBeenCalledWith(destroyed, expect.anything())
     expect(show.mock.calls.map(([said]) => said)).toEqual([words])
+  })
+
+  it('says how much was kept when another message could not be deleted', async () => {
+    const { dialogs, actions, notices } = setUp()
+    actions.destroyForever.mockResolvedValueOnce({ destroyed: [], kept: ['m-1'], failed: ['m-2'] })
+    dialogs.askDeleteForever(['m-1', 'm-2'])
+    await dialogs.deleteForever()
+    expect(notices.error).toBe('1 message could not be deleted. 1 message is in another folder and was kept.')
   })
 })

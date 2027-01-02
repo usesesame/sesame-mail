@@ -210,7 +210,7 @@ describe('mail actions', () => {
   })
 
   const deletions = [
-    ['Delete forever', (actions: MailActions) => actions.destroyForever(['e1', 'e2'])],
+    ['Delete forever', (actions: MailActions, _: JmapClient, ids = ['e1', 'e2']) => actions.destroyForever(ids)],
     ['Empty Trash', (_: MailActions, client: JmapClient) => client.emptyMailbox('tr')],
   ] as const
   const inTrash = (model: JmapModel) => {
@@ -255,19 +255,26 @@ describe('mail actions', () => {
       expect(model.emails.has('e1') || model.emails.has('e2')).toBe(false)
     })
 
+    const inside = (id: string, mailboxIds: unknown = { tr: true }) => ({ id, mailboxIds })
     it.each([
-      ['no state', { list: [{ id: 'e1', mailboxIds: { tr: true } }, { id: 'e2', mailboxIds: { tr: true } }], notFound: [] }],
+      ['no state', { list: [inside('e1'), inside('e2')], notFound: [] }],
       ['no list', { state: 's', notFound: ['e1', 'e2'] }],
       ['no messages', { state: 's', list: [], notFound: [] }],
-      ['messages without folders', { state: 's', list: [{ id: 'e1' }, { id: 'e2', mailboxIds: {} }], notFound: [] }],
-      ['two places for the same message', { state: 's', list: ['e1', 'e2'].flatMap((id) => [{ id, mailboxIds: { in: true } }, { id, mailboxIds: { tr: true } }]), notFound: [] }],
+      ['one message missing', { state: 's', list: [inside('e1')], notFound: [] }],
+      ['one message without folders', { state: 's', list: [inside('e1'), { id: 'e2' }], notFound: [] }],
+      ['one message with no folder turned on', { state: 's', list: [inside('e1'), inside('e2', { tr: false })], notFound: [] }],
+      ['one message with unreadable folders', { state: 's', list: [inside('e1'), inside('e2', ['tr'])], notFound: [] }],
+      ['one message in two places, Trash last', { state: 's', list: [inside('e1'), inside('e2', { in: true }), inside('e2')], notFound: [] }],
+      ['one message in two places, Trash first', { state: 's', list: [inside('e1'), inside('e2'), inside('e2', { in: true })], notFound: [] }],
+      ['one message both found and gone', { state: 's', list: [inside('e1'), inside('e2')], notFound: ['e2'] }],
+      ['a message nobody asked for', { state: 's', list: [inside('e1'), inside('e2'), inside('e3')], notFound: [] }],
     ])('deletes nothing when the look up answers with %s', async (_, answer) => {
       const { model, connection, actions } = await setup(inTrash)
       const client = new JmapClient('https://mail.example.test', 'fictional-token', async (url, init) =>
         String(init?.body).includes('"Email/get"') ? Response.json({ methodResponses: [['Email/get', answer, 'g0']] }) : model.fetch(url, init),
       )
       connection.client = client
-      await run(actions, client).catch(() => undefined)
+      await expect(run(actions, client)).rejects.toThrow('JMAP response is malformed.')
       expect(model.methods).not.toContain('Email/set')
     })
 
@@ -282,7 +289,7 @@ describe('mail actions', () => {
         if (method === 'Email/get') asked.push(args.ids)
         if (method === 'Email/set' && asked.length === 1) model.update('e3', (email) => { email.mailboxIds = { in: true } })
       }
-      await (run === deletions[0][1] ? actions.destroyForever(ids) : run(actions, client))
+      await run(actions, client, ids)
       expect(asked.every((part) => (part as string[]).length === 1)).toBe(true)
       expect([...model.emails.keys()]).toEqual(['e3'])
       expect(model.emails.get('e3')!.mailboxIds).toEqual({ in: true })

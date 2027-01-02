@@ -312,20 +312,20 @@ function cleanState(value: unknown): string {
 function readTrash(payload: Record<string, unknown> | undefined, asked: string[], trashId: string): { state: string; onlyInTrash: string[]; kept: string[]; gone: string[] } {
   const state = cleanState(payload?.state)
   if (!state || !Array.isArray(payload?.list)) throw new Error('JMAP response is malformed.')
-  const found = new Set<unknown>()
-  const elsewhere = new Set<unknown>()
-  for (const item of payload.list as JmapEmailRecord[]) {
-    const boxes = Object.entries(item?.mailboxIds ?? {}).filter(([, on]) => on)
-    found.add(item?.id)
-    if (boxes.length !== 1 || boxes[0][0] !== trashId) elsewhere.add(item?.id)
+  const list = payload.list as JmapEmailRecord[]
+  const gone: unknown[] = Array.isArray(payload.notFound) ? payload.notFound : []
+  const unanswered = new Set<unknown>(asked)
+  const answeredOnce = [...list.map((item) => item?.id), ...gone].every((id) => unanswered.delete(id)) && !unanswered.size
+  if (!answeredOnce) throw new Error('JMAP response is malformed.')
+  const onlyInTrash: string[] = []
+  const kept: string[] = []
+  for (const { id, mailboxIds } of list) {
+    const boxes = Object.entries(mailboxIds ?? {})
+    const places = boxes.filter(([, on]) => on).map(([box]) => box)
+    if (!places.length || boxes.some(([, on]) => typeof on !== 'boolean')) throw new Error('JMAP response is malformed.')
+    ;(places.length === 1 && places[0] === trashId ? onlyInTrash : kept).push(id)
   }
-  const missing = new Set<unknown>(Array.isArray(payload.notFound) ? payload.notFound : [])
-  return {
-    state,
-    onlyInTrash: asked.filter((id) => found.has(id) && !elsewhere.has(id)),
-    kept: asked.filter((id) => elsewhere.has(id)),
-    gone: asked.filter((id) => missing.has(id) && !found.has(id)),
-  }
+  return { state, onlyInTrash, kept, gone: gone as string[] }
 }
 
 function cleanRecords(value: unknown): JmapEmailRecord[] {
