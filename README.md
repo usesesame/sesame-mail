@@ -49,11 +49,14 @@ sample mail today.
   </tr>
 </table>
 
+- **Sealed needs two keys.** A message is sealed when everyone you write to has a
+  Sesame key and yours is unlocked. Otherwise it goes out as ordinary email.
 - **Changed your mind?** Undo a send, send it later, or snooze a message until
   you have time for it.
 - **Hand out an alias, not your address.** When a shop gets annoying, turn that
   alias off.
-- **Search stays with you.** Mail searches on your own device.
+- **Search stays with you.** Mail searches on your own device. It finds the text of a
+  sealed message once you have opened it.
 - **Pictures wait for you.** Remote images can tell the sender that you opened a
   message, so Mail asks first.
 
