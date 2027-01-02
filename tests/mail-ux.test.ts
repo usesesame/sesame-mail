@@ -671,6 +671,21 @@ describe('storage', () => {
     expect((await client.largestMessages()).map((item) => item.id)).toEqual(['ok'])
     expect((await client.mailboxSizes()).sizes.inbox).toBe(100)
   })
+
+  it('asks where large messages are and when snoozed ones come back', async () => {
+    const stored: Record<string, unknown> = { id: 'big', size: 100, mailboxIds: { 'mb-in': true, 'mb-work': true }, keywords: { wake_1800000000: true } }
+    const { client } = fakeEngine({
+      api: (batch) => {
+        if (batch[0][0] === 'Mailbox/get') return [['Mailbox/get', { list: [{ id: 'mb-in', name: 'Inbox', role: 'inbox' }] }, 'm0']]
+        const asked = batch[1][1].properties as string[]
+        return [
+          ['Email/query', { ids: ['big'] }, 'q0'],
+          ['Email/get', { list: [Object.fromEntries(asked.map((name) => [name, stored[name]]))] }, 'g0'],
+        ]
+      },
+    })
+    expect(await client.largestMessages()).toMatchObject([{ id: 'big', mailbox: 'inbox', mailboxIds: ['mb-in', 'mb-work'], keywords: ['wake_1800000000'] }])
+  })
 })
 
 describe('layout values', () => {

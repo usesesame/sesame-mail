@@ -2333,7 +2333,7 @@
                 {quotaBytes}
                 {notices}
                 {guard}
-                onMove={(message, target) => changes.moveStored({ ...store.get(message.id), ...message }, store.ids[target])}
+                onMove={(message, target) => changes.moveStored(message, store.ids[target])}
                 onEmptied={(ids) => {
                   if (ids) store.removeLocal(messages.filter((m) => ids.includes(m.id) || m.mailbox === 'trash').map((m) => m.id))
                   else void refreshLiveMessages()

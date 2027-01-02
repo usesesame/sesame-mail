@@ -455,6 +455,28 @@ describe('mail actions', () => {
     expect(store.get('e2')!.keywords).toEqual(['$seen'])
   })
 
+  it('gives snoozed mail one new time, and Undo brings the old time back', async () => {
+    const { model, actions, store } = await setup((m) => m.deliver({ id: 'e1', minutes: 1, keywords: { $seen: true } }))
+    const [first, second] = [60_000, 120_000].map((wait) => new Date(Date.now() + wait))
+    await actions.snooze(actions.messages(['e1']), first, 'in')
+    const again = await actions.snooze(actions.messages(['e1']), second, store.ids.snoozed)
+    expect(model.emails.get('e1')!.keywords).toEqual({ $seen: true, [wakeKeyword(second)]: true })
+    expect((await actions.undoMove(again)).moved).toEqual(['e1'])
+    expect(model.emails.get('e1')!.keywords).toEqual({ $seen: true, [wakeKeyword(first)]: true })
+    expect(model.emails.get('e1')!.mailboxIds).toEqual({ [store.ids.snoozed]: true })
+  })
+
+  it.each([
+    ['no folder', { mailboxIds: [] }],
+    ['a folder with an unsafe name', { mailboxIds: ['tr', '../in'] }],
+    ['an unsafe mark', { mailboxIds: ['tr'], keywords: { 'a/b': true } }],
+  ])('never sends a move with %s', async (_, move) => {
+    const { model, client } = await setup((m) => m.deliver({ id: 'e1', minutes: 1 }))
+    const moves = new Map([['e1', { seen: { mailboxIds: ['in'], keywords: [] }, ...move }]])
+    await expect(client.moveAsSeen(moves, () => true)).rejects.toThrow('This change cannot be saved.')
+    expect(model.methods).not.toContain('Email/set')
+  })
+
   it('snoozes into Snoozed and wakes into Inbox only after the time, ignoring malformed times', async () => {
     const { model, actions, store, sync } = await setup((m) => {
       m.deliver({ id: 'e1', minutes: 1 })
