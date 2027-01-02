@@ -1106,6 +1106,7 @@ export class JmapClient {
     const mailbox = placeOf(mailboxIds, placeById)
     const fromList = mapAddresses(item.from)
     const isDraft = Boolean(item.keywords?.$draft)
+    const marks = Object.keys(item.keywords ?? {}).filter((key) => item.keywords?.[key] === true)
     const serverPreview = typeof item.preview === 'string' ? item.preview : ''
     let textBody = ''
     let rawHtml: string | undefined
@@ -1140,7 +1141,7 @@ export class JmapClient {
       bodyLoaded: withBody,
       unread: !item.keywords?.$seen,
       draft: isDraft,
-      keywords: Object.keys(item.keywords ?? {}).filter((key) => item.keywords?.[key] === true).slice(0, 64),
+      keywords: [...marks.slice(0, 64), ...wakeKeywords(marks.slice(64))],
       from: fromList[0] ?? { name: 'Unknown sender', email: 'unknown@invalid' },
       to: mapAddresses(item.to),
       cc: mapAddresses(item.cc),

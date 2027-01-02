@@ -466,6 +466,21 @@ describe('mail actions', () => {
     expect(model.emails.get('e1')!.mailboxIds).toEqual({ [store.ids.snoozed]: true })
   })
 
+  it('moves and wakes snoozed mail that has more than 64 marks', async () => {
+    const until = new Date(Date.now() + 60_000)
+    const marks = Object.fromEntries(Array.from({ length: 70 }, (_, i) => [`label_${i}`, true]))
+    const keywords = { ...marks, [wakeKeyword(until)]: true }
+    const { model, actions, store } = await setup((m) => {
+      const snoozed = m.addMailbox('Snoozed', 'snoozed')
+      for (const id of ['e1', 'e2']) m.deliver({ id, minutes: 1, mailbox: snoozed, keywords })
+    })
+    const archive = await actions.roleFolder('archive')
+    expect((await actions.move(actions.messages(['e1']), archive, store.ids.snoozed)).moved).toEqual(['e1'])
+    expect(await actions.wakeDue(until.getTime() + 1)).toEqual(['e2'])
+    expect(model.emails.get('e2')!.mailboxIds).toEqual({ in: true })
+    expect(model.emails.get('e2')!.keywords).toEqual(marks)
+  })
+
   it.each([
     ['no folder', { mailboxIds: [] }],
     ['a folder with an unsafe name', { mailboxIds: ['tr', '../in'] }],
