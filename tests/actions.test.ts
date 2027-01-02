@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { MailActions, WAKE_GRACE_MS, WAKE_RETRY_MS, WakeTimer, type WakeClock } from '../src/lib/actions'
 import { JmapClient } from '../src/lib/jmap'
+import { LiveTokens, RENEW_EARLY_MS } from '../src/lib/liveTokens'
 import { MailStore } from '../src/lib/mailStore'
 import { nextWakeTime, wakeKeyword } from '../src/lib/organise'
 import { MailSync } from '../src/lib/sync'
@@ -26,6 +27,8 @@ async function setup(prepare?: (model: JmapModel) => void) {
   })
   return { model, client, connection, store, sync, actions }
 }
+
+const MAY_HAVE_CHANGED = 'Some mail may have changed. Check the folder.'
 
 describe('mail actions', () => {
   it('stars and unstars on the server and restores the row when the save fails', async () => {
@@ -252,31 +255,13 @@ describe('mail actions', () => {
     expect(model.emails.get('e1')!.mailboxIds).toEqual({ [bills]: true })
   })
 
-  it.each(['Email/get', 'Email/set'])('keeps what has moved, with Undo, when a large move breaks at %s', async (broken) => {
-    const ids = ['e1', 'e2', 'e3', 'e4', 'e5']
-    const { model, actions, store } = await setup((m) => {
-      m.maxObjectsInSet = 2
-      for (const id of ids) m.deliver({ id, minutes: 1 })
-    })
-    const archive = await actions.roleFolder('archive')
-    let calls = 0
-    model.hook = (method) => {
-      if (method !== broken || (calls += 1) !== 2) return
-      if (method === 'Email/set') model.update('e3', (email) => { email.mailboxIds = { [archive]: true } })
-      throw new Error('The connection was lost.')
-    }
-    const result = await actions.move(actions.messages(ids), archive, 'in')
-    expect([result.moved, result.failed]).toEqual([['e1', 'e2'], ['e3', 'e4', 'e5']])
-    expect(store.get('e1')!.mailboxIds).toEqual([archive])
-    await vi.waitFor(() => expect(store.get('e3')!.mailboxIds).toEqual(Object.keys(model.emails.get('e3')!.mailboxIds)))
-    expect((await actions.undoMove(result)).moved).toEqual(['e1', 'e2'])
-    expect(model.emails.get('e1')!.mailboxIds).toEqual({ in: true })
-  })
-
   it.each([
     ['no mail', { state: 's1' }],
     ['no state', { list: [{ id: 'e1', mailboxIds: { in: true }, keywords: {} }], notFound: [] }],
     ['a message missing', { state: 's1', list: [], notFound: [] }],
+    ['the same message twice', { state: 's1', list: [{ id: 'e1', mailboxIds: { in: true, bills: true }, keywords: {} }, { id: 'e1', mailboxIds: { in: true }, keywords: {} }], notFound: [] }],
+    ['a message that is both there and missing', { state: 's1', list: [{ id: 'e1', mailboxIds: { in: true }, keywords: {} }], notFound: ['e1'] }],
+    ['a message nobody asked for', { state: 's1', list: [{ id: 'e1', mailboxIds: { in: true }, keywords: {} }, { id: 'e2', mailboxIds: { in: true }, keywords: {} }], notFound: [] }],
     ['a message without folders', { state: 's1', list: [{ id: 'e1', mailboxIds: {}, keywords: {} }], notFound: [] }],
     ['a broken folder', { state: 's1', list: [{ id: 'e1', mailboxIds: { in: true, bills: 'yes' }, keywords: {} }], notFound: [] }],
     ['an unsafe folder', { state: 's1', list: [{ id: 'e1', mailboxIds: { in: true, '../x': true }, keywords: {} }], notFound: [] }],
@@ -304,9 +289,59 @@ describe('mail actions', () => {
     model.hook = (method) => {
       if (method === during) connection.client = new JmapClient('https://mail.example.test', 'other-token', model.fetch)
     }
-    await expect(actions.move(actions.messages(ids), archive, 'in')).rejects.toThrow('Mail is not connected.')
+    await expect(actions.move(actions.messages(ids), archive, 'in')).rejects.toThrow(MAY_HAVE_CHANGED)
     expect(model.methods.slice(before)).toEqual(['Email/get', 'Email/set'].slice(0, sets + 1))
     expect([...model.emails.values()].filter((email) => email.mailboxIds[archive])).toHaveLength(sets * 2)
+  })
+
+  it('sends nothing more when the person signs out while a large move waits for new access', async () => {
+    const ids = Array.from({ length: 501 }, (_, index) => `e${index}`)
+    const { model, connection, actions } = await setup((m) => {
+      for (const id of ids) m.deliver({ id, minutes: 1 })
+    })
+    const archive = await actions.roleFolder('archive')
+    let now = 0
+    const tokens = new LiveTokens(
+      { accessToken: 'fictional-access', refreshToken: 'fictional-refresh', expiresAt: RENEW_EARLY_MS },
+      async () => {
+        connection.client = null
+        tokens.close()
+        return { accessToken: 'fictional-renewed', refreshToken: 'fictional-next', expiresAt: RENEW_EARLY_MS * 2 }
+      },
+      () => now,
+    )
+    connection.client = new JmapClient('https://mail.example.test', tokens, model.fetch)
+    let lookUps = 0
+    model.hook = (method) => {
+      if (method === 'Email/get' && (lookUps += 1) === 2) now = 1
+    }
+    const before = model.methods.length
+    await expect(actions.move(actions.messages(ids), archive, 'in')).rejects.toThrow(MAY_HAVE_CHANGED)
+    expect(model.methods.slice(before)).toEqual(['Email/get', 'Email/set', 'Email/get'])
+    expect([...model.emails.values()].filter((email) => email.mailboxIds.in)).toHaveLength(1)
+  })
+
+  const lost = () => { throw new TypeError('Failed to fetch') }
+  it.each([
+    ['the answer to a move is lost', 'Email/set', 1, lost, 2],
+    ['the answer to the second part is lost', 'Email/set', 2, lost, 4],
+    ['the second look up fails', 'Email/get', 2, lost, 2],
+    ['the server only did part of it', 'Email/set', 1, () => ['error', { type: 'serverPartialFail' }, 'c0'], 2],
+    ['the answer leaves messages out', 'Email/set', 1, () => ['Email/set', { updated: { e1: null } }, 'c0'], 2],
+  ])('says that mail may have changed when %s', async (_, during, nth, answer, moved) => {
+    const { model, connection, actions } = await setup((m) => {
+      m.maxObjectsInSet = 2
+      for (const id of ['e1', 'e2', 'e3', 'e4']) m.deliver({ id, minutes: 1 })
+    })
+    const archive = await actions.roleFolder('archive')
+    let asked = 0
+    connection.client = new JmapClient('https://mail.example.test', 'fictional-token', async (url, init) => {
+      const response = await model.fetch(url, init)
+      if (!String(init?.body).includes(`"${during}"`) || (asked += 1) !== nth) return response
+      return Response.json({ methodResponses: [answer()] })
+    })
+    await expect(actions.move(actions.messages(['e1', 'e2', 'e3', 'e4']), archive, 'in')).rejects.toThrow(MAY_HAVE_CHANGED)
+    expect([...model.emails.values()].filter((email) => email.mailboxIds[archive])).toHaveLength(moved)
   })
 
   it('reports spam and not spam with the right folder and keywords', async () => {
@@ -437,8 +472,19 @@ describe('mail actions', () => {
     model.hook = (method) => {
       if (method === 'Email/get') connection.client = null
     }
-    await expect(actions.destroyForever(actions.messages(['e1']))).rejects.toThrow('Mail is not connected.')
+    await expect(actions.destroyForever(actions.messages(['e1']))).rejects.toThrow(MAY_HAVE_CHANGED)
     expect(model.emails.has('e1')).toBe(true)
+  })
+
+  it('says that mail may have changed when the answer to deleting forever is lost', async () => {
+    const { model, connection, actions } = await setup((m) => m.deliver({ id: 'e1', mailbox: 'tr', minutes: 1 }))
+    connection.client = new JmapClient('https://mail.example.test', 'fictional-token', async (url, init) => {
+      const response = await model.fetch(url, init)
+      if (String(init?.body).includes('"Email/set"')) throw new TypeError('Failed to fetch')
+      return response
+    })
+    await expect(actions.destroyForever(actions.messages(['e1']))).rejects.toThrow(MAY_HAVE_CHANGED)
+    expect(model.emails.has('e1')).toBe(false)
   })
 
   it('deletes forever only what the server destroyed', async () => {

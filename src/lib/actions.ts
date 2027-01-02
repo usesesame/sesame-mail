@@ -163,7 +163,7 @@ export class MailActions {
         result.previousKeywords.set(id, Object.fromEntries(Object.keys(placing.keywords).map((keyword) => [keyword, had.has(keyword)])))
       }
     }
-    if (client && changed.length < ids.length) void this.deps.refresh().catch(() => undefined)
+    if (client && changed.length + failed.length < ids.length) void this.deps.refresh().catch(() => undefined)
     return result
   }
 
@@ -205,7 +205,7 @@ export class MailActions {
       ? await client.changePlaces(ids, (id, now) => (onlyAsSeen(id, now.mailboxIds) ? 'destroy' : null), () => this.deps.client() === client)
       : { changed: ids.filter((id) => onlyAsSeen(id, seen.get(id) ?? [])), failed: [] }
     this.deps.store.removeLocal(changed)
-    if (client && changed.length < ids.length) void this.deps.refresh().catch(() => undefined)
+    if (client && changed.length + failed.length < ids.length) void this.deps.refresh().catch(() => undefined)
     return { destroyed: changed, failed }
   }
 
