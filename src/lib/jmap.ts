@@ -1304,9 +1304,15 @@ export class JmapClient {
     const updated: string[] = []
     const failed: string[] = []
     for (let start = 0; start < clean.length; start += size) {
-      const result = await this.changeUnmoved(session.accountId, clean.slice(start, start + size), plan, stillWanted)
-      updated.push(...result.updated)
-      failed.push(...result.failed)
+      try {
+        const result = await this.changeUnmoved(session.accountId, clean.slice(start, start + size), plan, stillWanted)
+        updated.push(...result.updated)
+        failed.push(...result.failed)
+      } catch (err) {
+        if (!updated.length || !stillWanted()) throw err
+        failed.push(...clean.slice(start))
+        break
+      }
     }
     return { updated, failed }
   }
