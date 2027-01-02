@@ -7,7 +7,7 @@
 
 <p align="center">
   <b>Ordinary email is a postcard. The servers that carry it can read it.</b><br>
-  Write to someone else with a Sesame key, and your browser seals the letter<br>
+  Write to someone else with a Sesame key, and your browser can seal the letter<br>
   before it leaves your computer.
 </p>
 
@@ -21,8 +21,9 @@
   <a href="https://usesesame.app">Website</a>
 </p>
 
-Sesame Mail is open to people with an invitation for now. You can try it with
-sample mail today.
+Sesame Mail is still being built, and it is open to people with an invitation for
+now. Don't rely on it yet for mail you can't afford to lose or expose. You can try
+it with sample mail today.
 
 ## A calm place for your mail
 
@@ -33,9 +34,9 @@ sample mail today.
         <source media="(prefers-color-scheme: dark)" srcset="docs/compose-dark.png">
         <img src="docs/compose-light.png" alt="A new message marked End-to-end encrypted">
       </picture>
-      <br><b>You always know who can read it</b><br>
-      Before you send, Mail tells you whether the message is sealed. If someone's
-      key has changed, it warns you.
+      <br><b>Look for the label</b><br>
+      It says whether your message is end-to-end encrypted before you send it. If
+      someone's key has changed, Mail stops and asks you first.
     </td>
     <td width="50%" valign="top">
       <picture>
@@ -43,14 +44,16 @@ sample mail today.
         <img src="docs/parcels-light.png" alt="The Packages view with a parcel that arrives today">
       </picture>
       <br><b>Where is my parcel?</b><br>
-      Packages, receipts, sign-in codes and newsletters find their own place, so
-      your inbox doesn't have to hold them all.
+      Packages, receipts, sign-in codes and newsletters each get a view of their
+      own. Nothing is moved, so each message stays
+      in its folder too.
     </td>
   </tr>
 </table>
 
-- **Sealed needs two keys.** A message is sealed when everyone you write to has a
-  Sesame key and yours is unlocked. Otherwise it goes out as ordinary email.
+- **Sealed needs everyone's key.** Mail seals a message when your key is unlocked and
+  it can check and use the key of everyone you write to. If one is missing or can't
+  be checked, the message can go out as ordinary email, so look at the label first.
 - **Changed your mind?** Undo a send, send it later, or snooze a message until
   you have time for it.
 - **Hand out an alias, not your address.** When a shop gets annoying, turn that
@@ -69,7 +72,9 @@ npm ci
 npm run dev -- --mode demo
 ```
 
-Then open `http://127.0.0.1:4177` and click around. You can't break anything.
+Then open `http://127.0.0.1:4177` and click around. Is a `VITE_SESAME_` setting for a
+real server set in your terminal or an `.env` file? Remove it first, or this can
+start a real sign-in.
 
 ## What the server can still see
 
